@@ -36,8 +36,8 @@ repository = "https://github.com/GetBusbar/busbar-auth-sigv4"
 needless_update = "allow"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "07350d9abcda8a8d91681257bd712f77555f088c" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "07350d9abcda8a8d91681257bd712f77555f088c" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "24f5eaaa4e0515a72c39718186465af5d81d6b90" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "24f5eaaa4e0515a72c39718186465af5d81d6b90" }
 # busbar's root [workspace.dependencies], third-party rows, at 1a8a677b84a1667fbb6d7603b3586ad6ffe4f23e
 arc-swap = "1"
 async-trait = "0.1"

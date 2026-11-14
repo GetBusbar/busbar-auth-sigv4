@@ -135,10 +135,12 @@ name = "busbar-auth-sigv4"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
+ "foldhash",
  "hex",
  "jsonschema",
  "ring",
  "serde_json",
+ "smallvec",
  "tracing",
  "tracing-subscriber",
  "zeroize",

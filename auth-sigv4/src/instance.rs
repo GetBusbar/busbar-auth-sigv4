@@ -8,8 +8,8 @@
 //! and the host tables are the contract kit's (`busbar_contract::auth_door!`), so this crate holds
 //! no per-thread or process-global store.
 
+use foldhash::{HashMap, HashMapExt};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 

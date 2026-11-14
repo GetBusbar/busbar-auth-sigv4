@@ -13,6 +13,7 @@
 //! the string-to-sign's HMAC and the signature stay in the SDK's sealed values on every path.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 
 use busbar_contract::abi::sdk::chip::{CredentialPart as Part, Digest, Refused, SealedValue};
 use busbar_contract::abi::sdk::cred::Cred;
@@ -86,17 +87,46 @@ impl Default for Value<'_> {
 /// The signed lines a request is expected to carry at most without a heap list.
 const INLINE_LINES: usize = 8;
 
-/// `name` lowercased as `str::to_lowercase` lowercases it, borrowed when it already is.
+/// `name` as its canonical (lowercase) form is read: an ASCII name borrowed AS SENT, lowercased only
+/// where it is compared ([`name_cmp`], `eq_ignore_ascii_case`) and written ([`public_lowercase`]);
+/// any other name lowercased as `str::to_lowercase` lowercases it. Read through those, both are
+/// exactly the name `str::to_lowercase` makes.
 fn lowercase(name: &str) -> Cow<'_, str> {
     if name.is_ascii() {
-        if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(name)
-        }
+        Cow::Borrowed(name)
     } else {
         Cow::Owned(name.to_lowercase())
     }
+}
+
+/// The canonical order of two names read through [`lowercase`]: their ASCII-lowercased bytes.
+fn name_cmp(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// `name` ASCII-lowercased into `out`, a stack chunk at a time (the same bytes as one write).
+fn public_lowercase(out: &mut impl Canonical, name: &str) {
+    let mut chunk = [0_u8; 64];
+    for piece in name.as_bytes().chunks(chunk.len()) {
+        let lowered = &mut chunk[..piece.len()];
+        lowered.copy_from_slice(piece);
+        lowered.make_ascii_lowercase();
+        out.public(lowered);
+    }
+}
+
+/// Add `line` after every line whose name orders at or before its own ([`name_cmp`]): the lines are
+/// in canonical order as they are added, and the lines of one name keep the order they came in.
+fn insert_ordered<'a>(
+    headers: &mut Small<(Cow<'a, str>, Value<'a>), INLINE_LINES>,
+    line: (Cow<'a, str>, Value<'a>),
+) {
+    let at = headers
+        .as_slice()
+        .partition_point(|(name, _)| name_cmp(name, &line.0) != Ordering::Greater);
+    headers.insert(at, line);
 }
 
 /// Where the canonical request's bytes go: public bytes, and the session token's normalized value.
@@ -133,13 +163,13 @@ fn emit(
     out.public(b"\n");
     let mut previous: Option<&str> = None;
     for (name, value) in headers {
-        if previous == Some(name) {
+        if previous.is_some_and(|p| p.eq_ignore_ascii_case(name)) {
             out.public(b",");
         } else {
             if previous.is_some() {
                 out.public(b"\n");
             }
-            out.public(name.as_bytes());
+            public_lowercase(out, name);
             out.public(b":");
         }
         match value {
@@ -196,19 +226,21 @@ fn string_to_sign<H: AsRef<str>>(
     for (name, value) in r.headers {
         let (name, value) = (name.as_ref(), value.as_ref());
         if token.is_none() || !name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
-            headers.push((lowercase(name), Value::Sent(value)));
+            insert_ordered(&mut headers, (lowercase(name), Value::Sent(value)));
         }
     }
     let token = match token {
         Some(token) if !token.is_text() => return Err(Refused("the session token is not text")),
         Some(token) => {
-            headers.push((Cow::Borrowed(X_AMZ_SECURITY_TOKEN), Value::Token));
+            insert_ordered(
+                &mut headers,
+                (Cow::Borrowed(X_AMZ_SECURITY_TOKEN), Value::Token),
+            );
             Some(token.normalize_ascii_spaces())
         }
         None => None,
     };
-    // Stable order preserves duplicate header values in their wire order.
-    headers.as_mut_slice().sort_by(|a, b| a.0.cmp(&b.0));
+    // Kept in name order as they were added; a name's duplicate values stay in their wire order.
     let headers = headers.as_slice();
 
     let mut signed_headers = String::with_capacity(
@@ -219,20 +251,22 @@ fn string_to_sign<H: AsRef<str>>(
     );
     let mut previous: Option<&str> = None;
     for (name, _) in headers {
-        if previous != Some(name) {
+        if !previous.is_some_and(|p| p.eq_ignore_ascii_case(name)) {
             if previous.is_some() {
                 signed_headers.push(';');
             }
-            signed_headers.push_str(name);
+            signed_headers.extend(name.chars().map(|c| c.to_ascii_lowercase()));
         }
         previous = Some(name);
     }
 
     let in_the_clear = token.is_none()
         && r.canonical_query.is_empty()
-        && headers
-            .iter()
-            .all(|(name, _)| PUBLIC_HEADERS.contains(&name.as_ref()));
+        && headers.iter().all(|(name, _)| {
+            PUBLIC_HEADERS
+                .iter()
+                .any(|public| public.eq_ignore_ascii_case(name))
+        });
     let prefix: [&[u8]; 10] = [
         SIGV4_ALGORITHM.as_bytes(),
         b"\n",

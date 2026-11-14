@@ -18,6 +18,7 @@
 //! service (the wire path encoded once more, or for an S3 signing name encoded once).
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::RwLock;
 
 use busbar_contract::abi::sdk::chip::{Refused, SealedValue};
@@ -237,7 +238,7 @@ pub struct SigV4Binding {
     params: SigV4Params,
     credential: Option<SigningCredential<'static>>,
     /// Today's key and, ahead of midnight, tomorrow's.
-    keys: RwLock<Vec<DayKey>>,
+    keys: RwLock<VecDeque<DayKey>>,
 }
 
 impl std::fmt::Debug for SigV4Binding {
@@ -256,7 +257,7 @@ impl SigV4Binding {
         Self {
             params,
             credential,
-            keys: RwLock::new(Vec::new()),
+            keys: RwLock::new(VecDeque::new()),
         }
     }
 
@@ -294,13 +295,20 @@ impl SigV4Binding {
         if keys.iter().any(|k| k.datestamp == datestamp) {
             return;
         }
-        keys.push(DayKey {
-            datestamp: datestamp.to_string(),
-            key,
-        });
-        keys.sort_by(|a, b| a.datestamp.cmp(&b.datestamp));
+        // Kept oldest first as they are added (no two hold one date); the oldest past two goes.
+        let at = keys
+            .iter()
+            .take_while(|k| k.datestamp.as_str() < datestamp)
+            .count();
+        keys.insert(
+            at,
+            DayKey {
+                datestamp: datestamp.to_string(),
+                key,
+            },
+        );
         while keys.len() > 2 {
-            keys.remove(0);
+            keys.pop_front();
         }
     }
 
@@ -434,8 +442,9 @@ impl SigV4Binding {
         .map_err(|Refused(reason)| reason)?;
 
         // `AWS4-HMAC-SHA256 Credential=<id>/<scope>, SignedHeaders=<names>, Signature=`, built on
-        // the stack (the SDK copies it into the field), or in one exactly sized allocation when
-        // it is longer than [`AUTHORIZATION_STACK`].
+        // the stack (the SDK copies it into the field), or, when it is longer than
+        // [`AUTHORIZATION_STACK`], handed to the SDK piece by piece (it copies each into the field,
+        // in order: the same bytes), never joined here first.
         let pieces: [&str; 14] = [
             sigv4::SIGV4_ALGORITHM,
             " Credential=",
@@ -453,32 +462,29 @@ impl SigV4Binding {
             ", Signature=",
         ];
         let total: usize = pieces.iter().map(|p| p.len()).sum();
+        // A legal header value is one whose every byte is legal: the pieces are checked as the
+        // joined value would be.
+        if !pieces.iter().all(|piece| is_legal_header_value(piece)) {
+            return Err(AUTHORIZATION_UNSENDABLE);
+        }
         let mut stack = [0_u8; AUTHORIZATION_STACK];
-        let heap: String;
-        let authorization: &str = if total <= stack.len() {
+        let prefix = if total <= stack.len() {
             let mut at = 0;
             for piece in pieces {
                 stack[at..at + piece.len()].copy_from_slice(piece.as_bytes());
                 at += piece.len();
             }
-            std::str::from_utf8(&stack[..total]).expect("joined text is text")
+            Parts::new().public(&stack[..total])
         } else {
-            heap = pieces.concat();
-            &heap
+            pieces
+                .iter()
+                .fold(Parts::new(), |parts, piece| parts.public(piece.as_bytes()))
         };
-
-        if !is_legal_header_value(authorization) {
-            return Err(AUTHORIZATION_UNSENDABLE);
-        }
         let mut fields: Fields<'f> =
             Small::with_capacity(3 + usize::from(cred.session_token.is_some()));
         fields.push((
             AUTHORIZATION,
-            FieldValue::Sealed(
-                Parts::new()
-                    .public(authorization.as_bytes())
-                    .sealed(signed.signature.field()),
-            ),
+            FieldValue::Sealed(prefix.sealed(signed.signature.field())),
         ));
         fields.push((X_AMZ_DATE, FieldValue::Public(Text::Time(time))));
         fields.push((

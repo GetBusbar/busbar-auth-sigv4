@@ -27,7 +27,8 @@
 //! so the log does not tell an unknown AccessKeyId from a bad signature either. No secret, no
 //! signature, no token, no body is ever written anywhere.
 
-use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zeroize::Zeroizing;
 
@@ -355,21 +356,19 @@ pub fn verify_inbound_sigv4<S: AsRef<str>, H: AsRef<str>>(
         prev = Some(name);
     }
 
-    // The request's lines by lowercased name (a stable sort keeps each name's values in request
-    // order), so each signed name is a binary search: never a scan of every line per signed name,
-    // whose cost an unauthenticated client would choose. A name already lowercase is borrowed.
-    let mut by_name: Vec<(Cow<'_, str>, &str)> = req
-        .headers
-        .iter()
-        .map(|(k, v)| (ascii_lowercase(k.as_ref()), v.as_ref()))
-        .collect();
-    by_name.sort_by(|a, b| a.0.cmp(&b.0));
+    // The request's lines by name, ASCII case-insensitive, kept in that order as they are read (a
+    // line's place in the request breaks a tie, so each name's values stay in request order), so
+    // each signed name is one ordered lookup: never a scan of every line per signed name, whose
+    // cost an unauthenticated client would choose. Each name is read in place, never copied.
+    let mut by_name: BTreeMap<(AsciiCi<'_>, usize), &str> = BTreeMap::new();
+    for (at, (k, v)) in req.headers.iter().enumerate() {
+        by_name.insert((AsciiCi(k.as_ref()), at), v.as_ref());
+    }
     // Borrowed from the request: no copy of any value (a signed token line included) to wipe.
     let mut selected: Vec<(&str, &str)> = Vec::with_capacity(req.headers.len());
     for name in signed() {
-        let start = by_name.partition_point(|(k, _)| k.as_ref() < name);
         let before = selected.len();
-        for (_, value) in by_name[start..].iter().take_while(|(k, _)| k == name) {
+        for value in lines_named(&by_name, name) {
             selected.push((name, value));
         }
         if selected.len() == before {
@@ -397,13 +396,47 @@ pub fn verify_inbound_sigv4<S: AsRef<str>, H: AsRef<str>>(
     }
 }
 
-/// `s` ASCII-lowercased (`str::to_ascii_lowercase`), borrowed when it already is.
-fn ascii_lowercase(s: &str) -> Cow<'_, str> {
-    if s.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(s.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(s)
+/// A header name ordered and compared as its ASCII-lowercased bytes (`str::to_ascii_lowercase`),
+/// read in place: no lowercased copy is made.
+#[derive(Clone, Copy, Debug)]
+struct AsciiCi<'a>(&'a str);
+
+impl Ord for AsciiCi<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(other.0.bytes().map(|b| b.to_ascii_lowercase()))
     }
+}
+
+impl PartialOrd for AsciiCi<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for AsciiCi<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiCi<'_> {}
+
+/// The values of the lines named `name` (ASCII case-insensitive), in request order.
+fn lines_named<'s>(
+    by_name: &'s BTreeMap<(AsciiCi<'s>, usize), &'s str>,
+    name: &'s str,
+) -> impl Iterator<Item = &'s str> + 's {
+    by_name
+        .range((AsciiCi(name), 0)..=(AsciiCi(name), usize::MAX))
+        .map(|(_, value)| *value)
+}
+
+/// Whether `names` holds `name` (ASCII case-insensitive).
+fn names_hold<'s>(names: &BTreeSet<AsciiCi<'s>>, name: &'s str) -> bool {
+    names.contains(&AsciiCi(name))
 }
 
 /// A header value as the kernel's `HeaderValue::to_str` read it: the text when every byte is
@@ -440,16 +473,20 @@ pub struct Request<'a> {
 
 impl std::fmt::Debug for Request<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<std::borrow::Cow<'_, str>> = self
-            .lines
-            .iter()
-            .map(|(n, _)| String::from_utf8_lossy(n))
-            .collect();
+        /// The lines' names, as a list.
+        struct Names<'a>(&'a [(&'a [u8], &'a [u8])]);
+        impl std::fmt::Debug for Names<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_list()
+                    .entries(self.0.iter().map(|(n, _)| String::from_utf8_lossy(n)))
+                    .finish()
+            }
+        }
         f.debug_struct("Request")
             .field("method", &String::from_utf8_lossy(self.method))
             .field("path", &String::from_utf8_lossy(self.path))
             .field("query", &self.query.map(|_| "<redacted>"))
-            .field("lines", &names)
+            .field("lines", &Names(&self.lines))
             .field("body_len", &self.body.map(<[u8]>::len))
             .field("now", &self.now)
             .field("authority", &String::from_utf8_lossy(self.authority))
@@ -567,12 +604,22 @@ const ACCESS_KEY_ID_LOG_CAP: usize = 128;
 
 /// The client's AccessKeyId as the log carries it: its first [`ACCESS_KEY_ID_LOG_CAP`] characters,
 /// escaped (`char::escape_debug`), so a tab, a quote or a megabyte of text in the header cannot
-/// forge a field or flood the log.
+/// forge a field or flood the log. Written straight into the log line.
+struct ShownId<'a>(&'a str);
+
+impl std::fmt::Display for ShownId<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for c in self.0.chars().take(ACCESS_KEY_ID_LOG_CAP) {
+            std::fmt::Display::fmt(&c.escape_debug(), f)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`ShownId`]'s text.
+#[cfg(test)]
 fn shown_id(id: &str) -> String {
-    id.chars()
-        .take(ACCESS_KEY_ID_LOG_CAP)
-        .flat_map(char::escape_debug)
-        .collect()
+    ShownId(id).to_string()
 }
 
 /// A REJECT, its reason logged at `info` in the plugin's own log (module `sigv4`): an end-user
@@ -613,20 +660,16 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
     // Borrowed from the request: every name match below is ASCII case-insensitive.
     // The client-supplied list is parsed ONCE (sorted, so each query is a binary search): scanning
     // it per request line would cost lines x names on a request that is rejected anyway.
-    let mut signed_names: Vec<Cow<'_, str>> = parsed
+    let mut signed_names: BTreeSet<AsciiCi<'_>> = BTreeSet::new();
+    for name in parsed
         .signed_headers
         .split(';')
         .map(str::trim)
         .filter(|h| !h.is_empty())
-        .map(ascii_lowercase)
-        .collect();
-    signed_names.sort_unstable();
-    signed_names.dedup();
-    let signed = |name: &str| {
-        signed_names
-            .binary_search_by(|h| h.bytes().cmp(name.bytes().map(|b| b.to_ascii_lowercase())))
-            .is_ok()
-    };
+    {
+        signed_names.insert(AsciiCi(name));
+    }
+    let signed = |name: &str| names_hold(&signed_names, name);
     let mut headers: Vec<(&str, &str)> = Vec::new();
     for (name, value) in &req.lines {
         let Some(name) = std::str::from_utf8(name).ok().filter(|n| signed(n)) else {
@@ -713,7 +756,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
                 module = "sigv4",
                 reason = "credential-unavailable",
                 service_error,
-                access_key_id = %shown_id(parsed.access_key_id),
+                access_key_id = %ShownId(parsed.access_key_id),
                 "sigv4 inbound request rejected: the host's records.secret did not answer"
             );
             return Judgement::Reject;
@@ -729,7 +772,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
         tracing::warn!(
             module = "sigv4",
             reason = "secret-not-utf8",
-            access_key_id = %shown_id(parsed.access_key_id),
+            access_key_id = %ShownId(parsed.access_key_id),
             "sigv4 inbound request rejected: the stored secret is not UTF-8"
         );
         Judgement::Reject
@@ -741,7 +784,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
         tracing::info!(
             module = "sigv4",
             reason,
-            access_key_id = %shown_id(parsed.access_key_id),
+            access_key_id = %ShownId(parsed.access_key_id),
             "sigv4 inbound request rejected"
         );
         Judgement::Reject

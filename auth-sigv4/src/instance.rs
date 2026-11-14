@@ -12,10 +12,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use foldhash::HashMap;
-use smallvec::SmallVec;
-
-use crate::signing::{CredentialView, Field, Findings, SigV4Binding, SignFacts};
+use crate::signing::{Fields, SigV4Binding, SignFacts, SigningCredential};
 
 /// How often `tick` re-checks the SigV4 day keys while a binding is open.
 const PREDERIVE_TICK_NS: u64 = 60 * 1_000_000_000;
@@ -203,8 +200,6 @@ impl SigV4 {
                     let credential = match parsed {
                         Ok(c) => c,
                         Err(findings) => {
-                            // TODO(cold): a refused caller credential's reason, built on the
-                            // failure that reports it.
                             let reason = findings
                                 .iter()
                                 .map(|f| format!("caller credential: {f}"))
@@ -222,21 +217,6 @@ impl SigV4 {
                 Ok(fields) => Signed::Fields(fields),
                 Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
             }
-            Who::Caller(Some(caller)) => {
-                let parsed = std::str::from_utf8(caller)
-                    .map_err(|_| Findings::one("the credential is not UTF-8"))
-                    .and_then(CredentialView::parse);
-                match parsed {
-                    Ok(credential) => binding.sign_lent(credential, &facts),
-                    Err(findings) => {
-                        return Some(Signed::Failed(Cow::Owned(caller_refusal(findings))));
-                    }
-                }
-            }
-        };
-        Some(match signed {
-            Ok(fields) => Signed::Fields(fields),
-            Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
         })
     }
 

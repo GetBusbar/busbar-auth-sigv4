@@ -13,7 +13,6 @@
 //! the string-to-sign's HMAC and the signature stay in the SDK's sealed values on every path.
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 
 use busbar_contract::abi::sdk::chip::{CredentialPart as Part, Digest, Refused, SealedValue};
 use busbar_contract::abi::sdk::cred::Cred;
@@ -23,10 +22,8 @@ use zeroize::Zeroizing;
 
 use crate::inbound::X_AMZ_SECURITY_TOKEN;
 use crate::sigv4::{SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
-use crate::text::{Page, Wide};
+use crate::small::Small;
 
-/// The request a signature covers. `headers` are (name, value) pairs in any order; names are
-/// case-insensitive and values are normalized here, so a caller lends what it was sent.
 pub(crate) struct Aws4Request<'a, H = String> {
     pub region: &'a str,
     pub service: &'a str,
@@ -87,24 +84,28 @@ pub(crate) fn derive_day_key(
     key
 }
 
-/// [`derive_day_key`] over a sealed credential.
-#[cfg(test)]
-pub(crate) fn day_key(secret: &Cred, date: &str, region: &str, service: &str) -> SealedValue {
-    derive_day_key(Secret::Own(secret), date, region, service)
-}
+/// The signed header names whose values never carry credential material: request facts every
+/// SigV4 client sends in the clear. A canonical request whose signed names are all here (and that
+/// has no query and no session token) is hashed outside the SDK's wiped custody (module docs).
+/// Exact lowercase names, never a prefix.
+const PUBLIC_HEADERS: [&str; 12] = [
+    "accept",
+    "amz-sdk-invocation-id",
+    "amz-sdk-request",
+    "content-length",
+    "content-md5",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-amz-api-version",
+    "x-amz-content-sha256",
+    "x-amz-date",
+    "x-amz-target",
+];
 
-/// One header line of the canonical request: where its lowercased name and its value sit in the
-/// buffers the lines were written to, and its place in the request (a duplicate name keeps its
-/// values in request order).
-struct Line {
-    name: (usize, usize),
-    value: Value,
-    order: usize,
-}
-
-/// A header value: normalized text in the value buffer, or the sealed session token.
-enum Value {
-    Text((usize, usize)),
+/// One canonical header: its lowercase name and its value as sent, or the session token's slot.
+enum Value<'a> {
+    Sent(&'a str),
     Token,
 }
 
@@ -118,46 +119,17 @@ impl Default for Value<'_> {
 /// The signed lines a request is expected to carry at most without a heap list.
 const INLINE_LINES: usize = 8;
 
-/// `name` as its canonical (lowercase) form is read: an ASCII name borrowed AS SENT, lowercased only
-/// where it is compared ([`name_cmp`], `eq_ignore_ascii_case`) and written ([`public_lowercase`]);
-/// any other name lowercased as `str::to_lowercase` lowercases it. Read through those, both are
-/// exactly the name `str::to_lowercase` makes.
+/// `name` lowercased as `str::to_lowercase` lowercases it, borrowed when it already is.
 fn lowercase(name: &str) -> Cow<'_, str> {
     if name.is_ascii() {
-        Cow::Borrowed(name)
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        }
     } else {
         Cow::Owned(name.to_lowercase())
     }
-}
-
-/// The canonical order of two names read through [`lowercase`]: their ASCII-lowercased bytes.
-fn name_cmp(a: &str, b: &str) -> Ordering {
-    a.bytes()
-        .map(|c| c.to_ascii_lowercase())
-        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-}
-
-/// `name` ASCII-lowercased into `out`, a stack chunk at a time (the same bytes as one write).
-fn public_lowercase(out: &mut impl Canonical, name: &str) {
-    let mut chunk = [0_u8; 64];
-    for piece in name.as_bytes().chunks(chunk.len()) {
-        let lowered = &mut chunk[..piece.len()];
-        lowered.copy_from_slice(piece);
-        lowered.make_ascii_lowercase();
-        out.public(lowered);
-    }
-}
-
-/// Add `line` after every line whose name orders at or before its own ([`name_cmp`]): the lines are
-/// in canonical order as they are added, and the lines of one name keep the order they came in.
-fn insert_ordered<'a>(
-    headers: &mut Small<(Cow<'a, str>, Value<'a>), INLINE_LINES>,
-    line: (Cow<'a, str>, Value<'a>),
-) {
-    let at = headers
-        .as_slice()
-        .partition_point(|(name, _)| name_cmp(name, &line.0) != Ordering::Greater);
-    headers.insert(at, line);
 }
 
 /// Where the canonical request's bytes go: public bytes, and the session token's normalized value.
@@ -174,17 +146,8 @@ fn normalized(out: &mut impl Canonical, value: &[u8]) {
         if wrote {
             out.public(b" ");
         }
-        Some(Token::Lent(text)) => {
-            let (name_from, value_from) = (names.len(), values.len());
-            names.push_str(X_AMZ_SECURITY_TOKEN);
-            values.push_spaced(text);
-            lines.push(Line {
-                name: (name_from, names.len()),
-                value: Value::Text((value_from, values.len())),
-                order: lines.len(),
-            });
-        }
-        None => {}
+        out.public(run);
+        wrote = true;
     }
 }
 
@@ -203,19 +166,18 @@ fn emit(
     out.public(b"\n");
     let mut previous: Option<&str> = None;
     for (name, value) in headers {
-        if previous.is_some_and(|p| p.eq_ignore_ascii_case(name)) {
+        if previous == Some(name) {
             out.public(b",");
         } else {
             if previous.is_some() {
                 out.public(b"\n");
             }
-            public_lowercase(out, name);
+            out.public(name.as_bytes());
             out.public(b":");
         }
-        match (&line.value, &sealed_token) {
-            (Value::Text(range), _) => canonical.push(Part::Public(&value_bytes[range.0..range.1])),
-            (Value::Token, Some(sealed)) => canonical.push(Part::Value(sealed)),
-            (Value::Token, None) => {}
+        match value {
+            Value::Sent(v) => normalized(out, v.as_bytes()),
+            Value::Token => out.token(),
         }
         previous = Some(name);
     }
@@ -267,21 +229,19 @@ fn string_to_sign<H: AsRef<str>>(
     for (name, value) in r.headers {
         let (name, value) = (name.as_ref(), value.as_ref());
         if token.is_none() || !name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
-            insert_ordered(&mut headers, (lowercase(name), Value::Sent(value)));
+            headers.push((lowercase(name), Value::Sent(value)));
         }
     }
     let token = match token {
         Some(token) if !token.is_text() => return Err(Refused("the session token is not text")),
         Some(token) => {
-            insert_ordered(
-                &mut headers,
-                (Cow::Borrowed(X_AMZ_SECURITY_TOKEN), Value::Token),
-            );
+            headers.push((Cow::Borrowed(X_AMZ_SECURITY_TOKEN), Value::Token));
             Some(token.normalize_ascii_spaces())
         }
         None => None,
     };
-    // Kept in name order as they were added; a name's duplicate values stay in their wire order.
+    // Stable order preserves duplicate header values in their wire order.
+    headers.as_mut_slice().sort_by(|a, b| a.0.cmp(&b.0));
     let headers = headers.as_slice();
 
     let mut signed_headers = String::with_capacity(
@@ -292,22 +252,20 @@ fn string_to_sign<H: AsRef<str>>(
     );
     let mut previous: Option<&str> = None;
     for (name, _) in headers {
-        if !previous.is_some_and(|p| p.eq_ignore_ascii_case(name)) {
+        if previous != Some(name) {
             if previous.is_some() {
                 signed_headers.push(';');
             }
-            signed_headers.extend(name.chars().map(|c| c.to_ascii_lowercase()));
+            signed_headers.push_str(name);
         }
         previous = Some(name);
     }
 
     let in_the_clear = token.is_none()
         && r.canonical_query.is_empty()
-        && headers.iter().all(|(name, _)| {
-            PUBLIC_HEADERS
-                .iter()
-                .any(|public| public.eq_ignore_ascii_case(name))
-        });
+        && headers
+            .iter()
+            .all(|(name, _)| PUBLIC_HEADERS.contains(&name.as_ref()));
     let prefix: [&[u8]; 10] = [
         SIGV4_ALGORITHM.as_bytes(),
         b"\n",
@@ -365,23 +323,36 @@ fn compose_text(prefix: &[&[u8]; 10], hash: Part<'_>) -> SealedValue {
         Part::Public(prefix[9]),
         Part::Public(SIGNATURE_TERMINATION.as_bytes()),
         Part::Public(b"\n"),
-        Part::Value(&hash),
-    ]))
+        hash,
+    ])
 }
 
-/// Sign `request` under `key`, writing the `SignedHeaders` list to `signed_headers`.
-pub(crate) fn sign_into<H: AsRef<str>>(
-    key: &SealedValue,
-    request: &Aws4Request<'_, H>,
-    token: Option<Token<'_>>,
-    signed_headers: &mut Page,
-) -> Result<SealedValue, Refused> {
-    let text = string_to_sign(request, token, signed_headers)?;
-    Ok(key.hmac_sha256(&text).hex_lower())
+/// An upper bound of the canonical request's public bytes (each value counted unnormalized).
+fn sealed_capacity<H: AsRef<str>>(
+    r: &Aws4Request<'_, H>,
+    headers: &[(Cow<'_, str>, Value<'_>)],
+    signed_headers: &str,
+) -> usize {
+    let lines: usize = headers
+        .iter()
+        .map(|(name, value)| {
+            name.len()
+                + 2
+                + match value {
+                    Value::Sent(v) => v.len(),
+                    Value::Token => 0,
+                }
+        })
+        .sum();
+    r.method.len()
+        + r.canonical_uri.len()
+        + r.canonical_query.len()
+        + lines
+        + signed_headers.len()
+        + r.payload_hash.len()
+        + 6
 }
 
-/// [`sign_into`] with the list returned beside the signature.
-#[cfg(test)]
 pub(crate) fn sign<H: AsRef<str>>(
     key: &SealedValue,
     request: &Aws4Request<'_, H>,
@@ -395,16 +366,13 @@ pub(crate) fn sign<H: AsRef<str>>(
     })
 }
 
-/// Whether `presented` is the signature `request` carries under the day key `secret` derives.
 pub(crate) fn verify<H: AsRef<str>>(
-    secret: Secret<'_>,
+    secret: &Cred,
     request: &Aws4Request<'_, H>,
     presented: &str,
 ) -> bool {
-    let key = derive_day_key(secret, request.datestamp, request.region, request.service);
-    let mut signed_headers = Page::new();
-    sign_into(&key, request, None, &mut signed_headers)
-        .is_ok_and(|signature| signature.verify_eq(presented.as_bytes()))
+    let key = day_key(secret, request.datestamp, request.region, request.service);
+    sign(&key, request, None).is_ok_and(|signed| signed.signature.verify_eq(presented.as_bytes()))
 }
 
 #[cfg(test)]

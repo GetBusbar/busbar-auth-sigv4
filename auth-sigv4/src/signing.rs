@@ -124,7 +124,7 @@ impl std::fmt::Debug for FieldValue {
 /// The findings against a credential that cannot sign, in the order they are reported: at most one
 /// each for the access key id, the secret and the session token, or the shape alone.
 #[derive(Clone, Copy)]
-pub(crate) struct Findings([Option<&'static str>; 3]);
+pub(crate) struct Findings(pub(crate) [Option<&'static str>; 3]);
 
 impl Findings {
     /// One finding.
@@ -184,11 +184,6 @@ impl<'a> CredentialView<'a> {
     }
 }
 
-/// `findings` as the list `SigningCredential::parse` answers.
-fn findings_list(findings: Findings) -> Vec<&'static str> {
-    findings.iter().collect()
-}
-
 /// A credential split for signing: the secret and the session token are each held redacted
 /// by the shared SDK and wiped on drop.
 pub struct SigningCredential<'a> {
@@ -219,7 +214,7 @@ impl SigningCredential<'static> {
     /// Every finding, in order ([`CREDENTIAL_SHAPE`] alone when there is no `:` at all), each
     /// naming what is wrong and never the credential's bytes.
     pub fn parse(raw: &str) -> Result<Self, Vec<&'static str>> {
-        let view = CredentialView::parse(raw).map_err(findings_list)?;
+        let view = CredentialView::parse(raw).map_err(crate::cold::findings_list)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "config: an operator's credential is copied into sealed custody once, when its binding opens"

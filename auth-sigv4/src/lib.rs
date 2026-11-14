@@ -157,6 +157,7 @@ mod settings_style;
 )]
 mod sigv4;
 // busbar:request-path
+mod cold;
 #[cfg_attr(
     not(test),
     deny(

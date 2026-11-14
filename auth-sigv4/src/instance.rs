@@ -57,20 +57,6 @@ pub(crate) enum Signed {
     Failed(Cow<'static, str>),
 }
 
-/// The reason a caller's credential cannot sign: one `caller credential: <finding>` per finding, joined
-/// by `; `.
-fn caller_refusal(findings: Findings) -> String {
-    let mut pieces: SmallVec<[&str; 6]> = SmallVec::new();
-    for (i, finding) in findings.iter().enumerate() {
-        if i > 0 {
-            pieces.push("; ");
-        }
-        pieces.push("caller credential: ");
-        pieces.push(finding);
-    }
-    pieces.concat()
-}
-
 /// One plugin instance: the `VerifyPlugin` and `OutboundPlugin` the door kit serves.
 pub struct SigV4 {
     generation: AtomicU64,
@@ -208,7 +194,7 @@ impl SigV4 {
                 match parsed {
                     Ok(credential) => binding.sign_lent(credential, &facts),
                     Err(findings) => {
-                        return Signed::Failed(Cow::Owned(caller_refusal(findings)));
+                        return Signed::Failed(Cow::Owned(crate::cold::caller_refusal(findings)));
                     }
                 }
             }

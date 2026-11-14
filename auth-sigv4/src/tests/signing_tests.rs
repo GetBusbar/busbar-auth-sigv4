@@ -207,14 +207,14 @@ fn a_credential_splits_on_the_first_two_colons_and_refuses_a_missing_half() {
         (
             c.access_key_id.clone(),
             plain(vec![(
-                "secret".into(),
+                "secret",
                 FieldValue::Sealed(Parts::new().sealed(c.secret.field())),
             )])[0]
                 .1
                 .clone(),
             c.session_token.as_ref().map(|token| {
                 plain(vec![(
-                    "token".into(),
+                    "token",
                     FieldValue::Sealed(Parts::new().sealed(token.field())),
                 )])[0]
                     .1

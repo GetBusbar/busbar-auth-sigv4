@@ -19,8 +19,27 @@ pub const SIGV4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
 pub const SIGNATURE_TERMINATION: &str = "aws4_request";
 
 /// Lowercase hex SHA-256 of `data`.
+#[cfg(test)]
 pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(digest::digest(&digest::SHA256, data))
+    sha256_hex64(data).as_str().to_owned()
+}
+
+/// A lowercase hex SHA-256, held on the stack.
+pub(crate) struct Hex64([u8; 64]);
+
+impl Hex64 {
+    /// The 64 hex digits.
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("hex digits are ASCII")
+    }
+}
+
+/// Lowercase hex SHA-256 of `data`, without a heap copy.
+pub(crate) fn sha256_hex64(data: &[u8]) -> Hex64 {
+    let mut out = [0_u8; 64];
+    hex::encode_to_slice(digest::digest(&digest::SHA256, data), &mut out)
+        .expect("a SHA-256 is 64 hex digits");
+    Hex64(out)
 }
 
 /// Append `b` URI-encoded per SigV4: a byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), or `/`
@@ -41,6 +60,7 @@ fn push_encoded(out: &mut String, b: u8, keep_slash: bool) {
 /// SigV4 URI-encode a request path: every byte outside the unreserved set (`A-Z a-z 0-9 - _ . ~`)
 /// and `/` becomes `%XX` (uppercase hex). The inbound check derives the canonical URI with it
 /// over the received path.
+#[cfg(test)]
 pub fn uri_encode_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for &b in path.as_bytes() {
@@ -65,14 +85,55 @@ pub fn canonical_uri(path: &str, service: &str) -> String {
     if SINGLE_ENCODED_SERVICES.contains(&service) {
         encode_path_once(path)
     } else {
-        uri_encode_path(&normalize_path(path))
+        normalize_and_encode(path)
     }
 }
 
-/// `path` normalized as AWS normalizes a non-S3 canonical URI: empty and `.` segments dropped (so
+/// Whether SigV4 sends `b` as itself (the unreserved set).
+fn unreserved(b: u8) -> bool {
+    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~')
+}
+
+/// [`uri_encode_path`] of [`normalize_path`] of `path`, in one pass into one exactly reserved
+/// allocation: each kept segment is encoded as it is appended, and a `..` truncates the output
+/// back to the start of the segment before it (an encoded segment holds no `/`, so that is the
+/// output's last `/`).
+fn normalize_and_encode(path: &str) -> String {
+    let escapes = path
+        .bytes()
+        .filter(|&b| !unreserved(b) && b != b'/')
+        .count();
+    let mut out = String::with_capacity(path.len() + 2 * escapes + 1);
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if let Some(at) = out.rfind('/') {
+                    out.truncate(at);
+                }
+            }
+            s => {
+                out.push('/');
+                for &b in s.as_bytes() {
+                    push_encoded(&mut out, b, true);
+                }
+            }
+        }
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    let trailing = path.contains('/') && matches!(last, "" | "." | "..");
+    if out.is_empty() || trailing {
+        out.push('/');
+    }
+    out
+}
+
+/// `path` normalized as AWS normalizes a non-S3 canonical URI (the oracle [`normalize_and_encode`]
+/// is pinned against): empty and `.` segments dropped (so
 /// `//` collapses), each `..` removing the segment before it (never above the root), the result
 /// rooted at `/` and keeping a trailing `/` when the path ends in one (or in `.` / `..`). An empty
 /// path is `/`.
+#[cfg(test)]
 fn normalize_path(path: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     for segment in path.split('/') {
@@ -134,9 +195,13 @@ fn escaped_byte(b: &[u8], i: usize) -> Option<u8> {
 
 /// One query name or value in SigV4's canonical form: its `%XX` escapes decoded once (a `%` that
 /// does not open two hex digits is a literal `%`), then every byte URI-encoded over the unreserved
-/// set with uppercase hex. Idempotent over the canonical form.
-fn canonical_query_component(raw: &str) -> Zeroizing<String> {
+/// set with uppercase hex. Idempotent over the canonical form. A component made only of unreserved
+/// bytes is its own canonical form and is borrowed; any other is built in a wiped buffer.
+fn canonical_query_component(raw: &str) -> Component<'_> {
     let b = raw.as_bytes();
+    if b.iter().all(|&c| unreserved(c)) {
+        return Component::Borrowed(raw);
+    }
 
     let mut out = Zeroizing::new(String::with_capacity(b.len().saturating_mul(3)));
     let mut i = 0;
@@ -152,7 +217,22 @@ fn canonical_query_component(raw: &str) -> Zeroizing<String> {
             }
         }
     }
-    out
+    Component::Owned(out)
+}
+
+/// A canonical query name or value: the raw text when it is already canonical, else a wiped copy.
+enum Component<'a> {
+    Borrowed(&'a str),
+    Owned(Zeroizing<String>),
+}
+
+impl Component<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
 }
 
 /// The CANONICAL QUERY STRING an outbound request is signed over, from the query as it will be
@@ -165,7 +245,7 @@ pub fn canonical_query(query: Option<&str>) -> String {
     let Some(q) = query.filter(|q| !q.is_empty()) else {
         return String::new();
     };
-    let mut pairs: Vec<(Zeroizing<String>, Zeroizing<String>)> = q
+    let mut pairs: Vec<(Component<'_>, Component<'_>)> = q
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|pair| {
@@ -176,7 +256,7 @@ pub fn canonical_query(query: Option<&str>) -> String {
     pairs.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
     let capacity = pairs
         .iter()
-        .map(|(k, v)| k.len() + v.len() + 1)
+        .map(|(k, v)| k.as_str().len() + v.as_str().len() + 1)
         .sum::<usize>()
         + pairs.len().saturating_sub(1);
 
@@ -185,16 +265,61 @@ pub fn canonical_query(query: Option<&str>) -> String {
         if i > 0 {
             out.push('&');
         }
-        out.push_str(k);
+        out.push_str(k.as_str());
         out.push('=');
-        out.push_str(v);
+        out.push_str(v.as_str());
     }
     out
 }
 
-/// Convert seconds since the epoch (1970-01-01 UTC) to (amzdate `YYYYMMDDTHHMMSSZ`, datestamp
-/// `YYYYMMDD`). Pure UTC, no external date crate (a public-domain civil-from-days algorithm).
-pub fn format_amz_time(epoch_secs: u64) -> (String, String) {
+/// A request time as SigV4 writes it, on the stack: `YYYYMMDDTHHMMSSZ` and its `YYYYMMDD` date
+/// (a year past 9999 is written in full, as `{year:04}` writes it).
+pub(crate) struct AmzTime {
+    buf: [u8; 32],
+    len: u8,
+    date_len: u8,
+}
+
+impl AmzTime {
+    /// The `x-amz-date` value.
+    pub(crate) fn amzdate(&self) -> &str {
+        std::str::from_utf8(&self.buf[..usize::from(self.len)]).expect("ASCII digits")
+    }
+
+    /// The credential scope's date.
+    pub(crate) fn datestamp(&self) -> &str {
+        std::str::from_utf8(&self.buf[..usize::from(self.date_len)]).expect("ASCII digits")
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.buf[usize::from(self.len)] = byte;
+        self.len += 1;
+    }
+
+    /// `n` in decimal, zero-padded to `width` digits (wider when it needs more).
+    fn push_padded(&mut self, n: u64, width: usize) {
+        let mut digits = [0_u8; 20];
+        let mut at = digits.len();
+        let mut n = n;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for _ in (digits.len() - at)..width {
+            self.push(b'0');
+        }
+        for &d in &digits[at..] {
+            self.push(d);
+        }
+    }
+}
+
+/// [`format_amz_time`] without a heap allocation.
+pub(crate) fn amz_time(epoch_secs: u64) -> AmzTime {
     let days = (epoch_secs / SECS_PER_DAY) as i64;
     let sod = epoch_secs % SECS_PER_DAY;
     let (h, mi, s) = (sod / SECS_PER_HOUR, (sod % SECS_PER_HOUR) / 60, sod % 60);
@@ -210,10 +335,30 @@ pub fn format_amz_time(epoch_secs: u64) -> (String, String) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { year + 1 } else { year };
 
-    (
-        format!("{year:04}{month:02}{day:02}T{h:02}{mi:02}{s:02}Z"),
-        format!("{year:04}{month:02}{day:02}"),
-    )
+    let mut t = AmzTime {
+        buf: [0; 32],
+        len: 0,
+        date_len: 0,
+    };
+    // `epoch_secs` is unsigned, so the year is at least 1970.
+    t.push_padded(year.unsigned_abs(), 4);
+    t.push_padded(month.unsigned_abs(), 2);
+    t.push_padded(day.unsigned_abs(), 2);
+    t.date_len = t.len;
+    t.push(b'T');
+    t.push_padded(h, 2);
+    t.push_padded(mi, 2);
+    t.push_padded(s, 2);
+    t.push(b'Z');
+    t
+}
+
+/// Convert seconds since the epoch (1970-01-01 UTC) to (amzdate `YYYYMMDDTHHMMSSZ`, datestamp
+/// `YYYYMMDD`). Pure UTC, no external date crate (a public-domain civil-from-days algorithm).
+#[cfg(test)]
+pub fn format_amz_time(epoch_secs: u64) -> (String, String) {
+    let t = amz_time(epoch_secs);
+    (t.amzdate().to_owned(), t.datestamp().to_owned())
 }
 
 #[cfg(test)]

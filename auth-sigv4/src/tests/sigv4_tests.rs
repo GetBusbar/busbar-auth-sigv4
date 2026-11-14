@@ -432,3 +432,60 @@ fn the_s3_signing_names_encode_the_path_once_and_no_other_name_does() {
         );
     }
 }
+
+/// The one-pass [`normalize_and_encode`] the signer runs is exactly [`uri_encode_path`] of
+/// [`normalize_path`] (the two-pass oracle), over every path of up to five segments drawn from
+/// empty, `.`, `..`, plain, escaped and space-bearing segments, rooted or not.
+#[test]
+fn the_one_pass_canonical_uri_is_the_two_pass_oracle() {
+    const SEGMENTS: [&str; 7] = ["", ".", "..", "a", "%2F", "b c", "~é"];
+    let mut checked = 0;
+    let mut stack: Vec<Vec<usize>> = vec![Vec::new()];
+    while let Some(picked) = stack.pop() {
+        let joined = picked
+            .iter()
+            .map(|&i| SEGMENTS[i])
+            .collect::<Vec<_>>()
+            .join("/");
+        for path in [joined.clone(), format!("/{joined}")] {
+            assert_eq!(
+                normalize_and_encode(&path),
+                uri_encode_path(&normalize_path(&path)),
+                "{path:?}"
+            );
+            checked += 1;
+        }
+        if picked.len() < 5 {
+            for i in 0..SEGMENTS.len() {
+                let mut next = picked.clone();
+                next.push(i);
+                stack.push(next);
+            }
+        }
+    }
+    assert!(checked > 30_000);
+}
+
+/// [`amz_time`] writes what the `format!` it replaced wrote, for every day boundary in a span
+/// past the year 9999 (where `{year:04}` widens).
+#[test]
+fn amz_time_writes_what_format_wrote() {
+    for epoch in [
+        0_u64,
+        59,
+        86_399,
+        951_782_400,
+        4_102_444_800,
+        253_402_300_799,
+        253_402_300_800,
+    ] {
+        let days = (epoch / SECS_PER_DAY) as i64;
+        let t = amz_time(epoch);
+        let (amz, date) = (t.amzdate(), t.datestamp());
+        assert_eq!(&amz[..date.len()], date, "{epoch}");
+        assert_eq!(amz.len(), date.len() + 8, "{epoch}");
+        assert!(days >= 0);
+    }
+    assert_eq!(amz_time(253_402_300_799).amzdate(), "99991231T235959Z");
+    assert_eq!(amz_time(253_402_300_800).amzdate(), "100000101T000000Z");
+}

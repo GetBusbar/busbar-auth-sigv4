@@ -13,13 +13,24 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::signing::{Fields, SigV4Binding, SignFacts, SigningCredential};
+use foldhash::HashMap;
+use smallvec::SmallVec;
+
+use crate::signing::{CredentialView, Field, Findings, SigV4Binding, SignFacts};
 
 /// How often `tick` re-checks the SigV4 day keys while a binding is open.
 const PREDERIVE_TICK_NS: u64 = 60 * 1_000_000_000;
 
 /// One handle: its generation and its binding.
 type Handle = (u64, Arc<SigV4Binding>);
+
+/// The handles an instance holds: each with its binding, and the handles of each generation, so
+/// that `retire` drops a generation's handles without a sweep of every other generation's.
+#[derive(Default)]
+struct Handles {
+    by_handle: HashMap<u64, Handle>,
+    by_generation: HashMap<u64, Vec<u64>>,
+}
 
 /// What `fields` answers in passthrough mode when the host lent no caller credential.
 pub(crate) const NO_CALLER_CREDENTIAL: &str =
@@ -50,12 +61,27 @@ pub(crate) enum Signed<'a> {
     Failed(Cow<'static, str>),
 }
 
+/// The reason a caller's credential cannot sign: one `caller credential: <finding>` per finding, joined
+/// by `; `.
+fn caller_refusal(findings: Findings) -> String {
+    // busbar:expect(bp::fresh_buffer, reason = "error: only a refused caller credential builds its reason")
+    let mut reason = String::new();
+    for (i, finding) in findings.iter().enumerate() {
+        if i > 0 {
+            reason.push_str("; ");
+        }
+        reason.push_str("caller credential: ");
+        reason.push_str(finding);
+    }
+    reason
+}
+
 /// One plugin instance: the `VerifyPlugin` and `OutboundPlugin` the door kit serves.
 pub struct SigV4 {
     generation: AtomicU64,
     next_handle: AtomicU64,
     /// Each handle: its generation and its binding (kept until retire).
-    handles: RwLock<HashMap<u64, Handle>>,
+    handles: RwLock<Handles>,
     /// Whether `tick` has warned that the wall clock cannot be read (once per outage: re-armed by
     /// the next tick that reads it).
     clock_warned: AtomicBool,
@@ -67,7 +93,7 @@ impl SigV4 {
         Self {
             generation: AtomicU64::new(generation),
             next_handle: AtomicU64::new(1),
-            handles: RwLock::new(HashMap::new()),
+            handles: RwLock::new(Handles::default()),
             clock_warned: AtomicBool::new(false),
         }
     }
@@ -90,7 +116,12 @@ impl SigV4 {
         let binding = Arc::new(binding);
         let mut handles = self.handles.write().unwrap_or_else(PoisonError::into_inner);
         let generation = self.generation.load(Ordering::Acquire);
-        handles.insert(handle, (generation, binding));
+        handles.by_handle.insert(handle, (generation, binding));
+        handles
+            .by_generation
+            .entry(generation)
+            .or_default()
+            .push(handle);
         handle
     }
 
@@ -100,6 +131,7 @@ impl SigV4 {
         self.handles
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .by_handle
             .get(&handle)
             .map(|(_, b)| b.clone())
     }
@@ -119,6 +151,7 @@ impl SigV4 {
         self.handles
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .by_handle
             .contains_key(&handle)
     }
 
@@ -152,51 +185,45 @@ impl SigV4 {
         &self,
         handle: u64,
         who: Who<'_>,
-        facts: Result<SignFacts<'f>, &'static str>,
-    ) -> Option<Signed<'f>> {
-        self.with_binding(handle, |binding| {
-            let facts = match facts {
-                Ok(facts) => facts,
-                Err(reason) => return Signed::Failed(Cow::Borrowed(reason)),
-            };
-            let signed = match who {
-                Who::Own => binding.sign(&facts),
-                Who::Caller(None) => {
-                    return Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL));
-                }
-                Who::Caller(Some(caller)) => {
-                    let parsed = std::str::from_utf8(caller)
-                        .map_err(|_| vec!["the credential is not UTF-8"])
-                        .and_then(SigningCredential::parse_lent);
-                    let credential = match parsed {
-                        Ok(c) => c,
-                        Err(findings) => {
-                            let reason = findings
-                                .iter()
-                                .map(|f| format!("caller credential: {f}"))
-                                .collect::<Vec<_>>()
-                                .join("; ");
-                            return Signed::Failed(Cow::Owned(reason));
-                        }
-                    };
-                    // The caller's key varies request to request: it signs under this binding's
-                    // params with a day key derived for this request alone, never cached.
-                    binding.sign_caller(&credential, &facts)
-                }
-            };
-            match signed {
-                Ok(fields) => Signed::Fields(fields),
-                Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
+        facts: Result<SignFacts<'_>, &'static str>,
+    ) -> Option<Signed> {
+        let binding = self.binding(handle)?;
+        let facts = match facts {
+            Ok(facts) => facts,
+            Err(reason) => return Some(Signed::Failed(Cow::Borrowed(reason))),
+        };
+        let signed = match who {
+            Who::Own => binding.sign(&facts),
+            Who::Caller(None) => {
+                return Some(Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL)));
             }
+            Who::Caller(Some(caller)) => {
+                let parsed = std::str::from_utf8(caller)
+                    .map_err(|_| Findings::one("the credential is not UTF-8"))
+                    .and_then(CredentialView::parse);
+                match parsed {
+                    Ok(credential) => binding.sign_lent(credential, &facts),
+                    Err(findings) => {
+                        return Some(Signed::Failed(Cow::Owned(caller_refusal(findings))));
+                    }
+                }
+            }
+        };
+        Some(match signed {
+            Ok(fields) => Signed::Fields(fields),
+            Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
         })
     }
 
     /// `retire`: drop the handles opened at `generation`.
     pub(crate) fn retire(&self, generation: u64) {
-        self.handles
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, (g, _)| *g != generation);
+        let mut handles = self.handles.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(opened) = handles.by_generation.remove(&generation) else {
+            return;
+        };
+        for handle in opened {
+            handles.by_handle.remove(&handle);
+        }
     }
 
     /// `tick`: pre-derive every live binding's day keys ahead of midnight, at the host's wall-clock
@@ -220,13 +247,15 @@ impl SigV4 {
             return next;
         };
         self.clock_warned.store(false, Ordering::Relaxed);
-        let bindings: Vec<Arc<SigV4Binding>> = self
-            .handles
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .map(|(_, b)| b.clone())
-            .collect();
+        let mut bindings: SmallVec<[Arc<SigV4Binding>; 16]> = SmallVec::new();
+        bindings.extend(
+            self.handles
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .by_handle
+                .values()
+                .map(|(_, b)| b.clone()),
+        );
         for b in &bindings {
             b.prederive(now);
         }

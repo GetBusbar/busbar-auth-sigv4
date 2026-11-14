@@ -250,7 +250,7 @@ fn verifier_reload_has_no_cache_and_preserves_outbound_bindings() {
     use busbar_contract::abi::sdk::auth_door::VerifyPlugin;
 
     let instance = <SigV4 as VerifyPlugin>::open_refusing(b"{}", &[]).expect("valid settings");
-    let binding = crate::style::open_binding(
+    let binding = crate::settings_style::open_binding(
         "sigv4",
         Some(b"ACCESS:SECRET"),
         Some(br#"{"service":"bedrock","region":"us-east-1"}"#),

@@ -5,7 +5,13 @@
 //! use this plugin's recipes over the SDK's sealed primitives. Test fixtures (`tests/fixtures.rs`) read signatures
 //! only through its dev-only wire sink.
 
+use percent_encoding::{
+    percent_decode, percent_encode, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC,
+};
 use ring::digest;
+use time::format_description::BorrowedFormatItem;
+use time::macros::{datetime, format_description};
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 /// The seconds in a day: the one constant the date arithmetic and the day-key schedule share.
@@ -23,30 +29,21 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(digest::digest(&digest::SHA256, data))
 }
 
-/// Append `b` URI-encoded per SigV4: a byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), or `/`
-/// when `keep_slash`, as itself; every other byte as `%XX` (uppercase hex).
-fn push_encoded(out: &mut String, b: u8, keep_slash: bool) {
-    match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-        b'/' if keep_slash => out.push('/'),
-        _ => {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-}
+/// The SigV4 unreserved set's complement for a query component: every byte but
+/// `A-Z a-z 0-9 - _ . ~` is `%XX` (uppercase hex).
+const QUERY_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+/// [`QUERY_SET`] with `/` kept: a path's separators stay as they are.
+const PATH_SET: &AsciiSet = &QUERY_SET.remove(b'/');
 
 /// SigV4 URI-encode a request path: every byte outside the unreserved set (`A-Z a-z 0-9 - _ . ~`)
 /// and `/` becomes `%XX` (uppercase hex). The inbound check derives the canonical URI with it
 /// over the received path.
 pub fn uri_encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for &b in path.as_bytes() {
-        push_encoded(&mut out, b, true);
-    }
-    out
+    utf8_percent_encode(path, PATH_SET).to_string()
 }
 
 /// The S3 signing names whose canonical URI is the path encoded once, never normalized: the ones
@@ -97,61 +94,29 @@ fn normalize_path(path: &str) -> String {
     out
 }
 
-/// `path` in its single-encoded canonical form: every `%XX` escape decoded (an escaped `/` kept
-/// escaped) and every byte encoded over the unreserved set and `/`. Idempotent over the canonical
-/// form.
+/// `path` in its single-encoded canonical form: each `/`-separated segment's `%XX` escapes decoded
+/// once (a `%` not followed by two hex digits is a literal `%`) and every byte encoded over the
+/// unreserved set, so an escaped `/` stays `%2F` and a separator stays `/`. Idempotent over the
+/// canonical form.
 fn encode_path_once(path: &str) -> String {
-    let b = path.as_bytes();
-    let mut out = String::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match escaped_byte(b, i) {
-            Some(byte) => {
-                push_encoded(&mut out, byte, byte != b'/');
-                i += 3;
-            }
-            None => {
-                push_encoded(&mut out, b[i], true);
-                i += 1;
-            }
+    let mut out = String::with_capacity(path.len());
+    for (i, segment) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
         }
+        let decoded: Vec<u8> = percent_decode(segment.as_bytes()).collect();
+        out.extend(percent_encode(&decoded, QUERY_SET));
     }
     out
 }
 
-/// The byte a `%XX` escape at `b[i]` stands for; `None` when `b[i]` opens no escape (a `%` not
-/// followed by two hex digits is a literal `%`).
-fn escaped_byte(b: &[u8], i: usize) -> Option<u8> {
-    let hex = |c: u8| (c as char).to_digit(16);
-    if b[i] == b'%' && i + 2 < b.len() {
-        hex(b[i + 1])
-            .zip(hex(b[i + 2]))
-            .map(|(high, low)| ((high << 4) | low) as u8)
-    } else {
-        None
-    }
-}
-
 /// One query name or value in SigV4's canonical form: its `%XX` escapes decoded once (a `%` that
 /// does not open two hex digits is a literal `%`), then every byte URI-encoded over the unreserved
-/// set with uppercase hex. Idempotent over the canonical form.
+/// set with uppercase hex. Idempotent over the canonical form. Both buffers are wiped on drop.
 fn canonical_query_component(raw: &str) -> Zeroizing<String> {
-    let b = raw.as_bytes();
-
-    let mut out = Zeroizing::new(String::with_capacity(b.len().saturating_mul(3)));
-    let mut i = 0;
-    while i < b.len() {
-        match escaped_byte(b, i) {
-            Some(byte) => {
-                push_encoded(&mut out, byte, false);
-                i += 3;
-            }
-            None => {
-                push_encoded(&mut out, b[i], false);
-                i += 1;
-            }
-        }
-    }
+    let decoded: Zeroizing<Vec<u8>> = Zeroizing::new(percent_decode(raw.as_bytes()).collect());
+    let mut out = Zeroizing::new(String::with_capacity(raw.len().saturating_mul(3)));
+    out.extend(percent_encode(&decoded, QUERY_SET));
     out
 }
 
@@ -192,28 +157,23 @@ pub fn canonical_query(query: Option<&str>) -> String {
     out
 }
 
+/// `x-amz-date`'s basic ISO-8601 UTC form, `YYYYMMDDTHHMMSSZ`.
+pub(crate) const AMZ_DATE: &[BorrowedFormatItem<'static>] =
+    format_description!("[year][month][day]T[hour][minute][second]Z");
+
 /// Convert seconds since the epoch (1970-01-01 UTC) to (amzdate `YYYYMMDDTHHMMSSZ`, datestamp
-/// `YYYYMMDD`). Pure UTC, no external date crate (a public-domain civil-from-days algorithm).
+/// `YYYYMMDD`). An epoch past 9999-12-31T23:59:59Z, the last instant a four-digit year names,
+/// formats as that instant.
 pub fn format_amz_time(epoch_secs: u64) -> (String, String) {
-    let days = (epoch_secs / SECS_PER_DAY) as i64;
-    let sod = epoch_secs % SECS_PER_DAY;
-    let (h, mi, s) = (sod / SECS_PER_HOUR, (sod % SECS_PER_HOUR) / 60, sod % 60);
-
-    let z = days + 719_468;
-    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-
-    (
-        format!("{year:04}{month:02}{day:02}T{h:02}{mi:02}{s:02}Z"),
-        format!("{year:04}{month:02}{day:02}"),
-    )
+    let at = i64::try_from(epoch_secs)
+        .ok()
+        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+        .unwrap_or(datetime!(9999-12-31 23:59:59 UTC));
+    let amz = at
+        .format(AMZ_DATE)
+        .expect("a year in 0..=9999 always formats as YYYYMMDDTHHMMSSZ");
+    let date = amz[..8].to_string();
+    (amz, date)
 }
 
 #[cfg(test)]

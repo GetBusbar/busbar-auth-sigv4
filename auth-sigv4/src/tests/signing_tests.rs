@@ -10,12 +10,17 @@ use crate::fixtures::plain;
 impl SigV4Binding {
     /// The datestamps whose keys are held, oldest first.
     pub(crate) fn held(&self) -> Vec<String> {
-        self.keys
+        let keys = self
+            .keys
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|k| k.datestamp.clone())
-            .collect()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held: Vec<String> = [&keys.first, &keys.second]
+            .into_iter()
+            .flatten()
+            .map(|k| k.datestamp.to_string())
+            .collect();
+        held.sort();
+        held
     }
 }
 

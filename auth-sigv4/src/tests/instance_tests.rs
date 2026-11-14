@@ -6,8 +6,9 @@
 //! fields written under the short-buffer rule, a FAILED call's reason) are the contract kit's, driven through the real loader by the `-plugin` crate's conformance script.
 
 use super::*;
+use crate::settings_style as style;
+use crate::signing::SigningCredential;
 use crate::sigv4::sha256_hex;
-use crate::style;
 use busbar_contract::abi::auth::{MODE_OWN, MODE_PASSTHROUGH};
 use busbar_contract::abi::mechanism::call::Outcome;
 
@@ -704,9 +705,12 @@ fn tick_holds_todays_day_key_on_each_open_binding() {
 #[test]
 fn a_multibyte_service_is_refused_at_open() {
     let settings = r#"{"service":"ébedrock","region":"us-east-1"}"#;
-    let refused =
-        crate::style::open_binding("sigv4", Some(b"AKID:SECRET"), Some(settings.as_bytes()))
-            .expect_err("the binding is refused");
+    let refused = crate::settings_style::open_binding(
+        "sigv4",
+        Some(b"AKID:SECRET"),
+        Some(settings.as_bytes()),
+    )
+    .expect_err("the binding is refused");
     assert_eq!(
         refused.iter().map(style::Refusal::line).collect::<Vec<_>>(),
         ["settings.service: not an AWS service name (1 to 64 of a-z, 0-9 and -)"]
@@ -939,6 +943,7 @@ fn keep_refresh_retire_are_ordered() {
         .handles
         .read()
         .unwrap()
+        .by_handle
         .values()
         .map(|(g, _)| *g)
         .collect();

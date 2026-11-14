@@ -31,6 +31,9 @@ use serde_json::{Map, Value};
 
 use crate::signing::{SigV4Binding, SigV4Params, SigningCredential};
 
+/// The log target the bind's lines have always carried (this code was the `style` module).
+const LOG_TARGET: &str = "busbar_auth_sigv4::style";
+
 /// AWS Signature Version 4.
 pub const SIGV4: &str = "sigv4";
 
@@ -155,6 +158,7 @@ pub(crate) fn unknown_keys(m: &Map<String, Value>) -> Vec<Refusal> {
 fn warn_ignored(m: &Map<String, Value>) {
     for key in m.keys().filter(|k| FORWARDED_KEYS.contains(&k.as_str())) {
         tracing::warn!(
+            target: LOG_TARGET,
             module = "sigv4",
             "settings.{key}: not used by the sigv4 style; ignored"
         );
@@ -214,6 +218,7 @@ pub fn open_binding(
             .collect::<Vec<_>>()
             .join("; ");
         tracing::info!(
+            target: LOG_TARGET,
             module = "sigv4",
             reason = reason.as_str(),
             "sigv4 outbound binding refused"

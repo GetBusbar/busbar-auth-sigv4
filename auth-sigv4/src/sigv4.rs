@@ -28,24 +28,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
     sha256_hex64(data).as_str().to_owned()
 }
 
-/// A lowercase hex SHA-256, held on the stack.
-pub(crate) struct Hex64([u8; 64]);
-
-impl Hex64 {
-    /// The 64 hex digits.
-    pub(crate) fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).expect("hex digits are ASCII")
-    }
-}
-
-/// Lowercase hex SHA-256 of `data`, without a heap copy.
-pub(crate) fn sha256_hex64(data: &[u8]) -> Hex64 {
-    let mut out = [0_u8; 64];
-    hex::encode_to_slice(digest::digest(&digest::SHA256, data), &mut out)
-        .expect("a SHA-256 is 64 hex digits");
-    Hex64(out)
-}
-
 /// The bytes one input byte encodes to under SigV4's URI encoding: a byte of the unreserved set
 /// (`A-Z a-z 0-9 - _ . ~`), or `/` when `keep_slash`, as itself; every other byte as `%XX`
 /// (uppercase hex). The array and how many of its bytes count.

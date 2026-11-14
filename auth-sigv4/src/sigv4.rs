@@ -8,7 +8,6 @@
 use std::fmt::Write as _;
 
 use percent_encoding::percent_decode;
-use ring::digest;
 use smallvec::SmallVec;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
@@ -44,7 +43,7 @@ impl Hex64 {
 /// Lowercase hex SHA-256 of `data`, without a heap copy.
 pub(crate) fn sha256_hex64(data: &[u8]) -> Hex64 {
     let mut out = [0_u8; 64];
-    hex::encode_to_slice(digest::digest(&digest::SHA256, data), &mut out)
+    hex::encode_to_slice(busbar_contract::crypto::sha256(data), &mut out)
         .expect("a SHA-256 is 64 hex digits");
     Hex64(out)
 }

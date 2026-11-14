@@ -674,7 +674,7 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
 
     let mut actual = [0_u8; 64];
     let mut declared = [0_u8; 64];
-    let digest = ring::digest::digest(&ring::digest::SHA256, body);
+    let digest = busbar_contract::crypto::sha256(body);
     let declared_len_ok =
         hex::encode_to_slice(digest, &mut actual).is_ok() && payload_hash.len() == declared.len();
     if declared_len_ok {

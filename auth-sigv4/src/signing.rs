@@ -215,18 +215,13 @@ impl SigningCredential<'static> {
     /// naming what is wrong and never the credential's bytes.
     pub fn parse(raw: &str) -> Result<Self, Vec<&'static str>> {
         let view = CredentialView::parse(raw).map_err(crate::cold::findings_list)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: an operator's credential is copied into sealed custody once, when its binding opens"
-        )]
-        let owned = Self {
-            access_key_id: Cow::Owned(view.access_key_id.to_string()),
-            secret: Cred::captured(Zeroizing::new(view.secret.as_bytes().to_vec())),
+        Ok(Self {
+            access_key_id: Cow::Owned(crate::cold::owned_text(view.access_key_id)),
+            secret: crate::cold::captured(view.secret.as_bytes()),
             session_token: view
                 .session_token
-                .map(|t| Cred::captured(Zeroizing::new(t.as_bytes().to_vec()))),
-        };
-        Ok(owned)
+                .map(|t| crate::cold::captured(t.as_bytes())),
+        })
     }
 }
 

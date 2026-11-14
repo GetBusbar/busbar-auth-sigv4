@@ -39,3 +39,17 @@ pub(crate) fn findings_list(findings: Findings) -> Vec<&'static str> {
     list.extend(c);
     list
 }
+
+/// An owned copy of `text`.
+#[cold]
+#[inline(never)]
+pub(crate) fn owned_text(text: &str) -> String {
+    text.to_string()
+}
+
+/// A credential holding a copy of `bytes`, wiped on drop.
+#[cold]
+#[inline(never)]
+pub(crate) fn captured(bytes: &[u8]) -> busbar_contract::abi::sdk::cred::Cred {
+    busbar_contract::abi::sdk::cred::Cred::captured(zeroize::Zeroizing::new(bytes.to_vec()))
+}

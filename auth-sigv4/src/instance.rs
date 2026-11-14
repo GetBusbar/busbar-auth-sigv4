@@ -138,6 +138,7 @@ impl SigV4 {
         self.handles
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .by_handle
             .get(&handle)
             .map(|(_, b)| f(b))
     }
@@ -183,15 +184,23 @@ impl SigV4 {
         who: Who<'_>,
         facts: Result<SignFacts<'_>, &'static str>,
     ) -> Option<Signed> {
-        let binding = self.binding(handle)?;
+        self.with_binding(handle, |binding| Self::sign_bound(binding, who, facts))
+    }
+
+    /// [`Self::sign_unlogged`] over the binding found.
+    fn sign_bound(
+        binding: &SigV4Binding,
+        who: Who<'_>,
+        facts: Result<SignFacts<'_>, &'static str>,
+    ) -> Signed {
         let facts = match facts {
             Ok(facts) => facts,
-            Err(reason) => return Some(Signed::Failed(Cow::Borrowed(reason))),
+            Err(reason) => return Signed::Failed(Cow::Borrowed(reason)),
         };
         let signed = match who {
             Who::Own => binding.sign(&facts),
             Who::Caller(None) => {
-                return Some(Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL)));
+                return Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL));
             }
             Who::Caller(Some(caller)) => {
                 let parsed = std::str::from_utf8(caller)
@@ -200,15 +209,15 @@ impl SigV4 {
                 match parsed {
                     Ok(credential) => binding.sign_lent(credential, &facts),
                     Err(findings) => {
-                        return Some(Signed::Failed(Cow::Owned(caller_refusal(findings))));
+                        return Signed::Failed(Cow::Owned(caller_refusal(findings)));
                     }
                 }
             }
         };
-        Some(match signed {
+        match signed {
             Ok(fields) => Signed::Fields(fields),
             Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
-        })
+        }
     }
 
     /// `retire`: drop the handles opened at `generation`.

@@ -10,12 +10,17 @@ use crate::fixtures::plain;
 impl SigV4Binding {
     /// The datestamps whose keys are held, oldest first.
     pub(crate) fn held(&self) -> Vec<String> {
-        self.keys
+        let keys = self
+            .keys
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|k| k.datestamp.clone())
-            .collect()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held: Vec<String> = [&keys.first, &keys.second]
+            .into_iter()
+            .flatten()
+            .map(|k| k.datestamp.to_string())
+            .collect();
+        held.sort();
+        held
     }
 }
 
@@ -207,14 +212,14 @@ fn a_credential_splits_on_the_first_two_colons_and_refuses_a_missing_half() {
         (
             c.access_key_id.clone(),
             plain(vec![(
-                "secret".into(),
+                "secret",
                 FieldValue::Sealed(Parts::new().sealed(c.secret.field())),
             )])[0]
                 .1
                 .clone(),
             c.session_token.as_ref().map(|token| {
                 plain(vec![(
-                    "token".into(),
+                    "token",
                     FieldValue::Sealed(Parts::new().sealed(token.field())),
                 )])[0]
                     .1

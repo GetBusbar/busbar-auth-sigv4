@@ -121,12 +121,12 @@ pub(crate) fn plain(fields: Vec<Field>) -> Vec<(String, String)> {
         .into_iter()
         .map(|(name, value)| {
             let text = match value {
-                FieldValue::Public(value) => value,
+                FieldValue::Public(value) => value.to_string(),
                 FieldValue::Sealed(parts) => {
                     String::from_utf8(unseal(parts)).expect("a signed field is text")
                 }
             };
-            (name, text)
+            (name.to_string(), text)
         })
         .collect()
 }

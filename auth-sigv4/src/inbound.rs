@@ -620,7 +620,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
         .filter(|h| !h.is_empty())
         .map(ascii_lowercase)
         .collect();
-    signed_names.sort_unstable();
+    signed_names.sort();
     signed_names.dedup();
     let signed = |name: &str| {
         signed_names

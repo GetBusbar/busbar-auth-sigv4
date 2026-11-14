@@ -36,8 +36,8 @@ fn published_get_vanilla_vector_and_verification_preserve_key_custody() {
     assert!(signed.signature.verify_eq(expected.as_bytes()));
     assert!(signed.signature.secure_required());
     assert_eq!(signed.signed_headers, "host;x-amz-date");
-    assert!(verify(&secret, &request, expected));
-    assert!(!verify(&secret, &request, "00"));
+    assert!(verify(Secret::Own(&secret), &request, expected));
+    assert!(!verify(Secret::Own(&secret), &request, "00"));
 }
 
 #[test]

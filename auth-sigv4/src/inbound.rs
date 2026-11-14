@@ -27,14 +27,19 @@
 //! so the log does not tell an unknown AccessKeyId from a bad signature either. No secret, no
 //! signature, no token, no body is ever written anywhere.
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::fmt;
+
+use smallvec::SmallVec;
 use zeroize::Zeroizing;
 
 use crate::recipe::{self, Aws4Request};
-use busbar_contract::abi::sdk::cred::Cred;
+use crate::text::Page;
 use busbar_contract::constant_time_eq;
 
 use crate::sigv4::{
-    canonical_query, canonical_uri, SECS_PER_DAY, SECS_PER_HOUR, SIGNATURE_TERMINATION,
+    push_canonical_query, push_canonical_uri, SECS_PER_DAY, SECS_PER_HOUR, SIGNATURE_TERMINATION,
     SIGV4_ALGORITHM,
 };
 
@@ -117,23 +122,23 @@ impl VerifyError {
 /// The parsed components of an inbound SigV4 `Authorization` header. Its `Debug` withholds the
 /// signature (a log line never carries one).
 #[derive(Clone, PartialEq, Eq)]
-pub struct ParsedAuthHeader {
+pub struct ParsedAuthHeader<S = String> {
     /// The Credential scope's AccessKeyId: which key the client claims to sign with.
-    pub access_key_id: String,
+    pub access_key_id: S,
     /// The Credential scope's `YYYYMMDD` date.
-    pub datestamp: String,
+    pub datestamp: S,
     /// The Credential scope's region.
-    pub region: String,
+    pub region: S,
     /// The Credential scope's service.
-    pub service: String,
+    pub service: S,
     /// The lowercase, `;`-joined SignedHeaders list, e.g. `host;x-amz-content-sha256;x-amz-date`.
-    pub signed_headers: String,
+    pub signed_headers: S,
     /// The hex signature the client computed.
-    pub signature: String,
+    pub signature: S,
 }
 
-impl std::fmt::Debug for ParsedAuthHeader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<S: fmt::Debug> fmt::Debug for ParsedAuthHeader<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParsedAuthHeader")
             .field("access_key_id", &self.access_key_id)
             .field("datestamp", &self.datestamp)
@@ -157,7 +162,7 @@ impl std::fmt::Debug for ParsedAuthHeader {
 /// # Errors
 ///
 /// [`VerifyError::MissingAuthorization`] or [`VerifyError::MalformedAuthorization`], as above.
-pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader, VerifyError> {
+pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>, VerifyError> {
     let value = value.trim();
     let Some((algo, rest)) = value.split_once(' ') else {
         return Err(VerifyError::MissingAuthorization);
@@ -212,12 +217,12 @@ pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader, Verif
     }
 
     Ok(ParsedAuthHeader {
-        access_key_id: access_key_id.to_string(),
-        datestamp: datestamp.to_string(),
-        region: region.to_string(),
-        service: service.to_string(),
-        signed_headers: signed_headers.to_string(),
-        signature: signature.to_string(),
+        access_key_id,
+        datestamp,
+        region,
+        service,
+        signed_headers,
+        signature,
     })
 }
 
@@ -275,8 +280,8 @@ fn parse_amz_date(amzdate: &str) -> Option<u64> {
 }
 
 /// The fully-assembled inputs for verifying ONE inbound SigV4 request. `canonical_uri` MUST already
-/// be URI-encoded the SAME way the signer encodes it (`crate::sigv4::canonical_uri`); `canonical_querystring`
-/// MUST be [`crate::sigv4::canonical_query`]'s (or empty). `headers` carries the ACTUAL request header
+/// be URI-encoded the SAME way the signer encodes it (`crate::sigv4::push_canonical_uri`); `canonical_querystring`
+/// MUST be `crate::sigv4::push_canonical_query`'s (or empty). `headers` carries the ACTUAL request header
 /// values for (at least) every name in the parsed `SignedHeaders` list; extra headers are ignored
 /// (only the signed ones enter the canonical request).
 pub struct InboundRequest<'a, H = String> {
@@ -313,8 +318,8 @@ pub struct InboundRequest<'a, H = String> {
 /// # Errors
 ///
 /// The [`VerifyError`] that rejected the request (never surfaced past this module).
-pub fn verify_inbound_sigv4<H: AsRef<str>>(
-    parsed: &ParsedAuthHeader,
+pub fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
+    parsed: &ParsedAuthHeader<S>,
     req: &InboundRequest<'_, H>,
     secret: &str,
     now: u64,
@@ -327,65 +332,85 @@ pub fn verify_inbound_sigv4<H: AsRef<str>>(
         return Err(VerifyError::Expired);
     }
 
-    if req.amzdate.len() < 8 || parsed.datestamp != req.amzdate[0..8] {
+    if req.amzdate.len() < 8 || parsed.datestamp.as_ref() != &req.amzdate[0..8] {
         return Err(VerifyError::MalformedAuthorization);
     }
 
-    let signed: Vec<&str> = parsed.signed_headers.split(';').collect();
-    if !signed.iter().any(|h| h.eq_ignore_ascii_case("host")) {
+    let signed_headers = parsed.signed_headers.as_ref();
+    if !signed_headers
+        .split(';')
+        .any(|h| h.eq_ignore_ascii_case("host"))
+    {
         return Err(VerifyError::SignedHeadersMismatch);
     }
 
     let mut prev: Option<&str> = None;
-    for name in &signed {
+    for name in signed_headers.split(';') {
         if !name.is_ascii()
             || name.bytes().any(|b| b.is_ascii_uppercase())
-            || prev.is_some_and(|p| p >= *name)
+            || prev.is_some_and(|p| p >= name)
         {
             return Err(VerifyError::SignedHeadersMismatch);
         }
         prev = Some(name);
     }
 
-    // The request's lines by lowercased name (a stable sort keeps each name's values in request
-    // order), so each signed name is a binary search: never a scan of every line per signed name,
-    // whose cost an unauthenticated client would choose.
-    let mut by_name: Vec<(String, &str)> = req
-        .headers
-        .iter()
-        .map(|(k, v)| (k.as_ref().to_ascii_lowercase(), v.as_ref()))
-        .collect();
-    by_name.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut selected = Zeroizing::new(Vec::with_capacity(req.headers.len()));
-    for name in &signed {
-        let start = by_name.partition_point(|(k, _)| k.as_str() < *name);
+    // The request's lines by lowercased name (ties in request order), so each signed name is a
+    // binary search: never a scan of every line per signed name, whose cost an unauthenticated
+    // client would choose. The order is of positions: no line is copied or lowercased.
+    let header = |i: usize| -> (&str, &str) {
+        let (name, value) = &req.headers[i];
+        (name.as_ref(), value.as_ref())
+    };
+    let mut by_name: SmallVec<[usize; 32]> = SmallVec::new();
+    by_name.extend(0..req.headers.len());
+    by_name
+        .sort_unstable_by(|&a, &b| cmp_ascii_ci(header(a).0, header(b).0).then_with(|| a.cmp(&b)));
+    let mut selected: SmallVec<[(&str, &str); 16]> = SmallVec::new();
+    for name in signed_headers.split(';') {
+        let start = by_name.partition_point(|&i| cmp_ascii_ci(header(i).0, name) == Ordering::Less);
         let before = selected.len();
-        for (_, value) in by_name[start..].iter().take_while(|(k, _)| k == name) {
-            selected.push(((*name).to_owned(), (*value).to_owned()));
+        for &i in &by_name[start..] {
+            let (line_name, value) = header(i);
+            if !line_name.eq_ignore_ascii_case(name) {
+                break;
+            }
+            selected.push((name, value));
         }
         if selected.len() == before {
             return Err(VerifyError::SignedHeadersMismatch);
         }
     }
 
-    let credential = Cred::captured(Zeroizing::new(secret.as_bytes().to_vec()));
     let request = Aws4Request {
-        region: &parsed.region,
-        service: &parsed.service,
+        region: parsed.region.as_ref(),
+        service: parsed.service.as_ref(),
         method: req.method,
         canonical_uri: req.canonical_uri,
         canonical_query: req.canonical_querystring,
-        headers: &selected,
+        headers: selected.as_slice(),
         payload_hash: req.payload_hash,
         amzdate: req.amzdate,
-        datestamp: &parsed.datestamp,
+        datestamp: parsed.datestamp.as_ref(),
     };
 
-    if recipe::verify(&credential, &request, &parsed.signature) {
+    if recipe::verify(
+        recipe::Secret::Lent(secret.as_bytes()),
+        &request,
+        parsed.signature.as_ref(),
+    ) {
         Ok(())
     } else {
         Err(VerifyError::SignatureMismatch)
     }
+}
+
+/// `a` against `b` as ASCII lowercase, byte by byte: the order of the names lowercased, with no
+/// lowercased copy of either.
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 /// A header value as the kernel's `HeaderValue::to_str` read it: the text when every byte is
@@ -420,18 +445,24 @@ pub struct Request<'a> {
     pub authority: &'a [u8],
 }
 
-impl std::fmt::Debug for Request<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<std::borrow::Cow<'_, str>> = self
-            .lines
-            .iter()
-            .map(|(n, _)| String::from_utf8_lossy(n))
-            .collect();
+/// The field NAMES of a request's lines, as `Debug` prints them (their values are credentials).
+struct LineNames<'a, 'b>(&'a [(&'b [u8], &'b [u8])]);
+
+impl fmt::Debug for LineNames<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(n, _)| String::from_utf8_lossy(n)))
+            .finish()
+    }
+}
+
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Request")
             .field("method", &String::from_utf8_lossy(self.method))
             .field("path", &String::from_utf8_lossy(self.path))
             .field("query", &self.query.map(|_| "<redacted>"))
-            .field("lines", &names)
+            .field("lines", &LineNames(&self.lines))
             .field("body_len", &self.body.map(<[u8]>::len))
             .field("now", &self.now)
             .field("authority", &String::from_utf8_lossy(self.authority))
@@ -443,10 +474,12 @@ impl Request<'_> {
     /// The FIRST line named `name` (ASCII case-insensitive): what the kernel's `HeaderMap::get`
     /// answered.
     fn first(&self, name: &str) -> Option<&[u8]> {
-        self.lines
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))
-            .map(|(_, v)| *v)
+        for (n, v) in &self.lines {
+            if n.eq_ignore_ascii_case(name.as_bytes()) {
+                return Some(*v);
+            }
+        }
+        None
     }
 
     /// Whether any line is named `name` (the kernel's `HeaderMap::contains_key`).
@@ -533,15 +566,28 @@ pub trait SecretSource {
 
 /// The check's answer for one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Judgement {
+pub enum Judgement<'a> {
     /// Not this plugin's credential (no SigV4 `Authorization`): the kernel tries its next path.
     Pass,
     /// A SigV4 credential that does not verify, for ANY reason: the one opaque 401.
     Reject,
     /// Verified, and the credential is live: the identity's subject is the AccessKeyId.
-    Identity(String),
+    Identity(Cow<'a, str>),
     /// The secret read pends (on the op's ticket, or on none: the door answers REFUSED).
     Pending,
+}
+
+#[cfg(test)]
+impl Judgement<'_> {
+    /// The answer with its subject owned, for a test that outlives the request it judged.
+    pub(crate) fn into_static(self) -> Judgement<'static> {
+        match self {
+            Judgement::Pass => Judgement::Pass,
+            Judgement::Reject => Judgement::Reject,
+            Judgement::Identity(subject) => Judgement::Identity(Cow::Owned(subject.into_owned())),
+            Judgement::Pending => Judgement::Pending,
+        }
+    }
 }
 
 /// The longest AccessKeyId AWS issues: a logged id is capped here.
@@ -550,23 +596,37 @@ const ACCESS_KEY_ID_LOG_CAP: usize = 128;
 /// The client's AccessKeyId as the log carries it: its first [`ACCESS_KEY_ID_LOG_CAP`] characters,
 /// escaped (`char::escape_debug`), so a tab, a quote or a megabyte of text in the header cannot
 /// forge a field or flood the log.
-fn shown_id(id: &str) -> String {
-    id.chars()
-        .take(ACCESS_KEY_ID_LOG_CAP)
-        .flat_map(char::escape_debug)
-        .collect()
+fn shown_id(id: &str) -> ShownId<'_> {
+    ShownId(id)
+}
+
+/// [`shown_id`]'s text, written straight into the log line.
+struct ShownId<'a>(&'a str);
+
+impl fmt::Display for ShownId<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self
+            .0
+            .chars()
+            .take(ACCESS_KEY_ID_LOG_CAP)
+            .flat_map(char::escape_debug)
+        {
+            fmt::Write::write_char(f, c)?;
+        }
+        Ok(())
+    }
 }
 
 /// A REJECT, its reason logged at `info` in the plugin's own log (module `sigv4`): an end-user
 /// decline. The client still gets the one opaque 401; no signature, secret or token is logged.
-fn reject(reason: &'static str) -> Judgement {
+fn reject(reason: &'static str) -> Judgement<'static> {
     tracing::info!(module = "sigv4", reason, "sigv4 inbound request rejected");
     Judgement::Reject
 }
 
 /// Judge one request: the kernel's SigV4 pre-step and `verify_sigv4_ingress_credential`, in its
 /// order, the secret read through `source`. Every REJECT names its reason in the plugin's log.
-pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
+pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgement<'r> {
     if !carries_sigv4(req) {
         return Judgement::Pass;
     }
@@ -595,21 +655,21 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
     // Borrowed from the request: every name match below is ASCII case-insensitive.
     // The client-supplied list is parsed ONCE (sorted, so each query is a binary search): scanning
     // it per request line would cost lines x names on a request that is rejected anyway.
-    let mut signed_names: Vec<String> = parsed
-        .signed_headers
-        .split(';')
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    signed_names.sort_unstable();
-    signed_names.dedup();
+    let mut signed_names: SmallVec<[&str; 16]> = SmallVec::new();
+    signed_names.extend(
+        parsed
+            .signed_headers
+            .split(';')
+            .map(str::trim)
+            .filter(|h| !h.is_empty()),
+    );
+    signed_names.sort_unstable_by(|a, b| cmp_ascii_ci(a, b));
     let signed = |name: &str| {
         signed_names
-            .binary_search_by(|h| h.bytes().cmp(name.bytes().map(|b| b.to_ascii_lowercase())))
+            .binary_search_by(|h| cmp_ascii_ci(h, name))
             .is_ok()
     };
-    let mut headers: Vec<(&str, &str)> = Vec::new();
+    let mut headers: SmallVec<[(&str, &str); 24]> = SmallVec::new();
     for (name, value) in &req.lines {
         let Some(name) = std::str::from_utf8(name).ok().filter(|n| signed(n)) else {
             continue;
@@ -673,13 +733,15 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
 
     let path = if path.is_empty() { "/" } else { path };
 
-    let canonical_uri = canonical_uri(path, &parsed.service);
-    let canonical_qs = Zeroizing::new(canonical_query(query));
+    let mut canonical_uri = Page::new();
+    push_canonical_uri(&mut canonical_uri, path, parsed.service);
+    let mut canonical_qs = Page::new();
+    push_canonical_query(&mut canonical_qs, query);
     let inbound = InboundRequest {
         method,
         canonical_uri: &canonical_uri,
         canonical_querystring: &canonical_qs,
-        headers: &headers,
+        headers: headers.as_slice(),
         payload_hash,
         amzdate,
     };
@@ -687,7 +749,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
     // THE SECRET, from the host. An UNKNOWN AccessKeyId does NOT short-circuit: the host answers an
     // empty secret (not live) in equal time, and the full constant-time verification runs over the
     // plugin's own dummy for it (`verification_text`).
-    let (secret, live) = match source.read(CREDENTIAL_KIND, &parsed.access_key_id) {
+    let (secret, live) = match source.read(CREDENTIAL_KIND, parsed.access_key_id) {
         Read::Secret { secret, live } => (secret, live),
         Read::Pending => return Judgement::Pending,
         Read::Unavailable(service_error) => {
@@ -695,7 +757,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
                 module = "sigv4",
                 reason = "credential-unavailable",
                 service_error,
-                access_key_id = %shown_id(&parsed.access_key_id),
+                access_key_id = %shown_id(parsed.access_key_id),
                 "sigv4 inbound request rejected: the host's records.secret did not answer"
             );
             return Judgement::Reject;
@@ -706,12 +768,12 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
     let verified = checked.is_ok();
 
     if std::hint::black_box(u8::from(verified) & u8::from(live) & u8::from(utf8)) == 1 {
-        Judgement::Identity(parsed.access_key_id)
+        Judgement::Identity(Cow::Borrowed(parsed.access_key_id))
     } else if !utf8 {
         tracing::warn!(
             module = "sigv4",
             reason = "secret-not-utf8",
-            access_key_id = %shown_id(&parsed.access_key_id),
+            access_key_id = %shown_id(parsed.access_key_id),
             "sigv4 inbound request rejected: the stored secret is not UTF-8"
         );
         Judgement::Reject
@@ -723,7 +785,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
         tracing::info!(
             module = "sigv4",
             reason,
-            access_key_id = %shown_id(&parsed.access_key_id),
+            access_key_id = %shown_id(parsed.access_key_id),
             "sigv4 inbound request rejected"
         );
         Judgement::Reject

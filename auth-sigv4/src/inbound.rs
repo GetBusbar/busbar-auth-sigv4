@@ -28,7 +28,10 @@
 //! signature, no token, no body is ever written anywhere.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::fmt;
 
+use smallvec::SmallVec;
 use zeroize::Zeroizing;
 
 use crate::recipe::{self, Aws4Request};
@@ -36,8 +39,7 @@ use crate::text::Page;
 use busbar_contract::constant_time_eq;
 
 use crate::sigv4::{
-    push_canonical_query, push_canonical_uri, SECS_PER_DAY, SECS_PER_HOUR, SIGNATURE_TERMINATION,
-    SIGV4_ALGORITHM,
+    canonical_query, canonical_uri, AMZ_DATE, SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
 };
 use time::PrimitiveDateTime;
 
@@ -136,8 +138,8 @@ pub struct ParsedAuthHeader<S = String> {
     pub signature: S,
 }
 
-impl<S: std::fmt::Debug> std::fmt::Debug for ParsedAuthHeader<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<S: fmt::Debug> fmt::Debug for ParsedAuthHeader<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParsedAuthHeader")
             .field("access_key_id", &self.access_key_id)
             .field("datestamp", &self.datestamp)
@@ -280,7 +282,7 @@ pub struct InboundRequest<'a, H = String> {
 /// # Errors
 ///
 /// The [`VerifyError`] that rejected the request (never surfaced past this module).
-pub fn verify_inbound_sigv4<S: AsRef<str>, H: AsRef<str>>(
+pub fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
     parsed: &ParsedAuthHeader<S>,
     req: &InboundRequest<'_, H>,
     secret: &str,
@@ -299,17 +301,20 @@ pub fn verify_inbound_sigv4<S: AsRef<str>, H: AsRef<str>>(
         return Err(VerifyError::Expired);
     }
 
-    if req.amzdate.len() < 8 || datestamp != &req.amzdate[0..8] {
+    if req.amzdate.len() < 8 || parsed.datestamp.as_ref() != &req.amzdate[0..8] {
         return Err(VerifyError::MalformedAuthorization);
     }
 
-    let signed = || parsed.signed_headers.as_ref().split(';');
-    if !signed().any(|h| h.eq_ignore_ascii_case("host")) {
+    let signed_headers = parsed.signed_headers.as_ref();
+    if !signed_headers
+        .split(';')
+        .any(|h| h.eq_ignore_ascii_case("host"))
+    {
         return Err(VerifyError::SignedHeadersMismatch);
     }
 
     let mut prev: Option<&str> = None;
-    for name in signed() {
+    for name in signed_headers.split(';') {
         if !name.is_ascii()
             || name.bytes().any(|b| b.is_ascii_uppercase())
             || prev.is_some_and(|p| p >= name)
@@ -319,21 +324,26 @@ pub fn verify_inbound_sigv4<S: AsRef<str>, H: AsRef<str>>(
         prev = Some(name);
     }
 
-    // The request's lines by lowercased name (a stable sort keeps each name's values in request
-    // order), so each signed name is a binary search: never a scan of every line per signed name,
-    // whose cost an unauthenticated client would choose. A name already lowercase is borrowed.
-    let mut by_name: Vec<(Cow<'_, str>, &str)> = req
-        .headers
-        .iter()
-        .map(|(k, v)| (ascii_lowercase(k.as_ref()), v.as_ref()))
-        .collect();
-    by_name.sort_by(|a, b| a.0.cmp(&b.0));
-    // Borrowed from the request: no copy of any value (a signed token line included) to wipe.
-    let mut selected: Vec<(&str, &str)> = Vec::with_capacity(req.headers.len());
-    for name in signed() {
-        let start = by_name.partition_point(|(k, _)| k.as_ref() < name);
+    // The request's lines by lowercased name (ties in request order), so each signed name is a
+    // binary search: never a scan of every line per signed name, whose cost an unauthenticated
+    // client would choose. The order is of positions: no line is copied or lowercased.
+    let header = |i: usize| -> (&str, &str) {
+        let (name, value) = &req.headers[i];
+        (name.as_ref(), value.as_ref())
+    };
+    let mut by_name: SmallVec<[usize; 32]> = SmallVec::new();
+    by_name.extend(0..req.headers.len());
+    by_name
+        .sort_by(|&a, &b| cmp_ascii_ci(header(a).0, header(b).0).then_with(|| a.cmp(&b)));
+    let mut selected: SmallVec<[(&str, &str); 16]> = SmallVec::new();
+    for name in signed_headers.split(';') {
+        let start = by_name.partition_point(|&i| cmp_ascii_ci(header(i).0, name) == Ordering::Less);
         let before = selected.len();
-        for (_, value) in by_name[start..].iter().take_while(|(k, _)| k == name) {
+        for &i in &by_name[start..] {
+            let (line_name, value) = header(i);
+            if !line_name.eq_ignore_ascii_case(name) {
+                break;
+            }
             selected.push((name, value));
         }
         if selected.len() == before {
@@ -342,31 +352,34 @@ pub fn verify_inbound_sigv4<S: AsRef<str>, H: AsRef<str>>(
     }
 
     let request = Aws4Request {
-        region,
-        service,
+        region: parsed.region.as_ref(),
+        service: parsed.service.as_ref(),
         method: req.method,
         canonical_uri: req.canonical_uri,
         canonical_query: req.canonical_querystring,
         headers: selected.as_slice(),
         payload_hash: req.payload_hash,
         amzdate: req.amzdate,
-        datestamp,
+        datestamp: parsed.datestamp.as_ref(),
     };
 
-    if recipe::verify(&credential, &request, parsed.signature.as_ref()) {
+    if recipe::verify(
+        recipe::Secret::Lent(secret.as_bytes()),
+        &request,
+        parsed.signature.as_ref(),
+    ) {
         Ok(())
     } else {
         Err(VerifyError::SignatureMismatch)
     }
 }
 
-/// `s` ASCII-lowercased (`str::to_ascii_lowercase`), borrowed when it already is.
-fn ascii_lowercase(s: &str) -> Cow<'_, str> {
-    if s.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(s.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(s)
-    }
+/// `a` against `b` as ASCII lowercase, byte by byte: the order of the names lowercased, with no
+/// lowercased copy of either.
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 /// A header value as the kernel's `HeaderValue::to_str` read it: the text when every byte is
@@ -689,8 +702,10 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
 
     let path = if path.is_empty() { "/" } else { path };
 
-    let canonical_uri = canonical_uri(path, parsed.service);
-    let canonical_qs = Zeroizing::new(canonical_query(query));
+    let mut canonical_uri = Page::new();
+    push_canonical_uri(&mut canonical_uri, path, parsed.service);
+    let mut canonical_qs = Page::new();
+    push_canonical_query(&mut canonical_qs, query);
     let inbound = InboundRequest {
         method,
         canonical_uri: &canonical_uri,
@@ -722,7 +737,7 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
     let verified = checked.is_ok();
 
     if std::hint::black_box(u8::from(verified) & u8::from(live) & u8::from(utf8)) == 1 {
-        Judgement::Identity(parsed.access_key_id.to_owned())
+        Judgement::Identity(Cow::Borrowed(parsed.access_key_id))
     } else if !utf8 {
         tracing::warn!(
             module = "sigv4",

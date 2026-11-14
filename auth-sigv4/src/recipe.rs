@@ -180,7 +180,7 @@ impl Canonical for Sealed {
         // The buffer is sized up front (`sealed_capacity`), so this never moves bytes into a new
         // allocation and leaves the old one unwiped.
         debug_assert!(self.bytes.len() + bytes.len() <= self.bytes.capacity());
-        self.bytes.extend_from_slice(bytes);
+        busbar_contract::secure::append(&mut self.bytes, bytes);
     }
     fn token(&mut self) {
         self.token_at = Some(self.bytes.len());

@@ -332,8 +332,12 @@ pub fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
         (name.as_ref(), value.as_ref())
     };
     let mut by_name: SmallVec<[usize; 32]> = SmallVec::new();
-    by_name.extend(0..req.headers.len());
-    by_name.sort_by(|&a, &b| cmp_ascii_ci(header(a).0, header(b).0).then_with(|| a.cmp(&b)));
+    for i in 0..req.headers.len() {
+        // Indices arrive ascending, so after equal names is the request order of ties.
+        let at = by_name
+            .partition_point(|&j| cmp_ascii_ci(header(j).0, header(i).0) != Ordering::Greater);
+        by_name.insert(at, i);
+    }
     let mut selected: SmallVec<[(&str, &str); 16]> = SmallVec::new();
     for name in signed_headers.split(';') {
         let start = by_name.partition_point(|&i| cmp_ascii_ci(header(i).0, name) == Ordering::Less);
@@ -624,14 +628,16 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
     // The client-supplied list is parsed ONCE (sorted, so each query is a binary search): scanning
     // it per request line would cost lines x names on a request that is rejected anyway.
     let mut signed_names: SmallVec<[&str; 16]> = SmallVec::new();
-    signed_names.extend(
-        parsed
-            .signed_headers
-            .split(';')
-            .map(str::trim)
-            .filter(|h| !h.is_empty()),
-    );
-    signed_names.sort_by(|a, b| cmp_ascii_ci(a, b));
+    for name in parsed
+        .signed_headers
+        .split(';')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        // Ordered at insert (after equal names, as arrival order).
+        let at = signed_names.partition_point(|h| cmp_ascii_ci(h, name) != Ordering::Greater);
+        signed_names.insert(at, name);
+    }
     let signed = |name: &str| {
         signed_names
             .binary_search_by(|h| cmp_ascii_ci(h, name))

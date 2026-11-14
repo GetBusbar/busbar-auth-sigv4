@@ -94,11 +94,19 @@ pub(crate) fn day_key(secret: &Cred, date: &str, region: &str, service: &str) ->
 
 /// One header line of the canonical request: where its lowercased name and its value sit in the
 /// buffers the lines were written to, and its place in the request (a duplicate name keeps its
-/// values in request order).
+/// values in request order, which [`insert_line`] keeps).
 struct Line {
     name: (usize, usize),
     value: Value,
-    order: usize,
+}
+
+/// Insert `line` after every line of an equal or lesser name, so `lines` stays ordered by name as
+/// it is built and a duplicate name keeps its values in request order.
+fn insert_line(lines: &mut SmallVec<[Line; 24]>, names: &Wide, line: Line) {
+    let bytes = names.as_bytes();
+    let key = &bytes[line.name.0..line.name.1];
+    let at = lines.partition_point(|l| bytes[l.name.0..l.name.1] <= *key);
+    lines.insert(at, line);
 }
 
 /// A header value: normalized text in the value buffer, or the sealed session token.
@@ -124,11 +132,14 @@ fn string_to_sign<H: AsRef<str>>(
         let (name_from, value_from) = (names.len(), values.len());
         names.push_lower(name);
         values.push_spaced(value.as_ref());
-        lines.push(Line {
-            name: (name_from, names.len()),
-            value: Value::Text((value_from, values.len())),
-            order: lines.len(),
-        });
+        insert_line(
+            &mut lines,
+            &names,
+            Line {
+                name: (name_from, names.len()),
+                value: Value::Text((value_from, values.len())),
+            },
+        );
     }
     let mut sealed_token = None;
     match token {
@@ -139,31 +150,31 @@ fn string_to_sign<H: AsRef<str>>(
             sealed_token = Some(cred.normalize_ascii_spaces());
             let name_from = names.len();
             names.push_str(X_AMZ_SECURITY_TOKEN);
-            lines.push(Line {
-                name: (name_from, names.len()),
-                value: Value::Token,
-                order: lines.len(),
-            });
+            insert_line(
+                &mut lines,
+                &names,
+                Line {
+                    name: (name_from, names.len()),
+                    value: Value::Token,
+                },
+            );
         }
         Some(Token::Lent(text)) => {
             let (name_from, value_from) = (names.len(), values.len());
             names.push_str(X_AMZ_SECURITY_TOKEN);
             values.push_spaced(text);
-            lines.push(Line {
-                name: (name_from, names.len()),
-                value: Value::Text((value_from, values.len())),
-                order: lines.len(),
-            });
+            insert_line(
+                &mut lines,
+                &names,
+                Line {
+                    name: (name_from, names.len()),
+                    value: Value::Text((value_from, values.len())),
+                },
+            );
         }
         None => {}
     }
     let (name_bytes, value_bytes) = (names.as_bytes(), values.as_bytes());
-    // Order by name; a duplicate name keeps its values in request order.
-    lines.sort_by(|a, b| {
-        name_bytes[a.name.0..a.name.1]
-            .cmp(&name_bytes[b.name.0..b.name.1])
-            .then(a.order.cmp(&b.order))
-    });
     let mut canonical: SmallVec<[Part<'_>; 64]> = SmallVec::new();
     let mut previous: Option<&[u8]> = None;
     for line in &lines {

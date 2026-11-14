@@ -8,12 +8,12 @@
 //! and the host tables are the contract kit's (`busbar_contract::auth_door!`), so this crate holds
 //! no per-thread or process-global store.
 
+use foldhash::{HashMap, HashMapExt};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::signing::{Field, SigV4Binding, SignFacts, SigningCredential};
+use crate::signing::{Fields, SigV4Binding, SignFacts, SigningCredential};
 
 /// How often `tick` re-checks the SigV4 day keys while a binding is open.
 const PREDERIVE_TICK_NS: u64 = 60 * 1_000_000_000;
@@ -37,9 +37,12 @@ pub(crate) enum Who<'a> {
 
 /// What one `fields` call on a held handle answers. No `Debug`: its fields carry credential
 /// material.
-pub(crate) enum Signed {
+// The fields are held inline (no allocation per request) and the answer is moved once, from the
+// signer to the writer, on the stack: boxing the large variant would put the allocation back.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Signed<'a> {
     /// The fields to set, in order (never none: a request with nothing to sign with FAILS).
-    Fields(Vec<Field>),
+    Fields(Fields<'a>),
     /// Nothing can be signed, for this reason: a request fact the host lent that cannot be signed,
     /// no credential of the binding's own (own mode), no caller credential or a malformed one
     /// (passthrough), or an `Authorization` value no header may carry. The request FAILS; it is
@@ -92,12 +95,23 @@ impl SigV4 {
     }
 
     /// The binding behind `handle`.
+    #[cfg(test)]
     pub(crate) fn binding(&self, handle: u64) -> Option<Arc<SigV4Binding>> {
         self.handles
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&handle)
             .map(|(_, b)| b.clone())
+    }
+
+    /// `f` over the binding behind `handle`, borrowed under the handles read lock (no `Arc`
+    /// clone and drop on the request path). `f` takes no handles lock.
+    fn with_binding<T>(&self, handle: u64, f: impl FnOnce(&SigV4Binding) -> T) -> Option<T> {
+        self.handles
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&handle)
+            .map(|(_, b)| f(b))
     }
 
     /// Whether a binding for `handle` is held (no `Arc` clone).
@@ -110,12 +124,12 @@ impl SigV4 {
 
     /// `fields`' body: sign one request on `handle` for `who` over `facts` (`Err`: why the facts
     /// the host lent cannot be signed). `None` when this generation holds no such handle (REFUSED).
-    pub(crate) fn sign(
+    pub(crate) fn sign<'f>(
         &self,
         handle: u64,
         who: Who<'_>,
-        facts: Result<SignFacts<'_>, &'static str>,
-    ) -> Option<Signed> {
+        facts: Result<SignFacts<'f>, &'static str>,
+    ) -> Option<Signed<'f>> {
         let signed = self.sign_unlogged(handle, who, facts);
         let reason = match &signed {
             Some(Signed::Failed(reason)) => reason.as_ref(),
@@ -134,46 +148,46 @@ impl SigV4 {
     }
 
     /// [`Self::sign`]'s answer, unlogged.
-    fn sign_unlogged(
+    fn sign_unlogged<'f>(
         &self,
         handle: u64,
         who: Who<'_>,
-        facts: Result<SignFacts<'_>, &'static str>,
-    ) -> Option<Signed> {
-        let binding = self.binding(handle)?;
-        let facts = match facts {
-            Ok(facts) => facts,
-            Err(reason) => return Some(Signed::Failed(Cow::Borrowed(reason))),
-        };
-        let fresh;
-        let signer = match who {
-            Who::Own => &*binding,
-            Who::Caller(None) => {
-                return Some(Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL)));
+        facts: Result<SignFacts<'f>, &'static str>,
+    ) -> Option<Signed<'f>> {
+        self.with_binding(handle, |binding| {
+            let facts = match facts {
+                Ok(facts) => facts,
+                Err(reason) => return Signed::Failed(Cow::Borrowed(reason)),
+            };
+            let signed = match who {
+                Who::Own => binding.sign(&facts),
+                Who::Caller(None) => {
+                    return Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL));
+                }
+                Who::Caller(Some(caller)) => {
+                    let parsed = std::str::from_utf8(caller)
+                        .map_err(|_| vec!["the credential is not UTF-8"])
+                        .and_then(SigningCredential::parse_lent);
+                    let credential = match parsed {
+                        Ok(c) => c,
+                        Err(findings) => {
+                            let reason = findings
+                                .iter()
+                                .map(|f| format!("caller credential: {f}"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            return Signed::Failed(Cow::Owned(reason));
+                        }
+                    };
+                    // The caller's key varies request to request: it signs under this binding's
+                    // params with a day key derived for this request alone, never cached.
+                    binding.sign_caller(&credential, &facts)
+                }
+            };
+            match signed {
+                Ok(fields) => Signed::Fields(fields),
+                Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
             }
-            Who::Caller(Some(caller)) => {
-                let parsed = std::str::from_utf8(caller)
-                    .map_err(|_| vec!["the credential is not UTF-8"])
-                    .and_then(SigningCredential::parse);
-                let credential = match parsed {
-                    Ok(c) => c,
-                    Err(findings) => {
-                        let reason = findings
-                            .iter()
-                            .map(|f| format!("caller credential: {f}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        return Some(Signed::Failed(Cow::Owned(reason)));
-                    }
-                };
-
-                fresh = SigV4Binding::new(binding.params().clone(), Some(credential));
-                &fresh
-            }
-        };
-        Some(match signer.sign(&facts) {
-            Ok(fields) => Signed::Fields(fields),
-            Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
         })
     }
 

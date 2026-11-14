@@ -27,6 +27,8 @@
 //! so the log does not tell an unknown AccessKeyId from a bad signature either. No secret, no
 //! signature, no token, no body is ever written anywhere.
 
+use std::borrow::Cow;
+
 use zeroize::Zeroizing;
 
 use crate::recipe::{self, Aws4Request};
@@ -115,24 +117,25 @@ impl VerifyError {
 }
 
 /// The parsed components of an inbound SigV4 `Authorization` header. Its `Debug` withholds the
-/// signature (a log line never carries one).
+/// signature (a log line never carries one). [`parse_authorization_header`] answers it borrowed
+/// from the header value (`S = &str`); a test may build it owned.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ParsedAuthHeader {
+pub struct ParsedAuthHeader<S = String> {
     /// The Credential scope's AccessKeyId: which key the client claims to sign with.
-    pub access_key_id: String,
+    pub access_key_id: S,
     /// The Credential scope's `YYYYMMDD` date.
-    pub datestamp: String,
+    pub datestamp: S,
     /// The Credential scope's region.
-    pub region: String,
+    pub region: S,
     /// The Credential scope's service.
-    pub service: String,
+    pub service: S,
     /// The lowercase, `;`-joined SignedHeaders list, e.g. `host;x-amz-content-sha256;x-amz-date`.
-    pub signed_headers: String,
+    pub signed_headers: S,
     /// The hex signature the client computed.
-    pub signature: String,
+    pub signature: S,
 }
 
-impl std::fmt::Debug for ParsedAuthHeader {
+impl<S: std::fmt::Debug> std::fmt::Debug for ParsedAuthHeader<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParsedAuthHeader")
             .field("access_key_id", &self.access_key_id)
@@ -157,7 +160,7 @@ impl std::fmt::Debug for ParsedAuthHeader {
 /// # Errors
 ///
 /// [`VerifyError::MissingAuthorization`] or [`VerifyError::MalformedAuthorization`], as above.
-pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader, VerifyError> {
+pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>, VerifyError> {
     let value = value.trim();
     let Some((algo, rest)) = value.split_once(' ') else {
         return Err(VerifyError::MissingAuthorization);
@@ -212,12 +215,12 @@ pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader, Verif
     }
 
     Ok(ParsedAuthHeader {
-        access_key_id: access_key_id.to_string(),
-        datestamp: datestamp.to_string(),
-        region: region.to_string(),
-        service: service.to_string(),
-        signed_headers: signed_headers.to_string(),
-        signature: signature.to_string(),
+        access_key_id,
+        datestamp,
+        region,
+        service,
+        signed_headers,
+        signature,
     })
 }
 
@@ -276,12 +279,17 @@ pub struct InboundRequest<'a, H = String> {
 /// # Errors
 ///
 /// The [`VerifyError`] that rejected the request (never surfaced past this module).
-pub fn verify_inbound_sigv4<H: AsRef<str>>(
-    parsed: &ParsedAuthHeader,
+pub fn verify_inbound_sigv4<S: AsRef<str>, H: AsRef<str>>(
+    parsed: &ParsedAuthHeader<S>,
     req: &InboundRequest<'_, H>,
     secret: &str,
     now: u64,
 ) -> Result<(), VerifyError> {
+    let (datestamp, region, service) = (
+        parsed.datestamp.as_ref(),
+        parsed.region.as_ref(),
+        parsed.service.as_ref(),
+    );
     let Some(req_epoch) = parse_amz_date(req.amzdate) else {
         return Err(VerifyError::MissingDate);
     };
@@ -290,20 +298,20 @@ pub fn verify_inbound_sigv4<H: AsRef<str>>(
         return Err(VerifyError::Expired);
     }
 
-    if req.amzdate.len() < 8 || parsed.datestamp != req.amzdate[0..8] {
+    if req.amzdate.len() < 8 || datestamp != &req.amzdate[0..8] {
         return Err(VerifyError::MalformedAuthorization);
     }
 
-    let signed: Vec<&str> = parsed.signed_headers.split(';').collect();
-    if !signed.iter().any(|h| h.eq_ignore_ascii_case("host")) {
+    let signed = || parsed.signed_headers.as_ref().split(';');
+    if !signed().any(|h| h.eq_ignore_ascii_case("host")) {
         return Err(VerifyError::SignedHeadersMismatch);
     }
 
     let mut prev: Option<&str> = None;
-    for name in &signed {
+    for name in signed() {
         if !name.is_ascii()
             || name.bytes().any(|b| b.is_ascii_uppercase())
-            || prev.is_some_and(|p| p >= *name)
+            || prev.is_some_and(|p| p >= name)
         {
             return Err(VerifyError::SignedHeadersMismatch);
         }
@@ -312,19 +320,20 @@ pub fn verify_inbound_sigv4<H: AsRef<str>>(
 
     // The request's lines by lowercased name (a stable sort keeps each name's values in request
     // order), so each signed name is a binary search: never a scan of every line per signed name,
-    // whose cost an unauthenticated client would choose.
-    let mut by_name: Vec<(String, &str)> = req
+    // whose cost an unauthenticated client would choose. A name already lowercase is borrowed.
+    let mut by_name: Vec<(Cow<'_, str>, &str)> = req
         .headers
         .iter()
-        .map(|(k, v)| (k.as_ref().to_ascii_lowercase(), v.as_ref()))
+        .map(|(k, v)| (ascii_lowercase(k.as_ref()), v.as_ref()))
         .collect();
     by_name.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut selected = Zeroizing::new(Vec::with_capacity(req.headers.len()));
-    for name in &signed {
-        let start = by_name.partition_point(|(k, _)| k.as_str() < *name);
+    // Borrowed from the request: no copy of any value (a signed token line included) to wipe.
+    let mut selected: Vec<(&str, &str)> = Vec::with_capacity(req.headers.len());
+    for name in signed() {
+        let start = by_name.partition_point(|(k, _)| k.as_ref() < name);
         let before = selected.len();
         for (_, value) in by_name[start..].iter().take_while(|(k, _)| k == name) {
-            selected.push(((*name).to_owned(), (*value).to_owned()));
+            selected.push((name, value));
         }
         if selected.len() == before {
             return Err(VerifyError::SignedHeadersMismatch);
@@ -333,21 +342,30 @@ pub fn verify_inbound_sigv4<H: AsRef<str>>(
 
     let credential = Cred::captured(Zeroizing::new(secret.as_bytes().to_vec()));
     let request = Aws4Request {
-        region: &parsed.region,
-        service: &parsed.service,
+        region,
+        service,
         method: req.method,
         canonical_uri: req.canonical_uri,
         canonical_query: req.canonical_querystring,
         headers: &selected,
         payload_hash: req.payload_hash,
         amzdate: req.amzdate,
-        datestamp: &parsed.datestamp,
+        datestamp,
     };
 
-    if recipe::verify(&credential, &request, &parsed.signature) {
+    if recipe::verify(&credential, &request, parsed.signature.as_ref()) {
         Ok(())
     } else {
         Err(VerifyError::SignatureMismatch)
+    }
+}
+
+/// `s` ASCII-lowercased (`str::to_ascii_lowercase`), borrowed when it already is.
+fn ascii_lowercase(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
     }
 }
 
@@ -558,12 +576,12 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
     // Borrowed from the request: every name match below is ASCII case-insensitive.
     // The client-supplied list is parsed ONCE (sorted, so each query is a binary search): scanning
     // it per request line would cost lines x names on a request that is rejected anyway.
-    let mut signed_names: Vec<String> = parsed
+    let mut signed_names: Vec<Cow<'_, str>> = parsed
         .signed_headers
         .split(';')
         .map(str::trim)
         .filter(|h| !h.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(ascii_lowercase)
         .collect();
     signed_names.sort_unstable();
     signed_names.dedup();
@@ -636,7 +654,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
 
     let path = if path.is_empty() { "/" } else { path };
 
-    let canonical_uri = canonical_uri(path, &parsed.service);
+    let canonical_uri = canonical_uri(path, parsed.service);
     let canonical_qs = Zeroizing::new(canonical_query(query));
     let inbound = InboundRequest {
         method,
@@ -650,7 +668,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
     // THE SECRET, from the host. An UNKNOWN AccessKeyId does NOT short-circuit: the host answers an
     // empty secret (not live) in equal time, and the full constant-time verification runs over the
     // plugin's own dummy for it (`verification_text`).
-    let (secret, live) = match source.read(CREDENTIAL_KIND, &parsed.access_key_id) {
+    let (secret, live) = match source.read(CREDENTIAL_KIND, parsed.access_key_id) {
         Read::Secret { secret, live } => (secret, live),
         Read::Pending => return Judgement::Pending,
         Read::Unavailable(service_error) => {
@@ -658,7 +676,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
                 module = "sigv4",
                 reason = "credential-unavailable",
                 service_error,
-                access_key_id = %shown_id(&parsed.access_key_id),
+                access_key_id = %shown_id(parsed.access_key_id),
                 "sigv4 inbound request rejected: the host's records.secret did not answer"
             );
             return Judgement::Reject;
@@ -669,12 +687,12 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
     let verified = checked.is_ok();
 
     if std::hint::black_box(u8::from(verified) & u8::from(live) & u8::from(utf8)) == 1 {
-        Judgement::Identity(parsed.access_key_id)
+        Judgement::Identity(parsed.access_key_id.to_owned())
     } else if !utf8 {
         tracing::warn!(
             module = "sigv4",
             reason = "secret-not-utf8",
-            access_key_id = %shown_id(&parsed.access_key_id),
+            access_key_id = %shown_id(parsed.access_key_id),
             "sigv4 inbound request rejected: the stored secret is not UTF-8"
         );
         Judgement::Reject
@@ -686,7 +704,7 @@ pub fn judge(req: &Request<'_>, source: &mut impl SecretSource) -> Judgement {
         tracing::info!(
             module = "sigv4",
             reason,
-            access_key_id = %shown_id(&parsed.access_key_id),
+            access_key_id = %shown_id(parsed.access_key_id),
             "sigv4 inbound request rejected"
         );
         Judgement::Reject

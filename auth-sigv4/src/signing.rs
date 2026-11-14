@@ -7,15 +7,17 @@
 //!
 //! The daily key: the HMAC chain over date, region and service is derived once per
 //! UTC day and held here, wiped on drop; `tick` derives the next day's key ahead of midnight
-//! ([`SigV4Binding::prederive`]), so a request signs with a key already in hand. A binding built for
-//! the CALLER's credential (`STYLE_CALLER_CREDENTIAL` passthrough mode) is instead constructed fresh per request in
-//! `crate::instance::SigV4::sign` and never enters this cache — the caller's key varies request to
-//! request, so there is nothing to hold ahead of time.
+//! ([`SigV4Binding::prederive`]), so a request signs with a key already in hand. A request signed
+//! with the CALLER's credential (`STYLE_CALLER_CREDENTIAL` passthrough mode) signs under the
+//! binding's params with a day key derived for that request alone ([`SigV4Binding::sign_caller`]),
+//! which never enters this cache — the caller's key varies request to request, so there is nothing
+//! to hold ahead of time.
 //!
 //! The request it signs: the method, the query and the content type are the walked request's own,
 //! as the host lends them; the canonical URI is [`sigv4::canonical_uri`]'s for the configured
 //! service (the wire path encoded once more, or for an S3 signing name encoded once).
 
+use std::borrow::Cow;
 use std::sync::RwLock;
 
 use busbar_contract::abi::sdk::chip::{Refused, SealedValue};
@@ -27,6 +29,7 @@ use crate::inbound::{AUTHORIZATION, X_AMZ_CONTENT_SHA256, X_AMZ_DATE, X_AMZ_SECU
 use crate::recipe::{self, Aws4Request};
 use crate::sigv4;
 use crate::sigv4::{SECS_PER_DAY, SECS_PER_HOUR};
+use crate::small::Small;
 
 /// How long before UTC midnight `tick` derives the next day's key.
 const PREDERIVE_AHEAD_SECS: u64 = SECS_PER_HOUR;
@@ -92,6 +95,9 @@ pub(crate) const SESSION_TOKEN_UNSENDABLE: &str =
 /// What `fields` answers in own mode on a binding opened with no credential of its own.
 pub(crate) const NO_OWN_CREDENTIAL: &str = "sigv4: this binding holds no credential of its own \
      (passthrough-only); the request is not sent unsigned";
+/// The longest `Authorization` prefix built on the stack (a typical one is about 200 bytes).
+const AUTHORIZATION_STACK: usize = 512;
+
 /// What `fields` answers when the signed `Authorization` value is no legal header value: the one
 /// input the credential checks do not cover is the service and region the scope names.
 const AUTHORIZATION_UNSENDABLE: &str = "sigv4: the signed Authorization value holds a byte no \
@@ -100,17 +106,45 @@ const AUTHORIZATION_UNSENDABLE: &str = "sigv4: the signed Authorization value ho
 
 /// One field the signer sets: its name and its value, the value wiped on drop (a session token
 /// rides in one).
-pub type Field = (String, FieldValue);
+pub type Field<'a> = (&'static str, FieldValue<'a>);
+
+/// The fields one signature sets, in order (at most four: held inline).
+pub(crate) type Fields<'a> = Small<Field<'a>, 4>;
 
 /// Public request metadata or opaque credential-derived field pieces.
-pub enum FieldValue {
+pub enum FieldValue<'a> {
     /// A public date or payload hash.
-    Public(String),
+    Public(Text<'a>),
     /// An authorization value or session token, kept sealed until the SDK writes it.
     Sealed(Parts),
 }
 
-impl std::fmt::Debug for FieldValue {
+/// A public field value: the request's own text, or the signing time (held on the stack).
+pub enum Text<'a> {
+    /// Text the request facts lent (the payload hash).
+    Lent(&'a str),
+    /// The `x-amz-date` the signer sets.
+    Time(sigv4::AmzTime),
+}
+
+impl Text<'_> {
+    /// The value.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Lent(s) => s,
+            Self::Time(t) => t.amzdate(),
+        }
+    }
+}
+
+impl Default for FieldValue<'_> {
+    /// A placeholder slot of an inline list (never written).
+    fn default() -> Self {
+        Self::Public(Text::Lent(""))
+    }
+}
+
+impl std::fmt::Debug for FieldValue<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
     }
@@ -118,13 +152,13 @@ impl std::fmt::Debug for FieldValue {
 
 /// A credential split for signing: the secret and the session token are each held redacted
 /// by the shared SDK and wiped on drop.
-pub struct SigningCredential {
-    access_key_id: String,
+pub struct SigningCredential<'a> {
+    access_key_id: Cow<'a, str>,
     secret: Cred,
     session_token: Option<Cred>,
 }
 
-impl std::fmt::Debug for SigningCredential {
+impl std::fmt::Debug for SigningCredential<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SigningCredential")
             .field("access_key_id", &self.access_key_id)
@@ -137,7 +171,7 @@ impl std::fmt::Debug for SigningCredential {
     }
 }
 
-impl SigningCredential {
+impl SigningCredential<'static> {
     /// Parse `raw`, `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`, into a credential that can
     /// sign (a credential that cannot is refused, never bound to sign nothing).
     ///
@@ -146,6 +180,22 @@ impl SigningCredential {
     /// Every finding, in order ([`CREDENTIAL_SHAPE`] alone when there is no `:` at all), each
     /// naming what is wrong and never the credential's bytes.
     pub fn parse(raw: &str) -> Result<Self, Vec<&'static str>> {
+        SigningCredential::parse_lent(raw).map(|c| SigningCredential {
+            access_key_id: Cow::Owned(c.access_key_id.into_owned()),
+            secret: c.secret,
+            session_token: c.session_token,
+        })
+    }
+}
+
+impl<'a> SigningCredential<'a> {
+    /// [`SigningCredential::parse`], the access key id borrowed from `raw` (a caller's
+    /// credential, signed with once).
+    ///
+    /// # Errors
+    ///
+    /// As [`SigningCredential::parse`].
+    pub fn parse_lent(raw: &'a str) -> Result<Self, Vec<&'static str>> {
         let mut parts = raw.splitn(3, ':');
         let (Some(access), Some(secret), token) = (parts.next(), parts.next(), parts.next()) else {
             return Err(vec![CREDENTIAL_SHAPE]);
@@ -169,7 +219,7 @@ impl SigningCredential {
             return Err(findings);
         }
         Ok(Self {
-            access_key_id: access.to_string(),
+            access_key_id: Cow::Borrowed(access),
             secret: Cred::captured(Zeroizing::new(secret.as_bytes().to_vec())),
             session_token: token.map(|t| Cred::captured(Zeroizing::new(t.as_bytes().to_vec()))),
         })
@@ -185,7 +235,7 @@ struct DayKey {
 /// A `sigv4` binding: the params, the credential, and the day keys derived for it.
 pub struct SigV4Binding {
     params: SigV4Params,
-    credential: Option<SigningCredential>,
+    credential: Option<SigningCredential<'static>>,
     /// Today's key and, ahead of midnight, tomorrow's.
     keys: RwLock<Vec<DayKey>>,
 }
@@ -202,7 +252,7 @@ impl std::fmt::Debug for SigV4Binding {
 impl SigV4Binding {
     /// A binding of `params` to `credential` (`None`: a passthrough-only binding, which signs only
     /// with a caller's credential).
-    pub fn new(params: SigV4Params, credential: Option<SigningCredential>) -> Self {
+    pub fn new(params: SigV4Params, credential: Option<SigningCredential<'static>>) -> Self {
         Self {
             params,
             credential,
@@ -210,8 +260,9 @@ impl SigV4Binding {
         }
     }
 
-    /// The params this binding signs under — read back to build a fresh per-request binding for
-    /// the caller's credential in passthrough mode (`crate::instance::SigV4::sign`).
+    /// The params this binding signs under (the tests read them back; passthrough signs under
+    /// them through [`Self::sign_caller`]).
+    #[cfg(test)]
     pub fn params(&self) -> &SigV4Params {
         &self.params
     }
@@ -255,12 +306,42 @@ impl SigV4Binding {
 
     /// `tick`: hold today's key, and tomorrow's once within [`PREDERIVE_AHEAD_SECS`] of midnight.
     pub fn prederive(&self, now_epoch: u64) {
-        let (_, today) = sigv4::format_amz_time(now_epoch);
-        self.derive(&today);
+        self.derive(sigv4::amz_time(now_epoch).datestamp());
         if SECS_PER_DAY - now_epoch % SECS_PER_DAY <= PREDERIVE_AHEAD_SECS {
-            let (_, tomorrow) = sigv4::format_amz_time(now_epoch.saturating_add(SECS_PER_DAY));
-            self.derive(&tomorrow);
+            self.derive(sigv4::amz_time(now_epoch.saturating_add(SECS_PER_DAY)).datestamp());
         }
+    }
+
+    /// `f` over the day key for `datestamp`: the held one (one read lock on the steady path),
+    /// else derived and kept ([`Self::derive`]), else (a date older than both kept) derived for
+    /// this call alone.
+    fn with_day_key<T>(
+        &self,
+        cred: &SigningCredential<'_>,
+        datestamp: &str,
+        f: impl Fn(&SealedValue) -> T,
+    ) -> T {
+        let held = |f: &dyn Fn(&SealedValue) -> T| {
+            let keys = self
+                .keys
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            keys.iter()
+                .find(|k| k.datestamp == datestamp)
+                .map(|k| f(&k.key))
+        };
+        if let Some(answer) = held(&f) {
+            return answer;
+        }
+        self.derive(datestamp);
+        held(&f).unwrap_or_else(|| {
+            f(&recipe::day_key(
+                &cred.secret,
+                datestamp,
+                &self.params.region,
+                &self.params.service,
+            ))
+        })
     }
 
     /// Sign one request: the fields to set, in order. Every per-request copy of the session token
@@ -273,10 +354,33 @@ impl SigV4Binding {
     /// The reason nothing is signed — the binding holds no credential of its own, or the
     /// `Authorization` value would be no legal header value — so the request is FAILED, never sent
     /// unsigned.
-    pub fn sign(&self, facts: &SignFacts<'_>) -> Result<Vec<Field>, &'static str> {
+    pub fn sign<'f>(&self, facts: &SignFacts<'f>) -> Result<Fields<'f>, &'static str> {
         let Some(cred) = &self.credential else {
             return Err(NO_OWN_CREDENTIAL);
         };
+        self.sign_as(cred, true, facts)
+    }
+
+    /// [`Self::sign`] with a CALLER's credential (passthrough) under this binding's params: the
+    /// day key is derived for this request alone and never enters the binding's cache.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign`].
+    pub(crate) fn sign_caller<'f>(
+        &self,
+        cred: &SigningCredential<'_>,
+        facts: &SignFacts<'f>,
+    ) -> Result<Fields<'f>, &'static str> {
+        self.sign_as(cred, false, facts)
+    }
+
+    fn sign_as<'f>(
+        &self,
+        cred: &SigningCredential<'_>,
+        cached: bool,
+        facts: &SignFacts<'f>,
+    ) -> Result<Fields<'f>, &'static str> {
         if let Some(unread) = &self.params.region_unread {
             // Warn on every signature scoped to the default region (after the credential split,
             // before signing), naming the host the request goes to. The line goes to this plugin's
@@ -285,93 +389,105 @@ impl SigV4Binding {
         }
         let region = self.params.region.as_str();
         let service = self.params.service.as_str();
-        let (amzdate, datestamp) = sigv4::format_amz_time(facts.timestamp_epoch);
-        let payload_hash = facts.payload_hash.to_string();
+        let time = sigv4::amz_time(facts.timestamp_epoch);
+        let (amzdate, datestamp) = (time.amzdate(), time.datestamp());
+        let payload_hash = facts.payload_hash;
 
-        let mut headers = Zeroizing::new(Vec::with_capacity(5 + facts.amz_headers.len()));
+        // Every signed line, borrowed from the request facts (no copy to wipe).
+        let mut headers: Small<(&str, &str), 8> = Small::with_capacity(4 + facts.amz_headers.len());
         if let Some(content_type) = facts.content_type {
-            headers.push(("content-type".to_string(), content_type.to_string()));
+            headers.push(("content-type", content_type));
         }
-        headers.push(("host".to_string(), facts.host.to_string()));
-        for (name, value) in facts.amz_headers {
+        headers.push(("host", facts.host));
+        for &(name, value) in facts.amz_headers {
             let set_here = name.eq_ignore_ascii_case(X_AMZ_DATE)
                 || name.eq_ignore_ascii_case(X_AMZ_CONTENT_SHA256)
                 || (cred.session_token.is_some()
                     && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN));
             if !set_here {
-                headers.push(((*name).to_string(), (*value).to_string()));
+                headers.push((name, value));
             }
         }
         // The sent date and payload hash lines were left out above: the signer's own are signed.
-        headers.push((X_AMZ_DATE.to_string(), amzdate.clone()));
-        headers.push((X_AMZ_CONTENT_SHA256.to_string(), payload_hash.clone()));
+        headers.push((X_AMZ_DATE, amzdate));
+        headers.push((X_AMZ_CONTENT_SHA256, payload_hash));
         let canonical_uri = sigv4::canonical_uri(facts.path, service);
         let canonical_query = Zeroizing::new(sigv4::canonical_query(facts.query));
-        self.derive(&datestamp);
-        let sign_with = |key: &SealedValue| {
-            recipe::sign(
-                key,
-                &Aws4Request {
-                    region,
-                    service,
-                    method: facts.method,
-                    canonical_uri: &canonical_uri,
-                    canonical_query: &canonical_query,
-                    headers: &headers,
-                    payload_hash: &payload_hash,
-                    amzdate: &amzdate,
-                    datestamp: &datestamp,
-                },
-                cred.session_token.as_ref(),
-            )
+        let request = Aws4Request {
+            region,
+            service,
+            method: facts.method,
+            canonical_uri: &canonical_uri,
+            canonical_query: &canonical_query,
+            headers: headers.as_slice(),
+            payload_hash,
+            amzdate,
+            datestamp,
         };
-        let held = {
-            let keys = self
-                .keys
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            keys.iter()
-                .find(|k| k.datestamp == datestamp)
-                .map(|k| sign_with(&k.key))
-        };
+        let sign_with =
+            |key: &SealedValue| recipe::sign(key, &request, cred.session_token.as_ref());
+        let signed = if cached {
+            self.with_day_key(cred, datestamp, sign_with)
+        } else {
+            sign_with(&recipe::day_key(&cred.secret, datestamp, region, service))
+        }
+        .map_err(|Refused(reason)| reason)?;
 
-        let signed = held
-            .unwrap_or_else(|| {
-                sign_with(&recipe::day_key(&cred.secret, &datestamp, region, service))
-            })
-            .map_err(|Refused(reason)| reason)?;
-        let signed_headers = signed.signed_headers;
-        let credential_scope = format!(
-            "{datestamp}/{region}/{service}/{}",
-            sigv4::SIGNATURE_TERMINATION
-        );
-        let authorization = format!(
-            "{} Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature=",
+        // `AWS4-HMAC-SHA256 Credential=<id>/<scope>, SignedHeaders=<names>, Signature=`, built on
+        // the stack (the SDK copies it into the field), or in one exactly sized allocation when
+        // it is longer than [`AUTHORIZATION_STACK`].
+        let pieces: [&str; 14] = [
             sigv4::SIGV4_ALGORITHM,
-            cred.access_key_id,
-        );
+            " Credential=",
+            &cred.access_key_id,
+            "/",
+            datestamp,
+            "/",
+            region,
+            "/",
+            service,
+            "/",
+            sigv4::SIGNATURE_TERMINATION,
+            ", SignedHeaders=",
+            &signed.signed_headers,
+            ", Signature=",
+        ];
+        let total: usize = pieces.iter().map(|p| p.len()).sum();
+        let mut stack = [0_u8; AUTHORIZATION_STACK];
+        let heap: String;
+        let authorization: &str = if total <= stack.len() {
+            let mut at = 0;
+            for piece in pieces {
+                stack[at..at + piece.len()].copy_from_slice(piece.as_bytes());
+                at += piece.len();
+            }
+            std::str::from_utf8(&stack[..total]).expect("joined text is text")
+        } else {
+            heap = pieces.concat();
+            &heap
+        };
 
-        if !is_legal_header_value(&authorization) {
+        if !is_legal_header_value(authorization) {
             return Err(AUTHORIZATION_UNSENDABLE);
         }
-        let mut fields: Vec<Field> = vec![
-            (
-                AUTHORIZATION.to_string(),
-                FieldValue::Sealed(
-                    Parts::new()
-                        .public(authorization.as_bytes())
-                        .sealed(signed.signature.field()),
-                ),
+        let mut fields: Fields<'f> =
+            Small::with_capacity(3 + usize::from(cred.session_token.is_some()));
+        fields.push((
+            AUTHORIZATION,
+            FieldValue::Sealed(
+                Parts::new()
+                    .public(authorization.as_bytes())
+                    .sealed(signed.signature.field()),
             ),
-            (X_AMZ_DATE.to_string(), FieldValue::Public(amzdate)),
-            (
-                X_AMZ_CONTENT_SHA256.to_string(),
-                FieldValue::Public(payload_hash),
-            ),
-        ];
+        ));
+        fields.push((X_AMZ_DATE, FieldValue::Public(Text::Time(time))));
+        fields.push((
+            X_AMZ_CONTENT_SHA256,
+            FieldValue::Public(Text::Lent(payload_hash)),
+        ));
         if let Some(t) = &cred.session_token {
             fields.push((
-                X_AMZ_SECURITY_TOKEN.to_string(),
+                X_AMZ_SECURITY_TOKEN,
                 FieldValue::Sealed(Parts::new().sealed(t.field())),
             ));
         }

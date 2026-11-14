@@ -13,6 +13,7 @@
 //! the string-to-sign's HMAC and the signature stay in the SDK's sealed values on every path.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 
 use busbar_contract::abi::sdk::chip::{CredentialPart as Part, Digest, Refused, SealedValue};
 use busbar_contract::abi::sdk::cred::Cred;
@@ -107,43 +108,71 @@ enum Value {
     Token,
 }
 
-/// The string to sign for `r`; the `SignedHeaders` list is written to `signed_headers`.
-fn string_to_sign<H: AsRef<str>>(
-    r: &Aws4Request<'_, H>,
-    token: Option<Token<'_>>,
-    signed_headers: &mut Page,
-) -> Result<SealedValue, Refused> {
-    let mut names = Wide::new();
-    let mut values = Wide::new();
-    let mut lines: SmallVec<[Line; 24]> = SmallVec::new();
-    for (name, value) in r.headers {
-        let name = name.as_ref();
-        if token.is_some() && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
-            continue;
-        }
-        let (name_from, value_from) = (names.len(), values.len());
-        names.push_lower(name);
-        values.push_spaced(value.as_ref());
-        lines.push(Line {
-            name: (name_from, names.len()),
-            value: Value::Text((value_from, values.len())),
-            order: lines.len(),
-        });
+impl Default for Value<'_> {
+    /// A placeholder slot of an inline list (never read).
+    fn default() -> Self {
+        Self::Sent("")
     }
-    let mut sealed_token = None;
-    match token {
-        Some(Token::Own(cred)) => {
-            if !cred.is_text() {
-                return Err(Refused("the session token is not text"));
-            }
-            sealed_token = Some(cred.normalize_ascii_spaces());
-            let name_from = names.len();
-            names.push_str(X_AMZ_SECURITY_TOKEN);
-            lines.push(Line {
-                name: (name_from, names.len()),
-                value: Value::Token,
-                order: lines.len(),
-            });
+}
+
+/// The signed lines a request is expected to carry at most without a heap list.
+const INLINE_LINES: usize = 8;
+
+/// `name` as its canonical (lowercase) form is read: an ASCII name borrowed AS SENT, lowercased only
+/// where it is compared ([`name_cmp`], `eq_ignore_ascii_case`) and written ([`public_lowercase`]);
+/// any other name lowercased as `str::to_lowercase` lowercases it. Read through those, both are
+/// exactly the name `str::to_lowercase` makes.
+fn lowercase(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.to_lowercase())
+    }
+}
+
+/// The canonical order of two names read through [`lowercase`]: their ASCII-lowercased bytes.
+fn name_cmp(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// `name` ASCII-lowercased into `out`, a stack chunk at a time (the same bytes as one write).
+fn public_lowercase(out: &mut impl Canonical, name: &str) {
+    let mut chunk = [0_u8; 64];
+    for piece in name.as_bytes().chunks(chunk.len()) {
+        let lowered = &mut chunk[..piece.len()];
+        lowered.copy_from_slice(piece);
+        lowered.make_ascii_lowercase();
+        out.public(lowered);
+    }
+}
+
+/// Add `line` after every line whose name orders at or before its own ([`name_cmp`]): the lines are
+/// in canonical order as they are added, and the lines of one name keep the order they came in.
+fn insert_ordered<'a>(
+    headers: &mut Small<(Cow<'a, str>, Value<'a>), INLINE_LINES>,
+    line: (Cow<'a, str>, Value<'a>),
+) {
+    let at = headers
+        .as_slice()
+        .partition_point(|(name, _)| name_cmp(name, &line.0) != Ordering::Greater);
+    headers.insert(at, line);
+}
+
+/// Where the canonical request's bytes go: public bytes, and the session token's normalized value.
+trait Canonical {
+    fn public(&mut self, bytes: &[u8]);
+    fn token(&mut self);
+}
+
+/// `value` trimmed of ASCII spaces with interior runs collapsed to one (exactly
+/// `Cred::normalize_ascii_spaces`: only `b' '` is a space), emitted as runs.
+fn normalized(out: &mut impl Canonical, value: &[u8]) {
+    let mut wrote = false;
+    for run in value.split(|&b| b == b' ').filter(|run| !run.is_empty()) {
+        if wrote {
+            out.public(b" ");
         }
         Some(Token::Lent(text)) => {
             let (name_from, value_from) = (names.len(), values.len());
@@ -157,26 +186,31 @@ fn string_to_sign<H: AsRef<str>>(
         }
         None => {}
     }
-    let (name_bytes, value_bytes) = (names.as_bytes(), values.as_bytes());
-    // Order by name; a duplicate name keeps its values in request order.
-    lines.sort_unstable_by(|a, b| {
-        name_bytes[a.name.0..a.name.1]
-            .cmp(&name_bytes[b.name.0..b.name.1])
-            .then(a.order.cmp(&b.order))
-    });
-    let mut canonical: SmallVec<[Part<'_>; 64]> = SmallVec::new();
-    let mut previous: Option<&[u8]> = None;
-    for line in &lines {
-        let name = &name_bytes[line.name.0..line.name.1];
-        if previous == Some(name) {
+}
+
+/// The canonical request (method, URI, query, headers, signed names, payload hash) into `out`.
+fn emit(
+    out: &mut impl Canonical,
+    r: &Aws4Request<'_, impl AsRef<str>>,
+    headers: &[(Cow<'_, str>, Value<'_>)],
+    signed_headers: &str,
+) {
+    out.public(r.method.as_bytes());
+    out.public(b"\n");
+    out.public(r.canonical_uri.as_bytes());
+    out.public(b"\n");
+    out.public(r.canonical_query.as_bytes());
+    out.public(b"\n");
+    let mut previous: Option<&str> = None;
+    for (name, value) in headers {
+        if previous.is_some_and(|p| p.eq_ignore_ascii_case(name)) {
             out.public(b",");
         } else {
             if previous.is_some() {
                 out.public(b"\n");
             }
-            canonical.push(Part::Public(name));
-            canonical.push(Part::Public(b":"));
-            signed_headers.push_str(&names[line.name.0..line.name.1]);
+            public_lowercase(out, name);
+            out.public(b":");
         }
         match (&line.value, &sealed_token) {
             (Value::Text(range), _) => canonical.push(Part::Public(&value_bytes[range.0..range.1])),
@@ -233,19 +267,21 @@ fn string_to_sign<H: AsRef<str>>(
     for (name, value) in r.headers {
         let (name, value) = (name.as_ref(), value.as_ref());
         if token.is_none() || !name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
-            headers.push((lowercase(name), Value::Sent(value)));
+            insert_ordered(&mut headers, (lowercase(name), Value::Sent(value)));
         }
     }
     let token = match token {
         Some(token) if !token.is_text() => return Err(Refused("the session token is not text")),
         Some(token) => {
-            headers.push((Cow::Borrowed(X_AMZ_SECURITY_TOKEN), Value::Token));
+            insert_ordered(
+                &mut headers,
+                (Cow::Borrowed(X_AMZ_SECURITY_TOKEN), Value::Token),
+            );
             Some(token.normalize_ascii_spaces())
         }
         None => None,
     };
-    // Stable order preserves duplicate header values in their wire order.
-    headers.as_mut_slice().sort_by(|a, b| a.0.cmp(&b.0));
+    // Kept in name order as they were added; a name's duplicate values stay in their wire order.
     let headers = headers.as_slice();
 
     let mut signed_headers = String::with_capacity(
@@ -256,20 +292,22 @@ fn string_to_sign<H: AsRef<str>>(
     );
     let mut previous: Option<&str> = None;
     for (name, _) in headers {
-        if previous != Some(name) {
+        if !previous.is_some_and(|p| p.eq_ignore_ascii_case(name)) {
             if previous.is_some() {
                 signed_headers.push(';');
             }
-            signed_headers.push_str(name);
+            signed_headers.extend(name.chars().map(|c| c.to_ascii_lowercase()));
         }
         previous = Some(name);
     }
 
     let in_the_clear = token.is_none()
         && r.canonical_query.is_empty()
-        && headers
-            .iter()
-            .all(|(name, _)| PUBLIC_HEADERS.contains(&name.as_ref()));
+        && headers.iter().all(|(name, _)| {
+            PUBLIC_HEADERS
+                .iter()
+                .any(|public| public.eq_ignore_ascii_case(name))
+        });
     let prefix: [&[u8]; 10] = [
         SIGV4_ALGORITHM.as_bytes(),
         b"\n",

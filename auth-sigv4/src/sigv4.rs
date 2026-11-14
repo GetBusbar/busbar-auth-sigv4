@@ -5,9 +5,8 @@
 //! use this plugin's recipes over the SDK's sealed primitives. Test fixtures (`tests/fixtures.rs`) read signatures
 //! only through its dev-only wire sink.
 
-use percent_encoding::{
-    percent_decode, percent_encode, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC,
-};
+use std::collections::BTreeMap;
+
 use ring::digest;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
@@ -201,38 +200,112 @@ fn push_canonical_query_component(out: &mut Page, raw: &str) {
     }
 }
 
-/// Append the CANONICAL QUERY STRING an outbound request is signed over, from the query as it will
-/// be sent (without `?`): each `name=value` pair (a bare name has the empty value) with its name
-/// and value in canonical form ([`canonical_query_bytes`]), sorted by name then value, joined with
-/// `&`; nothing for none. The server recomputes it from what it receives the same way, so a
-/// reserved byte sent raw (`:`, `/`), a lowercase escape or an escaped unreserved byte signs as AWS
-/// checks it. The inbound check recomputes a client's canonical query with it too.
-///
-/// The pairs are sorted as the raw `(name, value)` slices, compared through their canonical bytes,
-/// so no canonical copy of any pair is held: equal pairs encode alike, and the order of two of
-/// them is immaterial.
-pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
+/// Components order and compare as their text.
+impl Ord for Component<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for Component<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Component<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Component<'_> {}
+
+/// The CANONICAL QUERY STRING an outbound request is signed over, from the query as it will be
+/// sent (without `?`): each `name=value` pair (a bare name has the empty value) with its name and
+/// value in canonical form ([`canonical_query_component`]), sorted by name then value, joined with
+/// `&`; `""` for none. The server recomputes it from what it receives the same way, so a reserved
+/// byte sent raw (`:`, `/`), a lowercase escape or an escaped unreserved byte signs as AWS checks
+/// it. The inbound check recomputes a client's canonical query with it too.
+pub fn canonical_query(query: Option<&str>) -> String {
     let Some(q) = query.filter(|q| !q.is_empty()) else {
         return;
     };
-    let mut pairs: SmallVec<[(&str, &str); 16]> = SmallVec::new();
-    pairs.extend(
-        q.split('&')
-            .filter(|p| !p.is_empty())
-            .map(|pair| pair.split_once('=').unwrap_or((pair, ""))),
-    );
-    pairs.sort_unstable_by(|a, b| {
-        canonical_query_bytes(a.0)
-            .cmp(canonical_query_bytes(b.0))
-            .then_with(|| canonical_query_bytes(a.1).cmp(canonical_query_bytes(b.1)))
-    });
-    for (i, (k, v)) in pairs.iter().enumerate() {
-        if i > 0 {
-            out.push('&');
+    // Kept in (name, value) order as they are read: a pair sent more than once is one key and the
+    // times it was sent (its copies are the same text, so where each stood is never seen).
+    let mut pairs: BTreeMap<(Component<'_>, Component<'_>), usize> = BTreeMap::new();
+    for pair in q.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        *pairs
+            .entry((canonical_query_component(k), canonical_query_component(v)))
+            .or_insert(0) += 1;
+    }
+    let count: usize = pairs.values().sum();
+    let capacity = pairs
+        .iter()
+        .map(|((k, v), times)| times * (k.as_str().len() + v.as_str().len() + 1))
+        .sum::<usize>()
+        + count.saturating_sub(1);
+
+    let mut out = String::with_capacity(capacity);
+    let mut first = true;
+    for ((k, v), &times) in &pairs {
+        for _ in 0..times {
+            if !first {
+                out.push('&');
+            }
+            first = false;
+            out.push_str(k.as_str());
+            out.push('=');
+            out.push_str(v.as_str());
         }
-        push_canonical_query_component(out, k);
-        out.push('=');
-        push_canonical_query_component(out, v);
+    }
+    out
+}
+
+/// A request time as SigV4 writes it, on the stack: `YYYYMMDDTHHMMSSZ` and its `YYYYMMDD` date
+/// (a year past 9999 is written in full, as `{year:04}` writes it).
+pub(crate) struct AmzTime {
+    buf: [u8; 32],
+    len: u8,
+    date_len: u8,
+}
+
+impl AmzTime {
+    /// The `x-amz-date` value.
+    pub(crate) fn amzdate(&self) -> &str {
+        std::str::from_utf8(&self.buf[..usize::from(self.len)]).expect("ASCII digits")
+    }
+
+    /// The credential scope's date.
+    pub(crate) fn datestamp(&self) -> &str {
+        std::str::from_utf8(&self.buf[..usize::from(self.date_len)]).expect("ASCII digits")
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.buf[usize::from(self.len)] = byte;
+        self.len += 1;
+    }
+
+    /// `n` in decimal, zero-padded to `width` digits (wider when it needs more).
+    fn push_padded(&mut self, n: u64, width: usize) {
+        let mut digits = [0_u8; 20];
+        let mut at = digits.len();
+        let mut n = n;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for _ in (digits.len() - at)..width {
+            self.push(b'0');
+        }
+        for &d in &digits[at..] {
+            self.push(d);
+        }
     }
 }
 

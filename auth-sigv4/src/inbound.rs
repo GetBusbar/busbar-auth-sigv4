@@ -288,11 +288,6 @@ pub fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
     secret: &str,
     now: u64,
 ) -> Result<(), VerifyError> {
-    let (datestamp, region, service) = (
-        parsed.datestamp.as_ref(),
-        parsed.region.as_ref(),
-        parsed.service.as_ref(),
-    );
     let Some(req_epoch) = parse_amz_date(req.amzdate) else {
         return Err(VerifyError::MissingDate);
     };

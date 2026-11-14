@@ -5,12 +5,13 @@
 //! use this plugin's recipes over the SDK's sealed primitives. Test fixtures (`tests/fixtures.rs`) read signatures
 //! only through its dev-only wire sink.
 
-use std::fmt::Write as _;
-
+use percent_encoding::{
+    percent_decode, percent_encode, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC,
+};
 use ring::digest;
-use smallvec::SmallVec;
-
-use crate::text::{Page, Stamp};
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
+use zeroize::Zeroizing;
 
 /// The seconds in a day: the one constant the date arithmetic and the day-key schedule share.
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
@@ -28,18 +29,43 @@ pub fn sha256_hex(data: &[u8]) -> String {
     sha256_hex64(data).as_str().to_owned()
 }
 
-/// The bytes one input byte encodes to under SigV4's URI encoding: a byte of the unreserved set
-/// (`A-Z a-z 0-9 - _ . ~`), or `/` when `keep_slash`, as itself; every other byte as `%XX`
-/// (uppercase hex). The array and how many of its bytes count.
-fn encoded(b: u8, keep_slash: bool) -> ([u8; 3], usize) {
-    match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => ([b, 0, 0], 1),
-        b'/' if keep_slash => ([b'/', 0, 0], 1),
-        _ => {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            ([b'%', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]], 3)
-        }
+/// A lowercase hex SHA-256, held on the stack.
+pub(crate) struct Hex64([u8; 64]);
+
+impl Hex64 {
+    /// The 64 hex digits.
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("hex digits are ASCII")
     }
+}
+
+/// Lowercase hex SHA-256 of `data`, without a heap copy.
+pub(crate) fn sha256_hex64(data: &[u8]) -> Hex64 {
+    let mut out = [0_u8; 64];
+    hex::encode_to_slice(digest::digest(&digest::SHA256, data), &mut out)
+        .expect("a SHA-256 is 64 hex digits");
+    Hex64(out)
+}
+
+/// The SigV4 unreserved set's complement for a query component: every byte but
+/// `A-Z a-z 0-9 - _ . ~` is `%XX` (uppercase hex).
+const QUERY_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+/// [`QUERY_SET`] with `/` kept: a path's separators stay as they are.
+const PATH_SET: &AsciiSet = &QUERY_SET.remove(b'/');
+
+/// `x-amz-date`'s basic ISO-8601 UTC form, `YYYYMMDDTHHMMSSZ`, as the inbound check parses it.
+pub(crate) const AMZ_DATE: &[BorrowedFormatItem<'static>] =
+    format_description!("[year][month][day]T[hour][minute][second]Z");
+
+/// Append `b` URI-encoded per SigV4: a byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), or `/`
+/// when `keep_slash`, as itself; every other byte as `%XX` (uppercase hex).
+fn push_encoded(out: &mut String, b: u8, keep_slash: bool) {
+    let set = if keep_slash { PATH_SET } else { QUERY_SET };
+    out.extend(percent_encode(&[b], set));
 }
 
 /// Append `b` URI-encoded per SigV4: a byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), or `/`
@@ -54,10 +80,11 @@ fn push_encoded(out: &mut Page, b: u8, keep_slash: bool) {
 /// Append SigV4 URI-encoded `path`: every byte outside the unreserved set (`A-Z a-z 0-9 - _ . ~`)
 /// and `/` becomes `%XX` (uppercase hex). The inbound check derives the canonical URI with it
 /// over the received path.
-fn push_uri_encoded_path(out: &mut Page, path: &str) {
-    for &b in path.as_bytes() {
-        push_encoded(out, b, true);
-    }
+#[cfg(test)]
+pub fn uri_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    out.extend(utf8_percent_encode(path, PATH_SET));
+    out
 }
 
 /// The S3 signing names whose canonical URI is the path encoded once, never normalized: the ones
@@ -100,7 +127,7 @@ fn push_normalized_encoded_path(out: &mut Page, path: &str) {
             }
             s => {
                 out.push('/');
-                push_uri_encoded_path(out, s);
+                out.extend(utf8_percent_encode(s, PATH_SET));
             }
         }
     }
@@ -134,13 +161,11 @@ fn push_path_once(out: &mut Page, path: &str) {
 /// The byte a `%XX` escape at `b[i]` stands for; `None` when `b[i]` opens no escape (a `%` not
 /// followed by two hex digits is a literal `%`).
 fn escaped_byte(b: &[u8], i: usize) -> Option<u8> {
-    let hex = |c: u8| (c as char).to_digit(16);
-    if b[i] == b'%' && i + 2 < b.len() {
-        hex(b[i + 1])
-            .zip(hex(b[i + 2]))
-            .map(|(high, low)| ((high << 4) | low) as u8)
-    } else {
-        None
+    let escape = b.get(i..i + 3).filter(|e| e[0] == b'%')?;
+    let mut decoded = percent_decode(escape);
+    match (decoded.next(), decoded.next()) {
+        (Some(byte), None) => Some(byte),
+        _ => None,
     }
 }
 

@@ -489,3 +489,63 @@ fn amz_time_writes_what_format_wrote() {
     assert_eq!(amz_time(253_402_300_799).amzdate(), "99991231T235959Z");
     assert_eq!(amz_time(253_402_300_800).amzdate(), "100000101T000000Z");
 }
+
+/// DEPENDENCY-LADDER S16: the SigV4 percent codec pinned byte for byte before it moves to
+/// `percent-encoding`. Every ASCII byte outside `A-Z a-z 0-9 - _ . ~` (and `/` in a path) is `%XX`
+/// in uppercase hex; a UTF-8 character is each of its bytes escaped; a `%` that does not open two
+/// hex digits is a literal `%` (escaped to `%25`); an escape is decoded once before re-encoding.
+#[test]
+fn the_sigv4_percent_codec_is_pinned_byte_for_byte() {
+    let mut every_ascii = String::new();
+    for b in 0u8..0x80 {
+        every_ascii.push(b as char);
+    }
+    let mut expected = String::new();
+    for b in 0u8..0x80 {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                expected.push(b as char)
+            }
+            _ => expected.push_str(&format!("%{b:02X}")),
+        }
+    }
+    assert_eq!(uri_encode_path(&every_ascii), expected);
+    assert_eq!(
+        uri_encode_path("/caf\u{e9}/\u{1f600}"),
+        "/caf%C3%A9/%F0%9F%98%80"
+    );
+    assert_eq!(uri_encode_path("%2F%zz"), "%252F%25zz");
+
+    assert_eq!(canonical_query(Some("a/b=c/d")), "a%2Fb=c%2Fd");
+    assert_eq!(canonical_query(Some("k=%")), "k=%25");
+    assert_eq!(canonical_query(Some("k=%4")), "k=%254");
+    assert_eq!(canonical_query(Some("k=a%")), "k=a%25");
+    assert_eq!(canonical_query(Some("k=%41%7e%2d")), "k=A~-");
+    assert_eq!(canonical_query(Some("k=%c3%a9")), "k=%C3%A9");
+    assert_eq!(canonical_query(Some("k=%ff")), "k=%FF");
+    assert_eq!(canonical_query(Some("k=%2525")), "k=%2525");
+    assert_eq!(canonical_query(Some("=v&k")), "=v&k=");
+
+    for service in ["s3", "bedrock"] {
+        let once = service == "s3";
+        assert_eq!(
+            canonical_uri("/a%41%7e/%2f/%", service),
+            if once {
+                "/aA~/%2F/%25"
+            } else {
+                "/a%2541%257e/%252f/%25"
+            },
+            "{service}"
+        );
+        assert_eq!(canonical_uri("/x%4", service), "/x%254", "{service}");
+        assert_eq!(
+            canonical_uri("/caf\u{e9}%C3%A9", service),
+            if once {
+                "/caf%C3%A9%C3%A9"
+            } else {
+                "/caf%C3%A9%25C3%25A9"
+            },
+            "{service}"
+        );
+    }
+}

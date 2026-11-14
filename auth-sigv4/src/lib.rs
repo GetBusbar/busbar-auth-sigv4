@@ -156,8 +156,23 @@ mod settings_style;
     )
 )]
 mod sigv4;
-mod small;
-mod style;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+mod text;
 
 use std::mem::size_of;
 use std::task::Poll;
@@ -485,11 +500,9 @@ impl OutboundPlugin for SigV4 {
                 Some(Signed::Fields(fields)) => {
                     for (name, value) in fields {
                         match value {
-                            signing::FieldValue::Public(value) => out.push(
-                                name.as_bytes(),
-                                value.as_str().as_bytes(),
-                                field_flags(name),
-                            ),
+                            signing::FieldValue::Public(value) => {
+                                out.push(name.as_bytes(), value.as_bytes(), field_flags(name))
+                            }
                             signing::FieldValue::Sealed(value) => {
                                 out.push_sealed(name.as_bytes(), value, field_flags(name))
                             }

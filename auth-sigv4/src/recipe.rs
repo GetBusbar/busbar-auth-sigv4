@@ -22,8 +22,10 @@ use zeroize::Zeroizing;
 
 use crate::inbound::X_AMZ_SECURITY_TOKEN;
 use crate::sigv4::{SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
-use crate::small::Small;
+use crate::text::{Page, Wide};
 
+/// The request a signature covers. `headers` are (name, value) pairs in any order; names are
+/// case-insensitive and values are normalized here, so a caller lends what it was sent.
 pub(crate) struct Aws4Request<'a, H = String> {
     pub region: &'a str,
     pub service: &'a str,
@@ -84,100 +86,102 @@ pub(crate) fn derive_day_key(
     key
 }
 
-/// The signed header names whose values never carry credential material: request facts every
-/// SigV4 client sends in the clear. A canonical request whose signed names are all here (and that
-/// has no query and no session token) is hashed outside the SDK's wiped custody (module docs).
-/// Exact lowercase names, never a prefix.
-const PUBLIC_HEADERS: [&str; 12] = [
-    "accept",
-    "amz-sdk-invocation-id",
-    "amz-sdk-request",
-    "content-length",
-    "content-md5",
-    "content-type",
-    "host",
-    "user-agent",
-    "x-amz-api-version",
-    "x-amz-content-sha256",
-    "x-amz-date",
-    "x-amz-target",
-];
+/// [`derive_day_key`] over a sealed credential.
+#[cfg(test)]
+pub(crate) fn day_key(secret: &Cred, date: &str, region: &str, service: &str) -> SealedValue {
+    derive_day_key(Secret::Own(secret), date, region, service)
+}
 
-/// One canonical header: its lowercase name and its value as sent, or the session token's slot.
-enum Value<'a> {
-    Sent(&'a str),
+/// One header line of the canonical request: where its lowercased name and its value sit in the
+/// buffers the lines were written to, and its place in the request (a duplicate name keeps its
+/// values in request order).
+struct Line {
+    name: (usize, usize),
+    value: Value,
+    order: usize,
+}
+
+/// A header value: normalized text in the value buffer, or the sealed session token.
+enum Value {
+    Text((usize, usize)),
     Token,
 }
 
-impl Default for Value<'_> {
-    /// A placeholder slot of an inline list (never read).
-    fn default() -> Self {
-        Self::Sent("")
-    }
-}
-
-/// The signed lines a request is expected to carry at most without a heap list.
-const INLINE_LINES: usize = 8;
-
-/// `name` lowercased as `str::to_lowercase` lowercases it, borrowed when it already is.
-fn lowercase(name: &str) -> Cow<'_, str> {
-    if name.is_ascii() {
-        if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(name)
+/// The string to sign for `r`; the `SignedHeaders` list is written to `signed_headers`.
+fn string_to_sign<H: AsRef<str>>(
+    r: &Aws4Request<'_, H>,
+    token: Option<Token<'_>>,
+    signed_headers: &mut Page,
+) -> Result<SealedValue, Refused> {
+    let mut names = Wide::new();
+    let mut values = Wide::new();
+    let mut lines: SmallVec<[Line; 24]> = SmallVec::new();
+    for (name, value) in r.headers {
+        let name = name.as_ref();
+        if token.is_some() && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
+            continue;
         }
-    } else {
-        Cow::Owned(name.to_lowercase())
+        let (name_from, value_from) = (names.len(), values.len());
+        names.push_lower(name);
+        values.push_spaced(value.as_ref());
+        lines.push(Line {
+            name: (name_from, names.len()),
+            value: Value::Text((value_from, values.len())),
+            order: lines.len(),
+        });
     }
-}
-
-/// Where the canonical request's bytes go: public bytes, and the session token's normalized value.
-trait Canonical {
-    fn public(&mut self, bytes: &[u8]);
-    fn token(&mut self);
-}
-
-/// `value` trimmed of ASCII spaces with interior runs collapsed to one (exactly
-/// `Cred::normalize_ascii_spaces`: only `b' '` is a space), emitted as runs.
-fn normalized(out: &mut impl Canonical, value: &[u8]) {
-    let mut wrote = false;
-    for run in value.split(|&b| b == b' ').filter(|run| !run.is_empty()) {
-        if wrote {
-            out.public(b" ");
+    let mut sealed_token = None;
+    match token {
+        Some(Token::Own(cred)) => {
+            if !cred.is_text() {
+                return Err(Refused("the session token is not text"));
+            }
+            sealed_token = Some(cred.normalize_ascii_spaces());
+            let name_from = names.len();
+            names.push_str(X_AMZ_SECURITY_TOKEN);
+            lines.push(Line {
+                name: (name_from, names.len()),
+                value: Value::Token,
+                order: lines.len(),
+            });
         }
-        out.public(run);
-        wrote = true;
+        Some(Token::Lent(text)) => {
+            let (name_from, value_from) = (names.len(), values.len());
+            names.push_str(X_AMZ_SECURITY_TOKEN);
+            values.push_spaced(text);
+            lines.push(Line {
+                name: (name_from, names.len()),
+                value: Value::Text((value_from, values.len())),
+                order: lines.len(),
+            });
+        }
+        None => {}
     }
-}
-
-/// The canonical request (method, URI, query, headers, signed names, payload hash) into `out`.
-fn emit(
-    out: &mut impl Canonical,
-    r: &Aws4Request<'_, impl AsRef<str>>,
-    headers: &[(Cow<'_, str>, Value<'_>)],
-    signed_headers: &str,
-) {
-    out.public(r.method.as_bytes());
-    out.public(b"\n");
-    out.public(r.canonical_uri.as_bytes());
-    out.public(b"\n");
-    out.public(r.canonical_query.as_bytes());
-    out.public(b"\n");
-    let mut previous: Option<&str> = None;
-    for (name, value) in headers {
+    let (name_bytes, value_bytes) = (names.as_bytes(), values.as_bytes());
+    // Order by name; a duplicate name keeps its values in request order.
+    lines.sort_by(|a, b| {
+        name_bytes[a.name.0..a.name.1]
+            .cmp(&name_bytes[b.name.0..b.name.1])
+            .then(a.order.cmp(&b.order))
+    });
+    let mut canonical: SmallVec<[Part<'_>; 64]> = SmallVec::new();
+    let mut previous: Option<&[u8]> = None;
+    for line in &lines {
+        let name = &name_bytes[line.name.0..line.name.1];
         if previous == Some(name) {
             out.public(b",");
         } else {
             if previous.is_some() {
                 out.public(b"\n");
             }
-            out.public(name.as_bytes());
-            out.public(b":");
+            canonical.push(Part::Public(name));
+            canonical.push(Part::Public(b":"));
+            signed_headers.push_str(&names[line.name.0..line.name.1]);
         }
-        match value {
-            Value::Sent(v) => normalized(out, v.as_bytes()),
-            Value::Token => out.token(),
+        match (&line.value, &sealed_token) {
+            (Value::Text(range), _) => canonical.push(Part::Public(&value_bytes[range.0..range.1])),
+            (Value::Token, Some(sealed)) => canonical.push(Part::Value(sealed)),
+            (Value::Token, None) => {}
         }
         previous = Some(name);
     }
@@ -323,36 +327,23 @@ fn compose_text(prefix: &[&[u8]; 10], hash: Part<'_>) -> SealedValue {
         Part::Public(prefix[9]),
         Part::Public(SIGNATURE_TERMINATION.as_bytes()),
         Part::Public(b"\n"),
-        hash,
-    ])
+        Part::Value(&hash),
+    ]))
 }
 
-/// An upper bound of the canonical request's public bytes (each value counted unnormalized).
-fn sealed_capacity<H: AsRef<str>>(
-    r: &Aws4Request<'_, H>,
-    headers: &[(Cow<'_, str>, Value<'_>)],
-    signed_headers: &str,
-) -> usize {
-    let lines: usize = headers
-        .iter()
-        .map(|(name, value)| {
-            name.len()
-                + 2
-                + match value {
-                    Value::Sent(v) => v.len(),
-                    Value::Token => 0,
-                }
-        })
-        .sum();
-    r.method.len()
-        + r.canonical_uri.len()
-        + r.canonical_query.len()
-        + lines
-        + signed_headers.len()
-        + r.payload_hash.len()
-        + 6
+/// Sign `request` under `key`, writing the `SignedHeaders` list to `signed_headers`.
+pub(crate) fn sign_into<H: AsRef<str>>(
+    key: &SealedValue,
+    request: &Aws4Request<'_, H>,
+    token: Option<Token<'_>>,
+    signed_headers: &mut Page,
+) -> Result<SealedValue, Refused> {
+    let text = string_to_sign(request, token, signed_headers)?;
+    Ok(key.hmac_sha256(&text).hex_lower())
 }
 
+/// [`sign_into`] with the list returned beside the signature.
+#[cfg(test)]
 pub(crate) fn sign<H: AsRef<str>>(
     key: &SealedValue,
     request: &Aws4Request<'_, H>,
@@ -366,13 +357,16 @@ pub(crate) fn sign<H: AsRef<str>>(
     })
 }
 
+/// Whether `presented` is the signature `request` carries under the day key `secret` derives.
 pub(crate) fn verify<H: AsRef<str>>(
-    secret: &Cred,
+    secret: Secret<'_>,
     request: &Aws4Request<'_, H>,
     presented: &str,
 ) -> bool {
-    let key = day_key(secret, request.datestamp, request.region, request.service);
-    sign(&key, request, None).is_ok_and(|signed| signed.signature.verify_eq(presented.as_bytes()))
+    let key = derive_day_key(secret, request.datestamp, request.region, request.service);
+    let mut signed_headers = Page::new();
+    sign_into(&key, request, None, &mut signed_headers)
+        .is_ok_and(|signature| signature.verify_eq(presented.as_bytes()))
 }
 
 #[cfg(test)]

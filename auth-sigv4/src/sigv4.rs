@@ -216,16 +216,20 @@ pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
         return;
     };
     let mut pairs: SmallVec<[(&str, &str); 16]> = SmallVec::new();
-    pairs.extend(
-        q.split('&')
-            .filter(|p| !p.is_empty())
-            .map(|pair| pair.split_once('=').unwrap_or((pair, ""))),
-    );
-    pairs.sort_by(|a, b| {
-        canonical_query_bytes(a.0)
-            .cmp(canonical_query_bytes(b.0))
-            .then_with(|| canonical_query_bytes(a.1).cmp(canonical_query_bytes(b.1)))
-    });
+    for new in q
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+    {
+        // Ordered at insert, by canonical bytes of name then value.
+        let at = pairs.partition_point(|a| {
+            canonical_query_bytes(a.0)
+                .cmp(canonical_query_bytes(new.0))
+                .then_with(|| canonical_query_bytes(a.1).cmp(canonical_query_bytes(new.1)))
+                != std::cmp::Ordering::Greater
+        });
+        pairs.insert(at, new);
+    }
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');

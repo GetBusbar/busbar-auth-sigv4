@@ -44,6 +44,11 @@ fn unseal(parts: Parts) -> Vec<u8> {
     bytes
 }
 
+/// Every byte of a sealed SDK value, read through the dev-only wire sink.
+pub(crate) fn unseal_value(value: &SealedValue) -> Vec<u8> {
+    unseal(Parts::new().sealed(value.field()))
+}
+
 /// Compute the SigV4 signature hex + the `SignedHeaders` string through the owner recipe
 /// (`headers` as (name, value) pairs; the owner canonicalizes them).
 #[allow(clippy::too_many_arguments)]
@@ -116,17 +121,17 @@ pub(crate) fn sign_v4_with_key(
 }
 
 /// The fields a binding signed, each value as the text the host would write.
-pub(crate) fn plain(fields: Vec<Field>) -> Vec<(String, String)> {
+pub(crate) fn plain<'a>(fields: impl IntoIterator<Item = Field<'a>>) -> Vec<(String, String)> {
     fields
         .into_iter()
         .map(|(name, value)| {
             let text = match value {
-                FieldValue::Public(value) => value,
+                FieldValue::Public(value) => value.as_str().to_owned(),
                 FieldValue::Sealed(parts) => {
                     String::from_utf8(unseal(parts)).expect("a signed field is text")
                 }
             };
-            (name, text)
+            (name.to_owned(), text)
         })
         .collect()
 }

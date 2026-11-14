@@ -51,5 +51,5 @@ pub(crate) fn owned_text(text: &str) -> String {
 #[cold]
 #[inline(never)]
 pub(crate) fn captured(bytes: &[u8]) -> busbar_contract::abi::sdk::cred::Cred {
-    busbar_contract::abi::sdk::cred::Cred::captured(zeroize::Zeroizing::new(bytes.to_vec()))
+    busbar_contract::abi::sdk::cred::Cred::captured(busbar_contract::secure::SecureVec::from(bytes))
 }

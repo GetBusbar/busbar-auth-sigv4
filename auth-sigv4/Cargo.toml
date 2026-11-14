@@ -20,17 +20,19 @@ crate-type = ["rlib"]
 
 # DEPENDENCY POLICY. A plugin's closure is `busbar-contract` plus the third-party crates it needs to
 # do its job (owner ruling 2026-09-28, PLUGIN LIBRARIES): the SigV4 HMAC chain (`hex`; SHA-256 is
-# `ring`'s digest, the keyed HMAC the contract SDK's wiped one), the SigV4 percent codec (`percent-encoding`), the amz-date format (`time`), the settings and
+# `ring`'s digest, the keyed HMAC the contract SDK's wiped one), the SigV4 percent codec (`percent-encoding`), the inbound amz-date parse (`time`), the settings and
 # credential JSON (`serde_json`), zeroisation of derived key material (`zeroize`), and the reject log
 # (`tracing`, into the plugin's own log file). No kernel crate,
 # no plane, no sibling auth-kind plugin.
 # Every version is the workspace table's (busbar's at the pin).
 [dependencies]
 busbar-contract = { workspace = true }
+foldhash = { workspace = true }
 hex = { workspace = true }
 percent-encoding = { workspace = true }
 ring = { workspace = true }
 serde_json = { workspace = true }
+smallvec = { workspace = true }
 time = { workspace = true }
 # The inbound check logs each reject (its reason, never the credential) into the plugin's own log.
 tracing = { workspace = true }
@@ -41,3 +43,5 @@ jsonschema = { workspace = true }
 # The sealed signing fixture helpers are enabled only in tests.
 busbar-contract = { workspace = true, features = ["test-seal"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+[lints]
+workspace = true

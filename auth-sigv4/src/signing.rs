@@ -7,17 +7,17 @@
 //!
 //! The daily key: the HMAC chain over date, region and service is derived once per
 //! UTC day and held here, wiped on drop; `tick` derives the next day's key ahead of midnight
-//! ([`SigV4Binding::prederive`]), so a request signs with a key already in hand. A binding built for
-//! the CALLER's credential (`STYLE_CALLER_CREDENTIAL` passthrough mode) is instead read in place per request
-//! ([`SigV4Binding::sign_lent`]) and never enters this cache — the caller's key varies request to
-//! request, so there is nothing to hold ahead of time.
+//! ([`SigV4Binding::prederive`]), so a request signs with a key already in hand. A request signed
+//! with the CALLER's credential (`STYLE_CALLER_CREDENTIAL` passthrough mode) signs under the
+//! binding's params with a day key derived for that request alone ([`SigV4Binding::sign_caller`]),
+//! which never enters this cache — the caller's key varies request to request, so there is nothing
+//! to hold ahead of time.
 //!
 //! The request it signs: the method, the query and the content type are the walked request's own,
 //! as the host lends them; the canonical URI is `sigv4::push_canonical_uri`'s for the configured
 //! service (the wire path encoded once more, or for an S3 signing name encoded once).
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::sync::RwLock;
 
 use busbar_contract::abi::sdk::chip::{Refused, SealedValue};
@@ -30,7 +30,7 @@ use crate::inbound::{AUTHORIZATION, X_AMZ_CONTENT_SHA256, X_AMZ_DATE, X_AMZ_SECU
 use crate::recipe::{self, Aws4Request, Secret, Token};
 use crate::sigv4;
 use crate::sigv4::{SECS_PER_DAY, SECS_PER_HOUR};
-use crate::text::{Page, Short, Stamp, Wide};
+use crate::small::Small;
 
 /// How long before UTC midnight `tick` derives the next day's key.
 const PREDERIVE_AHEAD_SECS: u64 = SECS_PER_HOUR;
@@ -107,12 +107,15 @@ const AUTHORIZATION_UNSENDABLE: &str = "sigv4: the signed Authorization value ho
 
 /// One field the signer sets: its name and its value, the value wiped on drop (a session token
 /// rides in one).
-pub type Field = (&'static str, FieldValue);
+pub type Field<'a> = (&'static str, FieldValue<'a>);
+
+/// The fields one signature sets, in order (at most four: held inline).
+pub(crate) type Fields<'a> = Small<Field<'a>, 4>;
 
 /// Public request metadata or opaque credential-derived field pieces.
-pub enum FieldValue {
-    /// A public date or payload hash, held inline.
-    Public(Short),
+pub enum FieldValue<'a> {
+    /// A public date or payload hash.
+    Public(Text<'a>),
     /// An authorization value or session token, kept sealed until the SDK writes it.
     Sealed(Parts),
 }
@@ -249,19 +252,49 @@ impl SigningCredential<'static> {
     /// Every finding, in order ([`CREDENTIAL_SHAPE`] alone when there is no `:` at all), each
     /// naming what is wrong and never the credential's bytes.
     pub fn parse(raw: &str) -> Result<Self, Vec<&'static str>> {
-        let view = CredentialView::parse(raw).map_err(findings_list)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: an operator's credential is copied into sealed custody once, when its binding opens"
-        )]
-        let owned = Self {
-            access_key_id: view.access_key_id.to_string(),
-            secret: Cred::captured(Zeroizing::new(view.secret.as_bytes().to_vec())),
-            session_token: view
-                .session_token
-                .map(|t| Cred::captured(Zeroizing::new(t.as_bytes().to_vec()))),
+        SigningCredential::parse_lent(raw).map(|c| SigningCredential {
+            access_key_id: Cow::Owned(c.access_key_id.into_owned()),
+            secret: c.secret,
+            session_token: c.session_token,
+        })
+    }
+}
+
+impl<'a> SigningCredential<'a> {
+    /// [`SigningCredential::parse`], the access key id borrowed from `raw` (a caller's
+    /// credential, signed with once).
+    ///
+    /// # Errors
+    ///
+    /// As [`SigningCredential::parse`].
+    pub fn parse_lent(raw: &'a str) -> Result<Self, Vec<&'static str>> {
+        let mut parts = raw.splitn(3, ':');
+        let (Some(access), Some(secret), token) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(vec![CREDENTIAL_SHAPE]);
         };
-        Ok(owned)
+        let mut findings = Vec::new();
+        if access.is_empty() {
+            findings.push(ACCESS_KEY_ID_EMPTY);
+        } else if !is_legal_header_value(access) {
+            findings.push(ACCESS_KEY_ID_UNSENDABLE);
+        }
+        if secret.is_empty() {
+            findings.push(SECRET_EMPTY);
+        }
+        match token {
+            Some("") => findings.push(SESSION_TOKEN_EMPTY),
+
+            Some(t) if !is_legal_header_value(t) => findings.push(SESSION_TOKEN_UNSENDABLE),
+            _ => {}
+        }
+        if !findings.is_empty() {
+            return Err(findings);
+        }
+        Ok(Self {
+            access_key_id: Cow::Borrowed(access),
+            secret: Cred::captured(Zeroizing::new(secret.as_bytes().to_vec())),
+            session_token: token.map(|t| Cred::captured(Zeroizing::new(t.as_bytes().to_vec()))),
+        })
     }
 }
 
@@ -323,7 +356,7 @@ pub struct SigV4Binding {
     params: SigV4Params,
     credential: Option<SigningCredential<'static>>,
     /// Today's key and, ahead of midnight, tomorrow's.
-    keys: RwLock<VecDeque<DayKey>>,
+    keys: RwLock<DayKeys>,
 }
 
 impl std::fmt::Debug for SigV4Binding {
@@ -353,11 +386,12 @@ impl SigV4Binding {
         Self {
             params,
             credential,
-            keys: RwLock::new(VecDeque::new()),
+            keys: RwLock::new(DayKeys::default()),
         }
     }
 
-    /// The params this binding signs under.
+    /// The params this binding signs under (the tests read them back; passthrough signs under
+    /// them through [`Self::sign_caller`]).
     #[cfg(test)]
     pub fn params(&self) -> &SigV4Params {
         &self.params
@@ -390,37 +424,56 @@ impl SigV4Binding {
         if keys.get(datestamp).is_some() {
             return;
         }
-        // Kept oldest first as they are added (no two hold one date); the oldest past two goes.
-        let at = keys
-            .iter()
-            .take_while(|k| k.datestamp.as_str() < datestamp)
-            .count();
-        keys.insert(
-            at,
-            DayKey {
-                datestamp: datestamp.to_string(),
-                key,
-            },
-        );
-        while keys.len() > 2 {
-            keys.pop_front();
-        }
+        keys.keep(DayKey {
+            datestamp: Stamp::of(datestamp),
+            key,
+        });
     }
 
     /// `tick`: hold today's key, and tomorrow's once within [`PREDERIVE_AHEAD_SECS`] of midnight.
     pub fn prederive(&self, now_epoch: u64) {
-        let (_, today) = sigv4::amz_stamps(now_epoch);
-        self.derive(&today);
+        self.derive(sigv4::amz_time(now_epoch).datestamp());
         if SECS_PER_DAY - now_epoch % SECS_PER_DAY <= PREDERIVE_AHEAD_SECS {
-            let (_, tomorrow) = sigv4::amz_stamps(now_epoch.saturating_add(SECS_PER_DAY));
-            self.derive(&tomorrow);
+            self.derive(sigv4::amz_time(now_epoch.saturating_add(SECS_PER_DAY)).datestamp());
         }
     }
 
-    /// Sign one request with the binding's own credential: the fields to set, in order. Every
-    /// per-request copy of the session token is wiped on drop. The credential was checked when it
-    /// was parsed ([`SigningCredential::parse`]): an empty part or a token the wire cannot carry
-    /// never gets here.
+    /// `f` over the day key for `datestamp`: the held one (one read lock on the steady path),
+    /// else derived and kept ([`Self::derive`]), else (a date older than both kept) derived for
+    /// this call alone.
+    fn with_day_key<T>(
+        &self,
+        cred: &SigningCredential<'_>,
+        datestamp: &str,
+        f: impl Fn(&SealedValue) -> T,
+    ) -> T {
+        let held = |f: &dyn Fn(&SealedValue) -> T| {
+            let keys = self
+                .keys
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            keys.iter()
+                .find(|k| k.datestamp == datestamp)
+                .map(|k| f(&k.key))
+        };
+        if let Some(answer) = held(&f) {
+            return answer;
+        }
+        self.derive(datestamp);
+        held(&f).unwrap_or_else(|| {
+            f(&recipe::day_key(
+                &cred.secret,
+                datestamp,
+                &self.params.region,
+                &self.params.service,
+            ))
+        })
+    }
+
+    /// Sign one request: the fields to set, in order. Every per-request copy of the session token
+    /// is wiped on drop. The credential was checked when it was parsed
+    /// ([`SigningCredential::parse`]): an empty part or a token the wire cannot carry never gets
+    /// here.
     ///
     /// # Errors
     ///
@@ -431,46 +484,29 @@ impl SigV4Binding {
         let Some(cred) = &self.credential else {
             return Err(NO_OWN_CREDENTIAL);
         };
-        Signer {
-            params: &self.params,
-            access_key_id: &cred.access_key_id,
-            secret: Secret::Own(&cred.secret),
-            token: cred.session_token.as_ref().map(Token::Own),
-            keys: Some(&self.keys),
-        }
-        .sign(facts, |datestamp| self.derive(datestamp))
+        self.sign_as(cred, true, facts)
     }
 
-    /// Sign one request with the credential a caller lent for it (passthrough mode), under this
-    /// binding's params. The credential is read in place and no day key is kept.
+    /// [`Self::sign`] with a CALLER's credential (passthrough) under this binding's params: the
+    /// day key is derived for this request alone and never enters the binding's cache.
     ///
     /// # Errors
     ///
     /// As [`Self::sign`].
-    pub(crate) fn sign_lent(
+    pub(crate) fn sign_caller<'f>(
         &self,
-        credential: CredentialView<'_>,
-        facts: &SignFacts<'_>,
-    ) -> Result<Vec<Field>, &'static str> {
-        Signer {
-            params: &self.params,
-            access_key_id: credential.access_key_id,
-            secret: Secret::Lent(credential.secret.as_bytes()),
-            token: credential.session_token.map(Token::Lent),
-            keys: None,
-        }
-        .sign(facts, |_| {})
+        cred: &SigningCredential<'_>,
+        facts: &SignFacts<'f>,
+    ) -> Result<Fields<'f>, &'static str> {
+        self.sign_as(cred, false, facts)
     }
-}
 
-impl Signer<'_> {
-    /// Sign one request: the fields to set, in order. `derive` holds the day key for a datestamp
-    /// ahead of the signature, when the signer keeps day keys.
-    fn sign(
+    fn sign_as<'f>(
         &self,
-        facts: &SignFacts<'_>,
-        derive: impl FnOnce(&str),
-    ) -> Result<Vec<Field>, &'static str> {
+        cred: &SigningCredential<'_>,
+        cached: bool,
+        facts: &SignFacts<'f>,
+    ) -> Result<Fields<'f>, &'static str> {
         if let Some(unread) = &self.params.region_unread {
             // Warn on every signature scoped to the default region (after the credential split,
             // before signing), naming the host the request goes to. The line goes to this plugin's
@@ -479,12 +515,23 @@ impl Signer<'_> {
         }
         let region = self.params.region.as_str();
         let service = self.params.service.as_str();
-        let (amzdate, datestamp) = sigv4::amz_stamps(facts.timestamp_epoch);
+        let time = sigv4::amz_time(facts.timestamp_epoch);
+        let (amzdate, datestamp) = (time.amzdate(), time.datestamp());
+        let payload_hash = facts.payload_hash;
 
-        let (signature, authorization) = {
-            let mut headers: SmallVec<[(&str, &str); 16]> = SmallVec::new();
-            if let Some(content_type) = facts.content_type {
-                headers.push(("content-type", content_type));
+        // Every signed line, borrowed from the request facts (no copy to wipe).
+        let mut headers: Small<(&str, &str), 8> = Small::with_capacity(4 + facts.amz_headers.len());
+        if let Some(content_type) = facts.content_type {
+            headers.push(("content-type", content_type));
+        }
+        headers.push(("host", facts.host));
+        for &(name, value) in facts.amz_headers {
+            let set_here = name.eq_ignore_ascii_case(X_AMZ_DATE)
+                || name.eq_ignore_ascii_case(X_AMZ_CONTENT_SHA256)
+                || (cred.session_token.is_some()
+                    && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN));
+            if !set_here {
+                headers.push((name, value));
             }
         }
         // The sent date and payload hash lines were left out above: the signer's own are signed.
@@ -513,9 +560,8 @@ impl Signer<'_> {
         .map_err(|Refused(reason)| reason)?;
 
         // `AWS4-HMAC-SHA256 Credential=<id>/<scope>, SignedHeaders=<names>, Signature=`, built on
-        // the stack (the SDK copies it into the field), or, when it is longer than
-        // [`AUTHORIZATION_STACK`], handed to the SDK piece by piece (it copies each into the field,
-        // in order: the same bytes), never joined here first.
+        // the stack (the SDK copies it into the field), or in one exactly sized allocation when
+        // it is longer than [`AUTHORIZATION_STACK`].
         let pieces: [&str; 14] = [
             sigv4::SIGV4_ALGORITHM,
             " Credential=",
@@ -533,29 +579,32 @@ impl Signer<'_> {
             ", Signature=",
         ];
         let total: usize = pieces.iter().map(|p| p.len()).sum();
-        // A legal header value is one whose every byte is legal: the pieces are checked as the
-        // joined value would be.
-        if !pieces.iter().all(|piece| is_legal_header_value(piece)) {
-            return Err(AUTHORIZATION_UNSENDABLE);
-        }
         let mut stack = [0_u8; AUTHORIZATION_STACK];
-        let prefix = if total <= stack.len() {
+        let heap: String;
+        let authorization: &str = if total <= stack.len() {
             let mut at = 0;
             for piece in pieces {
                 stack[at..at + piece.len()].copy_from_slice(piece.as_bytes());
                 at += piece.len();
             }
-            Parts::new().public(&stack[..total])
+            std::str::from_utf8(&stack[..total]).expect("joined text is text")
         } else {
-            pieces
-                .iter()
-                .fold(Parts::new(), |parts, piece| parts.public(piece.as_bytes()))
+            heap = pieces.concat();
+            &heap
         };
+
+        if !is_legal_header_value(authorization) {
+            return Err(AUTHORIZATION_UNSENDABLE);
+        }
         let mut fields: Fields<'f> =
             Small::with_capacity(3 + usize::from(cred.session_token.is_some()));
         fields.push((
             AUTHORIZATION,
-            FieldValue::Sealed(prefix.sealed(signed.signature.field())),
+            FieldValue::Sealed(
+                Parts::new()
+                    .public(authorization.as_bytes())
+                    .sealed(signed.signature.field()),
+            ),
         ));
         fields.push((X_AMZ_DATE, FieldValue::Public(Text::Time(time))));
         fields.push((
@@ -565,13 +614,8 @@ impl Signer<'_> {
         if let Some(t) = &cred.session_token {
             fields.push((
                 X_AMZ_SECURITY_TOKEN,
-                FieldValue::Sealed(Parts::new().sealed(token.field())),
-            )),
-            Some(Token::Lent(token)) => fields.push((
-                X_AMZ_SECURITY_TOKEN,
-                FieldValue::Sealed(Parts::new().public(token.as_bytes())),
-            )),
-            None => {}
+                FieldValue::Sealed(Parts::new().sealed(t.field())),
+            ));
         }
         Ok(fields)
     }

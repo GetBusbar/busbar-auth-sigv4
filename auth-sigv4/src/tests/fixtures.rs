@@ -126,12 +126,12 @@ pub(crate) fn plain<'a>(fields: impl IntoIterator<Item = Field<'a>>) -> Vec<(Str
         .into_iter()
         .map(|(name, value)| {
             let text = match value {
-                FieldValue::Public(value) => value.to_string(),
+                FieldValue::Public(value) => value.as_str().to_owned(),
                 FieldValue::Sealed(parts) => {
                     String::from_utf8(unseal(parts)).expect("a signed field is text")
                 }
             };
-            (name.to_string(), text)
+            (name.to_owned(), text)
         })
         .collect()
 }

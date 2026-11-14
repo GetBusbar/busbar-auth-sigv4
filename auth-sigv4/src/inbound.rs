@@ -39,9 +39,9 @@ use crate::text::Page;
 use busbar_contract::constant_time_eq;
 
 use crate::sigv4::{
-    push_canonical_query, push_canonical_uri, SECS_PER_DAY, SECS_PER_HOUR, SIGNATURE_TERMINATION,
-    SIGV4_ALGORITHM,
+    canonical_query, canonical_uri, AMZ_DATE, SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
 };
+use time::PrimitiveDateTime;
 
 /// The canonical lowercase name of the `x-amz-date` header.
 pub const X_AMZ_DATE: &str = "x-amz-date";
@@ -229,55 +229,18 @@ pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>,
 
 /// Parse an `x-amz-date` value (`YYYYMMDDTHHMMSSZ`, basic ISO-8601 UTC) into a Unix epoch (seconds).
 /// Returns `None` on an invalid shape or calendar date (a second of 60 included: no leap
-/// second is admitted). Self-contained (a civil-date computation, the inverse of
-/// `format_amz_time`); no external date crate. Used to bound the signature's age (clock-skew check).
+/// second is admitted), on a field that is not plain digits, and before the epoch. The inverse of
+/// `format_amz_time` ([`AMZ_DATE`]). Used to bound the signature's age (clock-skew check).
 fn parse_amz_date(amzdate: &str) -> Option<u64> {
     let b = amzdate.as_bytes();
     if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
         return None;
     }
-
-    if !amzdate.is_ascii() {
+    if !b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit) {
         return None;
     }
-    let digits = |s: &str| -> Option<i64> {
-        if s.bytes().all(|c| c.is_ascii_digit()) {
-            s.parse::<i64>().ok()
-        } else {
-            None
-        }
-    };
-    let year = digits(&amzdate[0..4])?;
-    let month = digits(&amzdate[4..6])?;
-    let day = digits(&amzdate[6..8])?;
-    let hour = digits(&amzdate[9..11])?;
-    let min = digits(&amzdate[11..13])?;
-    let sec = digits(&amzdate[13..15])?;
-    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
-        return None;
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let month_days = match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if !(1..=month_days).contains(&day) {
-        return None;
-    }
-
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = (if y >= 0 { y } else { y - 399 }) / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let epoch = days * SECS_PER_DAY as i64 + hour * SECS_PER_HOUR as i64 + min * 60 + sec;
-    if epoch < 0 {
-        return None;
-    }
-    Some(epoch as u64)
+    let at = PrimitiveDateTime::parse(amzdate, AMZ_DATE).ok()?;
+    u64::try_from(at.assume_utc().unix_timestamp()).ok()
 }
 
 /// The fully-assembled inputs for verifying ONE inbound SigV4 request. `canonical_uri` MUST already

@@ -537,11 +537,7 @@ fn the_sigv4_percent_codec_is_pinned_byte_for_byte() {
             },
             "{service}"
         );
-        assert_eq!(
-            canonical_uri("/x%4", service),
-            if once { "/x%254" } else { "/x%254" },
-            "{service}"
-        );
+        assert_eq!(canonical_uri("/x%4", service), "/x%254", "{service}");
         assert_eq!(
             canonical_uri("/caf\u{e9}%C3%A9", service),
             if once {

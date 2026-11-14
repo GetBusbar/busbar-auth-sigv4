@@ -5,12 +5,8 @@
 //! use this plugin's recipes over the SDK's sealed primitives. Test fixtures (`tests/fixtures.rs`) read signatures
 //! only through its dev-only wire sink.
 
-use std::fmt::Write as _;
-
 use ring::digest;
-use smallvec::SmallVec;
-
-use crate::text::{Page, Stamp};
+use zeroize::Zeroizing;
 
 /// The seconds in a day: the one constant the date arithmetic and the day-key schedule share.
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
@@ -46,38 +42,31 @@ pub(crate) fn sha256_hex64(data: &[u8]) -> Hex64 {
     Hex64(out)
 }
 
-/// The bytes one input byte encodes to under SigV4's URI encoding: a byte of the unreserved set
-/// (`A-Z a-z 0-9 - _ . ~`), or `/` when `keep_slash`, as itself; every other byte as `%XX`
-/// (uppercase hex). The array and how many of its bytes count.
-fn encoded(b: u8, keep_slash: bool) -> ([u8; 3], usize) {
+/// Append `b` URI-encoded per SigV4: a byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), or `/`
+/// when `keep_slash`, as itself; every other byte as `%XX` (uppercase hex).
+fn push_encoded(out: &mut String, b: u8, keep_slash: bool) {
     match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => ([b, 0, 0], 1),
-        b'/' if keep_slash => ([b'/', 0, 0], 1),
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+        b'/' if keep_slash => out.push('/'),
         _ => {
             const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            ([b'%', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]], 3)
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
 }
 
-/// Append `b` URI-encoded per SigV4: a byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), or `/`
-/// when `keep_slash`, as itself; every other byte as `%XX` (uppercase hex).
-fn push_encoded(out: &mut Page, b: u8, keep_slash: bool) {
-    let (bytes, len) = encoded(b, keep_slash);
-    for &byte in &bytes[..len] {
-        out.push(byte as char);
-    }
-}
-
-/// Append SigV4 URI-encoded `path`: every byte outside the unreserved set (`A-Z a-z 0-9 - _ . ~`)
+/// SigV4 URI-encode a request path: every byte outside the unreserved set (`A-Z a-z 0-9 - _ . ~`)
 /// and `/` becomes `%XX` (uppercase hex). The inbound check derives the canonical URI with it
 /// over the received path.
 #[cfg(test)]
 pub fn uri_encode_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for &b in path.as_bytes() {
-        push_encoded(out, b, true);
+        push_encoded(&mut out, b, true);
     }
+    out
 }
 
 /// The S3 signing names whose canonical URI is the path encoded once, never normalized: the ones
@@ -86,16 +75,15 @@ pub fn uri_encode_path(path: &str) -> String {
 /// opens with `s3` (`s3control`, say) is signed as every other service is.
 const SINGLE_ENCODED_SERVICES: [&str; 4] = ["s3", "s3-outposts", "s3-object-lambda", "s3express"];
 
-/// Append the CANONICAL URI a request scoped to `service` is signed over, from its path as sent
-/// (already percent-encoded once): for an S3 signing name ([`SINGLE_ENCODED_SERVICES`]), the path
-/// encoded ONCE — each `%XX` escape decoded and every byte re-encoded over the unreserved set and
-/// `/` with uppercase hex (an escaped `/` stays `%2F`, a separator never a key byte), never
-/// normalized; for every other service, the path as sent NORMALIZED then encoded once more
-/// ([`push_normalized_encoded_path`], AWS's double encoding). The outbound signer and the inbound
-/// check both derive it here.
-pub(crate) fn push_canonical_uri(out: &mut Page, path: &str, service: &str) {
+/// The CANONICAL URI a request scoped to `service` is signed over, from its path as sent (already
+/// percent-encoded once): for an S3 signing name ([`SINGLE_ENCODED_SERVICES`]), the path encoded
+/// ONCE — each `%XX` escape decoded and every byte re-encoded over the unreserved set and `/` with
+/// uppercase hex (an escaped `/` stays `%2F`, a separator never a key byte), never normalized; for every other service, the path as sent
+/// NORMALIZED ([`normalize_path`]) then encoded once more ([`uri_encode_path`], AWS's double
+/// encoding). The outbound signer and the inbound check both derive it here.
+pub fn canonical_uri(path: &str, service: &str) -> String {
     if SINGLE_ENCODED_SERVICES.contains(&service) {
-        push_path_once(out, path);
+        encode_path_once(path)
     } else {
         normalize_and_encode(path)
     }
@@ -126,7 +114,9 @@ fn normalize_and_encode(path: &str) -> String {
             }
             s => {
                 out.push('/');
-                out.extend(utf8_percent_encode(s, PATH_SET));
+                for &b in s.as_bytes() {
+                    push_encoded(&mut out, b, true);
+                }
             }
         }
     }
@@ -135,6 +125,7 @@ fn normalize_and_encode(path: &str) -> String {
     if out.is_empty() || trailing {
         out.push('/');
     }
+    out
 }
 
 /// `path` normalized as AWS normalizes a non-S3 canonical URI (the oracle [`normalize_and_encode`]
@@ -149,51 +140,56 @@ fn normalize_path(path: &str) -> String {
         match segment {
             "" | "." => {}
             ".." => {
-                if let Some(slash) = out[base..].rfind('/') {
-                    out.truncate(base + slash);
-                }
+                kept.pop();
             }
-            s => {
-                out.push('/');
-                push_uri_encoded_path(out, s);
-            }
+            s => kept.push(s),
         }
     }
     let last = path.rsplit('/').next().unwrap_or("");
     let trailing = path.contains('/') && matches!(last, "" | "." | "..");
-    if out.len() == base || trailing {
+    let mut out = String::with_capacity(path.len() + 1);
+    for s in &kept {
+        out.push('/');
+        out.push_str(s);
+    }
+    if out.is_empty() || trailing {
         out.push('/');
     }
+    out
 }
 
-/// Append `path` in its single-encoded canonical form: every `%XX` escape decoded (an escaped `/`
-/// kept escaped) and every byte encoded over the unreserved set and `/`. Idempotent over the
-/// canonical form.
-fn push_path_once(out: &mut Page, path: &str) {
+/// `path` in its single-encoded canonical form: every `%XX` escape decoded (an escaped `/` kept
+/// escaped) and every byte encoded over the unreserved set and `/`. Idempotent over the canonical
+/// form.
+fn encode_path_once(path: &str) -> String {
     let b = path.as_bytes();
+    let mut out = String::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         match escaped_byte(b, i) {
             Some(byte) => {
-                push_encoded(out, byte, byte != b'/');
+                push_encoded(&mut out, byte, byte != b'/');
                 i += 3;
             }
             None => {
-                push_encoded(out, b[i], true);
+                push_encoded(&mut out, b[i], true);
                 i += 1;
             }
         }
     }
+    out
 }
 
 /// The byte a `%XX` escape at `b[i]` stands for; `None` when `b[i]` opens no escape (a `%` not
 /// followed by two hex digits is a literal `%`).
 fn escaped_byte(b: &[u8], i: usize) -> Option<u8> {
-    let escape = b.get(i..i + 3).filter(|e| e[0] == b'%')?;
-    let mut decoded = percent_decode(escape);
-    match (decoded.next(), decoded.next()) {
-        (Some(byte), None) => Some(byte),
-        _ => None,
+    let hex = |c: u8| (c as char).to_digit(16);
+    if b[i] == b'%' && i + 2 < b.len() {
+        hex(b[i + 1])
+            .zip(hex(b[i + 2]))
+            .map(|(high, low)| ((high << 4) | low) as u8)
+    } else {
+        None
     }
 }
 
@@ -209,16 +205,15 @@ fn canonical_query_component(raw: &str) -> Component<'_> {
 
     let mut out = Zeroizing::new(String::with_capacity(b.len().saturating_mul(3)));
     let mut i = 0;
-    std::iter::from_fn(move || {
-        let first = *b.get(i)?;
+    while i < b.len() {
         match escaped_byte(b, i) {
             Some(byte) => {
+                push_encoded(&mut out, byte, false);
                 i += 3;
-                Some(byte)
             }
             None => {
+                push_encoded(&mut out, b[i], false);
                 i += 1;
-                Some(first)
             }
         }
     }
@@ -265,31 +260,7 @@ pub fn canonical_query(query: Option<&str>) -> String {
         .sum::<usize>()
         + pairs.len().saturating_sub(1);
 
-/// Append the CANONICAL QUERY STRING an outbound request is signed over, from the query as it will
-/// be sent (without `?`): each `name=value` pair (a bare name has the empty value) with its name
-/// and value in canonical form ([`canonical_query_bytes`]), sorted by name then value, joined with
-/// `&`; nothing for none. The server recomputes it from what it receives the same way, so a
-/// reserved byte sent raw (`:`, `/`), a lowercase escape or an escaped unreserved byte signs as AWS
-/// checks it. The inbound check recomputes a client's canonical query with it too.
-///
-/// The pairs are sorted as the raw `(name, value)` slices, compared through their canonical bytes,
-/// so no canonical copy of any pair is held: equal pairs encode alike, and the order of two of
-/// them is immaterial.
-pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
-    let Some(q) = query.filter(|q| !q.is_empty()) else {
-        return;
-    };
-    let mut pairs: SmallVec<[(&str, &str); 16]> = SmallVec::new();
-    pairs.extend(
-        q.split('&')
-            .filter(|p| !p.is_empty())
-            .map(|pair| pair.split_once('=').unwrap_or((pair, ""))),
-    );
-    pairs.sort_unstable_by(|a, b| {
-        canonical_query_bytes(a.0)
-            .cmp(canonical_query_bytes(b.0))
-            .then_with(|| canonical_query_bytes(a.1).cmp(canonical_query_bytes(b.1)))
-    });
+    let mut out = String::with_capacity(capacity);
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');
@@ -298,6 +269,7 @@ pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
         out.push('=');
         out.push_str(v.as_str());
     }
+    out
 }
 
 /// A request time as SigV4 writes it, on the stack: `YYYYMMDDTHHMMSSZ` and its `YYYYMMDD` date

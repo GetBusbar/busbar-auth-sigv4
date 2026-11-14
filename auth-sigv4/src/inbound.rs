@@ -333,8 +333,7 @@ pub fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
     };
     let mut by_name: SmallVec<[usize; 32]> = SmallVec::new();
     by_name.extend(0..req.headers.len());
-    by_name
-        .sort_by(|&a, &b| cmp_ascii_ci(header(a).0, header(b).0).then_with(|| a.cmp(&b)));
+    by_name.sort_by(|&a, &b| cmp_ascii_ci(header(a).0, header(b).0).then_with(|| a.cmp(&b)));
     let mut selected: SmallVec<[(&str, &str); 16]> = SmallVec::new();
     for name in signed_headers.split(';') {
         let start = by_name.partition_point(|&i| cmp_ascii_ci(header(i).0, name) == Ordering::Less);
@@ -624,15 +623,15 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
     // Borrowed from the request: every name match below is ASCII case-insensitive.
     // The client-supplied list is parsed ONCE (sorted, so each query is a binary search): scanning
     // it per request line would cost lines x names on a request that is rejected anyway.
-    let mut signed_names: Vec<Cow<'_, str>> = parsed
-        .signed_headers
-        .split(';')
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(ascii_lowercase)
-        .collect();
-    signed_names.sort();
-    signed_names.dedup();
+    let mut signed_names: SmallVec<[&str; 16]> = SmallVec::new();
+    signed_names.extend(
+        parsed
+            .signed_headers
+            .split(';')
+            .map(str::trim)
+            .filter(|h| !h.is_empty()),
+    );
+    signed_names.sort_by(|a, b| cmp_ascii_ci(a, b));
     let signed = |name: &str| {
         signed_names
             .binary_search_by(|h| cmp_ascii_ci(h, name))

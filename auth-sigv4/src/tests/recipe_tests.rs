@@ -4,7 +4,7 @@
 use super::*;
 
 fn credential(bytes: &[u8]) -> Cred {
-    Cred::captured(Zeroizing::new(bytes.to_vec()))
+    Cred::captured(busbar_contract::secure::SecureVec::from(bytes))
 }
 
 fn request(headers: &[(String, String)]) -> Aws4Request<'_> {
@@ -81,7 +81,7 @@ fn oracle_string_to_sign(r: &Aws4Request<'_>, token: Option<&Cred>) -> (Vec<u8>,
         .iter()
         .filter(|(name, _)| token.is_none() || !name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN))
         .map(|(name, value)| {
-            let value = Cred::captured(Zeroizing::new(value.as_bytes().to_vec()));
+            let value = Cred::captured(busbar_contract::secure::SecureVec::from(value.as_bytes()));
             (name.to_lowercase(), value.normalize_ascii_spaces())
         })
         .collect();

@@ -6,13 +6,12 @@
 
 use busbar_contract::abi::sdk::chip::SealedValue;
 use busbar_contract::abi::sdk::cred::{Cred, Parts, SealedWrite};
-use zeroize::Zeroizing;
 
 use crate::recipe::{self, Aws4Request};
 use crate::signing::{Field, FieldValue};
 
 /// HMAC-SHA256 of `data` under `key`: the contract SDK's ONE wiped HMAC.
-pub(crate) fn hmac(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
+pub(crate) fn hmac(key: &[u8], data: &[u8]) -> busbar_contract::secure::SecureArray<32> {
     busbar_contract::abi::sdk::hmac::hmac_sha256(key, data)
 }
 
@@ -24,7 +23,7 @@ pub(crate) fn signing_key(
     service: &str,
 ) -> SealedValue {
     recipe::day_key(
-        &Cred::captured(Zeroizing::new(secret.as_bytes().to_vec())),
+        &Cred::captured(busbar_contract::secure::SecureVec::from(secret.as_bytes())),
         datestamp,
         region,
         service,

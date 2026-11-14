@@ -27,9 +27,11 @@ crate-type = ["rlib"]
 # Every version is the workspace table's (busbar's at the pin).
 [dependencies]
 busbar-contract = { workspace = true }
+foldhash = { workspace = true }
 hex = { workspace = true }
 ring = { workspace = true }
 serde_json = { workspace = true }
+smallvec = { workspace = true }
 # The inbound check logs each reject (its reason, never the credential) into the plugin's own log.
 tracing = { workspace = true }
 zeroize = { workspace = true }

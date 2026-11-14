@@ -5,6 +5,8 @@
 //! use this plugin's recipes over the SDK's sealed primitives. Test fixtures (`tests/fixtures.rs`) read signatures
 //! only through its dev-only wire sink.
 
+use std::collections::BTreeMap;
+
 use ring::digest;
 use zeroize::Zeroizing;
 
@@ -235,6 +237,27 @@ impl Component<'_> {
     }
 }
 
+/// Components order and compare as their text.
+impl Ord for Component<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for Component<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Component<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Component<'_> {}
+
 /// The CANONICAL QUERY STRING an outbound request is signed over, from the query as it will be
 /// sent (without `?`): each `name=value` pair (a bare name has the empty value) with its name and
 /// value in canonical form ([`canonical_query_component`]), sorted by name then value, joined with
@@ -245,29 +268,34 @@ pub fn canonical_query(query: Option<&str>) -> String {
     let Some(q) = query.filter(|q| !q.is_empty()) else {
         return String::new();
     };
-    let mut pairs: Vec<(Component<'_>, Component<'_>)> = q
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (canonical_query_component(k), canonical_query_component(v))
-        })
-        .collect();
-    pairs.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
+    // Kept in (name, value) order as they are read: a pair sent more than once is one key and the
+    // times it was sent (its copies are the same text, so where each stood is never seen).
+    let mut pairs: BTreeMap<(Component<'_>, Component<'_>), usize> = BTreeMap::new();
+    for pair in q.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        *pairs
+            .entry((canonical_query_component(k), canonical_query_component(v)))
+            .or_insert(0) += 1;
+    }
+    let count: usize = pairs.values().sum();
     let capacity = pairs
         .iter()
-        .map(|(k, v)| k.as_str().len() + v.as_str().len() + 1)
+        .map(|((k, v), times)| times * (k.as_str().len() + v.as_str().len() + 1))
         .sum::<usize>()
-        + pairs.len().saturating_sub(1);
+        + count.saturating_sub(1);
 
     let mut out = String::with_capacity(capacity);
-    for (i, (k, v)) in pairs.iter().enumerate() {
-        if i > 0 {
-            out.push('&');
+    let mut first = true;
+    for ((k, v), &times) in &pairs {
+        for _ in 0..times {
+            if !first {
+                out.push('&');
+            }
+            first = false;
+            out.push_str(k.as_str());
+            out.push('=');
+            out.push_str(v.as_str());
         }
-        out.push_str(k.as_str());
-        out.push('=');
-        out.push_str(v.as_str());
     }
     out
 }

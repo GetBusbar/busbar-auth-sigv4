@@ -171,6 +171,8 @@ impl SigV4 {
                     let credential = match parsed {
                         Ok(c) => c,
                         Err(findings) => {
+                            // TODO(cold): a refused caller credential's reason, built on the
+                            // failure that reports it.
                             let reason = findings
                                 .iter()
                                 .map(|f| format!("caller credential: {f}"))

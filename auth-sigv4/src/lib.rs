@@ -75,6 +75,7 @@ mod instance;
 mod recipe;
 mod signing;
 mod sigv4;
+mod small;
 mod style;
 
 use std::mem::size_of;
@@ -92,8 +93,8 @@ use busbar_contract::abi::mechanism::door::{
 };
 use busbar_contract::abi::mechanism::ticket::Ticket;
 use busbar_contract::abi::sdk::auth_door::{
-    carrier, with_tail, Answer, Strip, Verdict, VerifiedIdentity, VerifyOp, VerifyPlugin,
-    VerifyView,
+    carrier, strip_field, with_tail, Answer, Strip, Verdict, VerifiedIdentity, VerifyOp,
+    VerifyPlugin, VerifyView,
 };
 use busbar_contract::abi::sdk::auth_outbound::{
     Diags, Driven, FieldsAnswer, FieldsView, FieldsWriter, Mode, OpenRefusal, OutboundPlugin,
@@ -111,6 +112,14 @@ use crate::signing::SignFacts;
 /// The fields that carry credential material: `FIELD_SENSITIVE` (an h2 encoder sends them
 /// never-indexed; lead-signed 2026-10-30). The date and the payload hash carry none.
 const SENSITIVE_FIELDS: [&str; 2] = [inbound::AUTHORIZATION, inbound::X_AMZ_SECURITY_TOKEN];
+
+/// The line a SigV4 `verify` strips whatever its verdict.
+static STRIP_AUTHORIZATION: [Strip; 1] = [strip_field(inbound::AUTHORIZATION)];
+/// [`STRIP_AUTHORIZATION`] and the session token line, when the request carries one.
+static STRIP_AUTHORIZATION_AND_TOKEN: [Strip; 2] = [
+    strip_field(inbound::AUTHORIZATION),
+    strip_field(inbound::X_AMZ_SECURITY_TOKEN),
+];
 
 /// The flags field `name` is written with.
 fn field_flags(name: &str) -> u32 {
@@ -376,7 +385,7 @@ impl OutboundPlugin for SigV4 {
         out: &mut FieldsWriter<'_>,
         _: &Op<'_, busbar_contract::plugin::markers::AuthKind>,
     ) -> Poll<FieldsAnswer> {
-        let hash = crate::sigv4::sha256_hex(view.body().unwrap_or_default());
+        let hash = crate::sigv4::sha256_hex64(view.body().unwrap_or_default());
         let amz = sent_signing_headers(view.headers());
         let who = match view.mode() {
             Mode::Own => Who::Own,
@@ -388,18 +397,20 @@ impl OutboundPlugin for SigV4 {
                 who,
                 amz.as_deref()
                     .map_err(|e| *e)
-                    .and_then(|amz| sign_facts(view, amz, &hash)),
+                    .and_then(|amz| sign_facts(view, amz, hash.as_str())),
             ) {
                 None => FieldsAnswer::Refused,
                 Some(Signed::Failed(reason)) => FieldsAnswer::Failed(reason),
                 Some(Signed::Fields(fields)) => {
                     for (name, value) in fields {
                         match value {
-                            signing::FieldValue::Public(value) => {
-                                out.push(name.as_bytes(), value.as_bytes(), field_flags(&name))
-                            }
+                            signing::FieldValue::Public(value) => out.push(
+                                name.as_bytes(),
+                                value.as_str().as_bytes(),
+                                field_flags(name),
+                            ),
                             signing::FieldValue::Sealed(value) => {
-                                out.push_sealed(name.as_bytes(), value, field_flags(&name))
+                                out.push_sealed(name.as_bytes(), value, field_flags(name))
                             }
                         }
                     }
@@ -528,14 +539,15 @@ impl VerifyPlugin for SigV4 {
         let mut answer = Answer::from(verdict);
 
         if inbound::carries_sigv4(&request) {
-            answer.strips = vec![Strip::field(inbound::AUTHORIZATION)];
-            if request.lines.iter().any(|(name, _)| {
+            // Fixed names, so a const list (the kit writes `strips`, empty, then these: the same
+            // names in the same order, with no allocation).
+            answer.fixed_strips = if request.lines.iter().any(|(name, _)| {
                 name.eq_ignore_ascii_case(inbound::X_AMZ_SECURITY_TOKEN.as_bytes())
             }) {
-                answer
-                    .strips
-                    .push(Strip::field(inbound::X_AMZ_SECURITY_TOKEN));
-            }
+                &STRIP_AUTHORIZATION_AND_TOKEN
+            } else {
+                &STRIP_AUTHORIZATION
+            };
         }
         Poll::Ready(answer)
     }

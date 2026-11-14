@@ -71,3 +71,115 @@ fn opaque_session_token_replaces_headers_and_propagates_secure_requirement() {
     assert!(actual.signature.secure_required());
     assert!(sign(&key, &request(&supplied), Some(&credential(&[0xff]))).is_err());
 }
+
+/// The string-to-sign as the plugin built it before it streamed the canonical request (every
+/// value through `Cred::normalize_ascii_spaces`, composed in the SDK's sealed values): the oracle
+/// both custody paths of [`string_to_sign`] are pinned against.
+fn oracle_string_to_sign(r: &Aws4Request<'_>, token: Option<&Cred>) -> (Vec<u8>, String) {
+    let mut headers: Vec<(String, SealedValue)> = r
+        .headers
+        .iter()
+        .filter(|(name, _)| token.is_none() || !name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN))
+        .map(|(name, value)| {
+            let value = Cred::captured(Zeroizing::new(value.as_bytes().to_vec()));
+            (name.to_lowercase(), value.normalize_ascii_spaces())
+        })
+        .collect();
+    if let Some(token) = token {
+        headers.push((
+            X_AMZ_SECURITY_TOKEN.to_owned(),
+            token.normalize_ascii_spaces(),
+        ));
+    }
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut canonical = Vec::new();
+    let mut signed_headers = String::new();
+    let mut previous = None;
+    for (name, value) in &headers {
+        if previous == Some(name) {
+            canonical.push(Part::Public(b","));
+        } else {
+            if previous.is_some() {
+                canonical.push(Part::Public(b"\n"));
+                signed_headers.push(';');
+            }
+            canonical.push(Part::Public(name.as_bytes()));
+            canonical.push(Part::Public(b":"));
+            signed_headers.push_str(name);
+        }
+        canonical.push(Part::Value(value));
+        previous = Some(name);
+    }
+    if previous.is_some() {
+        canonical.push(Part::Public(b"\n"));
+    }
+    let canonical_headers = SealedValue::compose(&canonical);
+    let request = SealedValue::compose(&[
+        Part::Public(r.method.as_bytes()),
+        Part::Public(b"\n"),
+        Part::Public(r.canonical_uri.as_bytes()),
+        Part::Public(b"\n"),
+        Part::Public(r.canonical_query.as_bytes()),
+        Part::Public(b"\n"),
+        Part::Value(&canonical_headers),
+        Part::Public(b"\n"),
+        Part::Public(signed_headers.as_bytes()),
+        Part::Public(b"\n"),
+        Part::Public(r.payload_hash.as_bytes()),
+    ]);
+    let hash = request.digest(Digest::Sha256).hex_lower();
+    let prefix = format!(
+        "{SIGV4_ALGORITHM}\n{}\n{}/{}/{}/{SIGNATURE_TERMINATION}\n",
+        r.amzdate, r.datestamp, r.region, r.service
+    );
+    let text = SealedValue::compose(&[Part::Public(prefix.as_bytes()), Part::Value(&hash)]);
+    (crate::fixtures::unseal_value(&text), signed_headers)
+}
+
+/// Both custody paths of [`string_to_sign`] (public lines streamed in the clear; any query, token
+/// or other line in the wiped buffer) build byte for byte the oracle's string-to-sign, over
+/// public-only, non-public, duplicate, space-bearing, non-ASCII-name, queried and token requests.
+#[test]
+fn both_custody_paths_build_the_oracle_string_to_sign() {
+    let line = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+    let sets: Vec<Vec<(String, String)>> = vec![
+        vec![],
+        vec![line("Host", "example.amazonaws.com")],
+        vec![
+            line("Host", "example.amazonaws.com"),
+            line("Content-Type", "  application/json  "),
+            line("X-Amz-Date", "20150830T123600Z"),
+            line("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+        ],
+        vec![
+            line("host", "h"),
+            line("X-Amz-Server-Side-Encryption-Customer-Key", " k  e\ty "),
+            line("my-header", "a"),
+            line("MY-HEADER", "  b   c "),
+        ],
+        vec![
+            line("host", "h"),
+            line("X-Amz-Security-Token", "  sent   token "),
+            line("ÄNon-Ascii", "\u{a0}v\u{a0}"),
+        ],
+        vec![
+            line("user-agent", ""),
+            line("accept", "   "),
+            line("host", "h"),
+        ],
+    ];
+    let token = credential(b"  token  with   spaces  ");
+    for headers in &sets {
+        for query in ["", "a=b&c=d"] {
+            for token in [None, Some(&token)] {
+                let mut r = request(headers);
+                r.canonical_query = query;
+                let (text, signed) = string_to_sign(&r, token).expect("builds");
+                let (oracle, oracle_signed) = oracle_string_to_sign(&r, token);
+                let label = format!("{headers:?} {query:?} {}", token.is_some());
+                assert_eq!(crate::fixtures::unseal_value(&text), oracle, "{label}");
+                assert_eq!(signed, oracle_signed, "{label}");
+            }
+        }
+    }
+}

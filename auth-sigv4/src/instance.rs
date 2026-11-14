@@ -47,12 +47,9 @@ pub(crate) enum Who<'a> {
 
 /// What one `fields` call on a held handle answers. No `Debug`: its fields carry credential
 /// material.
-// The fields are held inline (no allocation per request) and the answer is moved once, from the
-// signer to the writer, on the stack: boxing the large variant would put the allocation back.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum Signed<'a> {
+pub(crate) enum Signed {
     /// The fields to set, in order (never none: a request with nothing to sign with FAILS).
-    Fields(Fields<'a>),
+    Fields(Vec<Field>),
     /// Nothing can be signed, for this reason: a request fact the host lent that cannot be signed,
     /// no credential of the binding's own (own mode), no caller credential or a malformed one
     /// (passthrough), or an `Authorization` value no header may carry. The request FAILS; it is
@@ -161,7 +158,7 @@ impl SigV4 {
         handle: u64,
         who: Who<'_>,
         facts: Result<SignFacts<'f>, &'static str>,
-    ) -> Option<Signed<'f>> {
+    ) -> Option<Signed> {
         let signed = self.sign_unlogged(handle, who, facts);
         let reason = match &signed {
             Some(Signed::Failed(reason)) => reason.as_ref(),
@@ -180,7 +177,7 @@ impl SigV4 {
     }
 
     /// [`Self::sign`]'s answer, unlogged.
-    fn sign_unlogged<'f>(
+    fn sign_unlogged(
         &self,
         handle: u64,
         who: Who<'_>,

@@ -59,7 +59,7 @@ fn fields_said(s: &SigV4, handle: u64, mode: u32, caller: &str) -> (Outcome, boo
 }
 
 /// What [`SigV4::sign`] answers on `handle` for `mode` and `caller`, unreduced.
-fn signed_as(s: &SigV4, handle: u64, mode: u32, caller: &str) -> Option<Signed<'static>> {
+fn signed_as(s: &SigV4, handle: u64, mode: u32, caller: &str) -> Option<Signed> {
     // The facts lend the payload hash to the answer, so it outlives the call.
     const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     assert_eq!(sha256_hex(b""), EMPTY_HASH);
@@ -67,7 +67,7 @@ fn signed_as(s: &SigV4, handle: u64, mode: u32, caller: &str) -> Option<Signed<'
 }
 
 /// The value of field `name` among `signed`'s fields, none when it is not set.
-fn field_of(signed: Option<Signed<'_>>, name: &str) -> Option<String> {
+fn field_of(signed: Option<Signed>, name: &str) -> Option<String> {
     match signed {
         Some(Signed::Fields(fields)) => crate::fixtures::plain(fields)
             .iter()
@@ -78,7 +78,7 @@ fn field_of(signed: Option<Signed<'_>>, name: &str) -> Option<String> {
 }
 
 /// The `authorization` field among `signed`'s fields.
-fn authorization_of(signed: Option<Signed<'_>>) -> String {
+fn authorization_of(signed: Option<Signed>) -> String {
     match signed {
         Some(Signed::Fields(fields)) => crate::fixtures::plain(fields)
             .into_iter()

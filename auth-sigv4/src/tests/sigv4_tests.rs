@@ -466,7 +466,7 @@ fn the_one_pass_canonical_uri_is_the_two_pass_oracle() {
     assert!(checked > 30_000);
 }
 
-/// [`amz_time`] writes what the `format!` it replaced wrote, for every day boundary in a span
+/// [`amz_stamps`] writes what the `format!` it replaced wrote, for every day boundary in a span
 /// past the year 9999 (where `{year:04}` widens).
 #[test]
 fn amz_time_writes_what_format_wrote() {
@@ -480,14 +480,13 @@ fn amz_time_writes_what_format_wrote() {
         253_402_300_800,
     ] {
         let days = (epoch / SECS_PER_DAY) as i64;
-        let t = amz_time(epoch);
-        let (amz, date) = (t.amzdate(), t.datestamp());
-        assert_eq!(&amz[..date.len()], date, "{epoch}");
+        let (amz, date) = amz_stamps(epoch);
+        assert_eq!(&amz[..date.len()], &*date, "{epoch}");
         assert_eq!(amz.len(), date.len() + 8, "{epoch}");
         assert!(days >= 0);
     }
-    assert_eq!(amz_time(253_402_300_799).amzdate(), "99991231T235959Z");
-    assert_eq!(amz_time(253_402_300_800).amzdate(), "100000101T000000Z");
+    assert_eq!(&*amz_stamps(253_402_300_799).0, "99991231T235959Z");
+    assert_eq!(&*amz_stamps(253_402_300_800).0, "100000101T000000Z");
 }
 
 /// DEPENDENCY-LADDER S16: the SigV4 percent codec pinned byte for byte before it moves to

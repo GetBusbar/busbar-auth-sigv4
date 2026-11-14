@@ -16,6 +16,7 @@
 //! as the host lends them; the canonical URI is `sigv4::push_canonical_uri`'s for the configured
 //! service (the wire path encoded once more, or for an S3 signing name encoded once).
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::RwLock;
 
@@ -95,8 +96,6 @@ pub(crate) const SESSION_TOKEN_UNSENDABLE: &str =
 /// What `fields` answers in own mode on a binding opened with no credential of its own.
 pub(crate) const NO_OWN_CREDENTIAL: &str = "sigv4: this binding holds no credential of its own \
      (passthrough-only); the request is not sent unsigned";
-/// The longest `Authorization` prefix built on the stack (a typical one is about 200 bytes).
-const AUTHORIZATION_STACK: usize = 512;
 
 /// What `fields` answers when the signed `Authorization` value is no legal header value: the one
 /// input the credential checks do not cover is the service and region the scope names.
@@ -116,32 +115,7 @@ pub enum FieldValue {
     Sealed(Parts),
 }
 
-/// A public field value: the request's own text, or the signing time (held on the stack).
-pub enum Text<'a> {
-    /// Text the request facts lent (the payload hash).
-    Lent(&'a str),
-    /// The `x-amz-date` the signer sets.
-    Time(sigv4::AmzTime),
-}
-
-impl Text<'_> {
-    /// The value.
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Lent(s) => s,
-            Self::Time(t) => t.amzdate(),
-        }
-    }
-}
-
-impl Default for FieldValue<'_> {
-    /// A placeholder slot of an inline list (never written).
-    fn default() -> Self {
-        Self::Public(Text::Lent(""))
-    }
-}
-
-impl std::fmt::Debug for FieldValue<'_> {
+impl std::fmt::Debug for FieldValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
     }
@@ -254,7 +228,7 @@ impl SigningCredential<'static> {
             reason = "config: an operator's credential is copied into sealed custody once, when its binding opens"
         )]
         let owned = Self {
-            access_key_id: view.access_key_id.to_string(),
+            access_key_id: Cow::Owned(view.access_key_id.to_string()),
             secret: Cred::captured(Zeroizing::new(view.secret.as_bytes().to_vec())),
             session_token: view
                 .session_token
@@ -415,7 +389,7 @@ impl SigV4Binding {
     /// The reason nothing is signed — the binding holds no credential of its own, or the
     /// `Authorization` value would be no legal header value — so the request is FAILED, never sent
     /// unsigned.
-    pub fn sign<'f>(&self, facts: &SignFacts<'f>) -> Result<Fields<'f>, &'static str> {
+    pub fn sign(&self, facts: &SignFacts<'_>) -> Result<Vec<Field>, &'static str> {
         let Some(cred) = &self.credential else {
             return Err(NO_OWN_CREDENTIAL);
         };
@@ -531,7 +505,7 @@ impl Signer<'_> {
             (signature, authorization)
         };
 
-        if !is_legal_header_value(authorization) {
+        if !is_legal_header_value(authorization.as_str()) {
             return Err(AUTHORIZATION_UNSENDABLE);
         }
         let mut fields: Vec<Field> = vec![

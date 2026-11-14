@@ -70,12 +70,109 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod inbound;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod instance;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod recipe;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod signing;
+// busbar:request-path
+mod settings_style;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod sigv4;
-mod style;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+mod text;
 
 use std::mem::size_of;
 use std::task::Poll;
@@ -126,7 +223,7 @@ fn field_flags(name: &str) -> u32 {
 /// and every `x-amz-*` line the request is sent with, so it needs the header envelope; it serves
 /// the caller's credential too.
 const STYLE_DECLS: [StyleDecl; 1] = [StyleDecl {
-    name: abi_str(style::SIGV4),
+    name: abi_str(settings_style::SIGV4),
     flags: STYLE_CALLER_CREDENTIAL | STYLE_NEEDS_HEADERS,
     points: POINT_HEAD_BODY,
 }];
@@ -215,10 +312,10 @@ pub mod compiled_in {
 /// `service` or `region` present is checked as the bind checks it (`settings.<key>: ...`).
 fn plugin_settings(settings: &[u8]) -> Result<(), Refusal> {
     let m = life::settings_object(settings)?;
-    let lines: Vec<String> = style::unknown_keys(&m)
+    let lines: Vec<String> = settings_style::unknown_keys(&m)
         .iter()
-        .chain(style::scope_findings(&m).iter())
-        .map(style::Refusal::line)
+        .chain(settings_style::scope_findings(&m).iter())
+        .map(settings_style::Refusal::line)
         .collect();
     if lines.is_empty() {
         Ok(())
@@ -355,10 +452,10 @@ impl OutboundPlugin for SigV4 {
         if style.is_empty() {
             return Err(OpenRefusal::new(NO_STYLE));
         }
-        match style::open_binding(style, credential, settings) {
+        match settings_style::open_binding(style, credential, settings) {
             Ok(binding) => Ok(self.keep(binding)),
             Err(refusals) => {
-                let mut lines = refusals.iter().map(style::Refusal::line);
+                let mut lines = refusals.iter().map(settings_style::Refusal::line);
                 let first = OpenRefusal::new(
                     lines
                         .next()
@@ -396,10 +493,10 @@ impl OutboundPlugin for SigV4 {
                     for (name, value) in fields {
                         match value {
                             signing::FieldValue::Public(value) => {
-                                out.push(name.as_bytes(), value.as_bytes(), field_flags(&name))
+                                out.push(name.as_bytes(), value.as_bytes(), field_flags(name))
                             }
                             signing::FieldValue::Sealed(value) => {
-                                out.push_sealed(name.as_bytes(), value, field_flags(&name))
+                                out.push_sealed(name.as_bytes(), value, field_flags(name))
                             }
                         }
                     }
@@ -520,7 +617,7 @@ impl VerifyPlugin for SigV4 {
             Judgement::Pass => Verdict::Pass,
             Judgement::Reject => Verdict::Reject,
             Judgement::Identity(subject) => Verdict::Identity(VerifiedIdentity {
-                subject,
+                subject: subject.into_owned(),
                 ..VerifiedIdentity::default()
             }),
             Judgement::Pending => return Poll::Pending,

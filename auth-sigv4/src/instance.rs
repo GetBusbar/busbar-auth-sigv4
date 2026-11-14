@@ -184,17 +184,43 @@ impl SigV4 {
         &self,
         handle: u64,
         who: Who<'_>,
-        facts: Result<SignFacts<'_>, &'static str>,
-    ) -> Option<Signed> {
-        let binding = self.binding(handle)?;
-        let facts = match facts {
-            Ok(facts) => facts,
-            Err(reason) => return Some(Signed::Failed(Cow::Borrowed(reason))),
-        };
-        let signed = match who {
-            Who::Own => binding.sign(&facts),
-            Who::Caller(None) => {
-                return Some(Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL)));
+        facts: Result<SignFacts<'f>, &'static str>,
+    ) -> Option<Signed<'f>> {
+        self.with_binding(handle, |binding| {
+            let facts = match facts {
+                Ok(facts) => facts,
+                Err(reason) => return Signed::Failed(Cow::Borrowed(reason)),
+            };
+            let signed = match who {
+                Who::Own => binding.sign(&facts),
+                Who::Caller(None) => {
+                    return Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL));
+                }
+                Who::Caller(Some(caller)) => {
+                    let parsed = std::str::from_utf8(caller)
+                        .map_err(|_| vec!["the credential is not UTF-8"])
+                        .and_then(SigningCredential::parse_lent);
+                    let credential = match parsed {
+                        Ok(c) => c,
+                        Err(findings) => {
+                            // TODO(cold): a refused caller credential's reason, built on the
+                            // failure that reports it.
+                            let reason = findings
+                                .iter()
+                                .map(|f| format!("caller credential: {f}"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            return Signed::Failed(Cow::Owned(reason));
+                        }
+                    };
+                    // The caller's key varies request to request: it signs under this binding's
+                    // params with a day key derived for this request alone, never cached.
+                    binding.sign_caller(&credential, &facts)
+                }
+            };
+            match signed {
+                Ok(fields) => Signed::Fields(fields),
+                Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
             }
             Who::Caller(Some(caller)) => {
                 let parsed = std::str::from_utf8(caller)

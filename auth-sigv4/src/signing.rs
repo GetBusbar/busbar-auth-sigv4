@@ -16,7 +16,8 @@
 //! as the host lends them; the canonical URI is `sigv4::push_canonical_uri`'s for the configured
 //! service (the wire path encoded once more, or for an S3 signing name encoded once).
 
-use std::fmt::Write as _;
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::RwLock;
 
 use busbar_contract::abi::sdk::chip::{Refused, SealedValue};
@@ -322,7 +323,7 @@ pub struct SigV4Binding {
     params: SigV4Params,
     credential: Option<SigningCredential<'static>>,
     /// Today's key and, ahead of midnight, tomorrow's.
-    keys: RwLock<DayKeys>,
+    keys: RwLock<VecDeque<DayKey>>,
 }
 
 impl std::fmt::Debug for SigV4Binding {
@@ -352,7 +353,7 @@ impl SigV4Binding {
         Self {
             params,
             credential,
-            keys: RwLock::new(DayKeys::default()),
+            keys: RwLock::new(VecDeque::new()),
         }
     }
 
@@ -389,10 +390,21 @@ impl SigV4Binding {
         if keys.get(datestamp).is_some() {
             return;
         }
-        keys.keep(DayKey {
-            datestamp: Stamp::of(datestamp),
-            key,
-        });
+        // Kept oldest first as they are added (no two hold one date); the oldest past two goes.
+        let at = keys
+            .iter()
+            .take_while(|k| k.datestamp.as_str() < datestamp)
+            .count();
+        keys.insert(
+            at,
+            DayKey {
+                datestamp: datestamp.to_string(),
+                key,
+            },
+        );
+        while keys.len() > 2 {
+            keys.pop_front();
+        }
     }
 
     /// `tick`: hold today's key, and tomorrow's once within [`PREDERIVE_AHEAD_SECS`] of midnight.
@@ -474,83 +486,84 @@ impl Signer<'_> {
             if let Some(content_type) = facts.content_type {
                 headers.push(("content-type", content_type));
             }
-            headers.push(("host", facts.host));
-            for &(name, value) in facts.amz_headers {
-                let set_here = name.eq_ignore_ascii_case(X_AMZ_DATE)
-                    || name.eq_ignore_ascii_case(X_AMZ_CONTENT_SHA256)
-                    || (self.token.is_some() && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN));
-                if !set_here {
-                    headers.push((name, value));
-                }
-            }
-            // The sent date and payload hash lines were left out above: the signer's own are signed.
-            headers.push((X_AMZ_DATE, amzdate.as_str()));
-            headers.push((X_AMZ_CONTENT_SHA256, facts.payload_hash));
-            let mut canonical_uri = Page::new();
-            sigv4::push_canonical_uri(&mut canonical_uri, facts.path, service);
-            let mut canonical_query = Page::new();
-            sigv4::push_canonical_query(&mut canonical_query, facts.query);
-            derive(datestamp.as_str());
-            let request = Aws4Request {
-                region,
-                service,
-                method: facts.method,
-                canonical_uri: &canonical_uri,
-                canonical_query: &canonical_query,
-                headers: headers.as_slice(),
-                payload_hash: facts.payload_hash,
-                amzdate: &amzdate,
-                datestamp: &datestamp,
-            };
-            let mut signed_headers = Page::new();
-            let held = self.keys.and_then(|keys| {
-                keys.read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&datestamp)
-                    .map(|key| recipe::sign_into(key, &request, self.token, &mut signed_headers))
-            });
-            let signature = match held {
-                Some(signed) => signed,
-                None => recipe::sign_into(
-                    &recipe::derive_day_key(self.secret, &datestamp, region, service),
-                    &request,
-                    self.token,
-                    &mut signed_headers,
-                ),
-            }
-            .map_err(|Refused(reason)| reason)?;
-            let mut authorization = Wide::new();
-            let _ = write!(
-                authorization,
-                "{} Credential={}/{datestamp}/{region}/{service}/{}, SignedHeaders={}, Signature=",
-                sigv4::SIGV4_ALGORITHM,
-                self.access_key_id,
-                sigv4::SIGNATURE_TERMINATION,
-                signed_headers.as_str(),
-            );
-            (signature, authorization)
+        }
+        // The sent date and payload hash lines were left out above: the signer's own are signed.
+        headers.push((X_AMZ_DATE, amzdate));
+        headers.push((X_AMZ_CONTENT_SHA256, payload_hash));
+        let canonical_uri = sigv4::canonical_uri(facts.path, service);
+        let canonical_query = Zeroizing::new(sigv4::canonical_query(facts.query));
+        let request = Aws4Request {
+            region,
+            service,
+            method: facts.method,
+            canonical_uri: &canonical_uri,
+            canonical_query: &canonical_query,
+            headers: headers.as_slice(),
+            payload_hash,
+            amzdate,
+            datestamp,
         };
+        let sign_with =
+            |key: &SealedValue| recipe::sign(key, &request, cred.session_token.as_ref());
+        let signed = if cached {
+            self.with_day_key(cred, datestamp, sign_with)
+        } else {
+            sign_with(&recipe::day_key(&cred.secret, datestamp, region, service))
+        }
+        .map_err(|Refused(reason)| reason)?;
 
-        if !is_legal_header_value(authorization) {
+        // `AWS4-HMAC-SHA256 Credential=<id>/<scope>, SignedHeaders=<names>, Signature=`, built on
+        // the stack (the SDK copies it into the field), or, when it is longer than
+        // [`AUTHORIZATION_STACK`], handed to the SDK piece by piece (it copies each into the field,
+        // in order: the same bytes), never joined here first.
+        let pieces: [&str; 14] = [
+            sigv4::SIGV4_ALGORITHM,
+            " Credential=",
+            &cred.access_key_id,
+            "/",
+            datestamp,
+            "/",
+            region,
+            "/",
+            service,
+            "/",
+            sigv4::SIGNATURE_TERMINATION,
+            ", SignedHeaders=",
+            &signed.signed_headers,
+            ", Signature=",
+        ];
+        let total: usize = pieces.iter().map(|p| p.len()).sum();
+        // A legal header value is one whose every byte is legal: the pieces are checked as the
+        // joined value would be.
+        if !pieces.iter().all(|piece| is_legal_header_value(piece)) {
             return Err(AUTHORIZATION_UNSENDABLE);
         }
-        let mut fields: Vec<Field> = vec![
-            (
-                AUTHORIZATION,
-                FieldValue::Sealed(
-                    Parts::new()
-                        .public(authorization.as_bytes())
-                        .sealed(signature.field()),
-                ),
-            ),
-            (X_AMZ_DATE, FieldValue::Public(Short::of(&amzdate))),
-            (
-                X_AMZ_CONTENT_SHA256,
-                FieldValue::Public(Short::of(facts.payload_hash)),
-            ),
-        ];
-        match self.token {
-            Some(Token::Own(token)) => fields.push((
+        let mut stack = [0_u8; AUTHORIZATION_STACK];
+        let prefix = if total <= stack.len() {
+            let mut at = 0;
+            for piece in pieces {
+                stack[at..at + piece.len()].copy_from_slice(piece.as_bytes());
+                at += piece.len();
+            }
+            Parts::new().public(&stack[..total])
+        } else {
+            pieces
+                .iter()
+                .fold(Parts::new(), |parts, piece| parts.public(piece.as_bytes()))
+        };
+        let mut fields: Fields<'f> =
+            Small::with_capacity(3 + usize::from(cred.session_token.is_some()));
+        fields.push((
+            AUTHORIZATION,
+            FieldValue::Sealed(prefix.sealed(signed.signature.field())),
+        ));
+        fields.push((X_AMZ_DATE, FieldValue::Public(Text::Time(time))));
+        fields.push((
+            X_AMZ_CONTENT_SHA256,
+            FieldValue::Public(Text::Lent(payload_hash)),
+        ));
+        if let Some(t) = &cred.session_token {
+            fields.push((
                 X_AMZ_SECURITY_TOKEN,
                 FieldValue::Sealed(Parts::new().sealed(token.field())),
             )),

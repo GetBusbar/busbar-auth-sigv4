@@ -42,6 +42,13 @@ impl<T: Default, const N: usize> Small<T, N> {
             Self::Heap(v) => v.push(value),
         }
     }
+
+    /// Insert `value` at `at` (at most the length), the entries from `at` on moved up one: the order
+    /// is kept, and the list spills to the heap past `N` as [`Self::push`] spills it.
+    pub(crate) fn insert(&mut self, at: usize, value: T) {
+        self.push(value);
+        self.as_mut_slice()[at..].rotate_right(1);
+    }
 }
 
 impl<T, const N: usize> Small<T, N> {
@@ -59,7 +66,7 @@ impl<T, const N: usize> Small<T, N> {
         }
     }
 
-    /// The entries, in order, mutably (to sort them).
+    /// The entries, in order, mutably.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         match self {
             Self::Inline { items, len } => &mut items[..*len],

@@ -188,32 +188,143 @@ fn string_to_sign<H: AsRef<str>>(
     if previous.is_some() {
         out.public(b"\n");
     }
-    let canonical_headers = SealedValue::compose(&canonical);
-    let request = SealedValue::compose(&[
-        Part::Public(r.method.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.canonical_uri.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.canonical_query.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Value(&canonical_headers),
-        Part::Public(b"\n"),
-        Part::Public(signed_headers.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.payload_hash.as_bytes()),
-    ]);
-    let hash = request.digest(Digest::Sha256).hex_lower();
-    Ok(SealedValue::compose(&[
-        Part::Public(SIGV4_ALGORITHM.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.amzdate.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.datestamp.as_bytes()),
-        Part::Public(b"/"),
-        Part::Public(r.region.as_bytes()),
-        Part::Public(b"/"),
-        Part::Public(r.service.as_bytes()),
-        Part::Public(b"/"),
+    out.public(b"\n");
+    out.public(signed_headers.as_bytes());
+    out.public(b"\n");
+    out.public(r.payload_hash.as_bytes());
+}
+
+/// Public bytes straight into SHA-256 (no copy).
+struct Hashed(ring::digest::Context);
+
+impl Canonical for Hashed {
+    fn public(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+    fn token(&mut self) {
+        unreachable!("a canonical request with a session token is never hashed in the clear")
+    }
+}
+
+/// Bytes into one wiped buffer; the token's place is recorded, its bytes never enter it.
+struct Sealed {
+    bytes: Zeroizing<Vec<u8>>,
+    token_at: Option<usize>,
+}
+
+impl Canonical for Sealed {
+    fn public(&mut self, bytes: &[u8]) {
+        // The buffer is sized up front (`sealed_capacity`), so this never moves bytes into a new
+        // allocation and leaves the old one unwiped.
+        debug_assert!(self.bytes.len() + bytes.len() <= self.bytes.capacity());
+        busbar_contract::secure::append(&mut self.bytes, bytes);
+    }
+    fn token(&mut self) {
+        self.token_at = Some(self.bytes.len());
+    }
+}
+
+fn string_to_sign<H: AsRef<str>>(
+    r: &Aws4Request<'_, H>,
+    token: Option<&Cred>,
+) -> Result<(SealedValue, String), Refused> {
+    let mut headers: Small<(Cow<'_, str>, Value<'_>), INLINE_LINES> =
+        Small::with_capacity(r.headers.len() + usize::from(token.is_some()));
+    for (name, value) in r.headers {
+        let (name, value) = (name.as_ref(), value.as_ref());
+        if token.is_none() || !name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
+            headers.push((lowercase(name), Value::Sent(value)));
+        }
+    }
+    let token = match token {
+        Some(token) if !token.is_text() => return Err(Refused("the session token is not text")),
+        Some(token) => {
+            headers.push((Cow::Borrowed(X_AMZ_SECURITY_TOKEN), Value::Token));
+            Some(token.normalize_ascii_spaces())
+        }
+        None => None,
+    };
+    // Stable order preserves duplicate header values in their wire order.
+    headers.as_mut_slice().sort_by(|a, b| a.0.cmp(&b.0));
+    let headers = headers.as_slice();
+
+    let mut signed_headers = String::with_capacity(
+        headers
+            .iter()
+            .map(|(name, _)| name.len() + 1)
+            .sum::<usize>(),
+    );
+    let mut previous: Option<&str> = None;
+    for (name, _) in headers {
+        if previous != Some(name) {
+            if previous.is_some() {
+                signed_headers.push(';');
+            }
+            signed_headers.push_str(name);
+        }
+        previous = Some(name);
+    }
+
+    let in_the_clear = token.is_none()
+        && r.canonical_query.is_empty()
+        && headers
+            .iter()
+            .all(|(name, _)| PUBLIC_HEADERS.contains(&name.as_ref()));
+    let prefix: [&[u8]; 10] = [
+        SIGV4_ALGORITHM.as_bytes(),
+        b"\n",
+        r.amzdate.as_bytes(),
+        b"\n",
+        r.datestamp.as_bytes(),
+        b"/",
+        r.region.as_bytes(),
+        b"/",
+        r.service.as_bytes(),
+        b"/",
+    ];
+    let text = if in_the_clear {
+        let mut hashed = Hashed(ring::digest::Context::new(&ring::digest::SHA256));
+        emit(&mut hashed, r, headers, &signed_headers);
+        let mut hash = [0_u8; 64];
+        hex::encode_to_slice(hashed.0.finish(), &mut hash).expect("64 hex digits");
+        compose_text(&prefix, Part::Public(&hash))
+    } else {
+        let mut sealed = Sealed {
+            bytes: Zeroizing::new(Vec::with_capacity(sealed_capacity(
+                r,
+                headers,
+                &signed_headers,
+            ))),
+            token_at: None,
+        };
+        emit(&mut sealed, r, headers, &signed_headers);
+        let request = match (sealed.token_at, &token) {
+            (Some(at), Some(token)) => SealedValue::compose(&[
+                Part::Public(&sealed.bytes[..at]),
+                Part::Value(token),
+                Part::Public(&sealed.bytes[at..]),
+            ]),
+            _ => SealedValue::compose(&[Part::Public(&sealed.bytes)]),
+        };
+        let hash = request.digest(Digest::Sha256).hex_lower();
+        compose_text(&prefix, Part::Value(&hash))
+    };
+    Ok((text, signed_headers))
+}
+
+/// The string-to-sign: `prefix`, the scope's termination and the canonical request's hash.
+fn compose_text(prefix: &[&[u8]; 10], hash: Part<'_>) -> SealedValue {
+    SealedValue::compose(&[
+        Part::Public(prefix[0]),
+        Part::Public(prefix[1]),
+        Part::Public(prefix[2]),
+        Part::Public(prefix[3]),
+        Part::Public(prefix[4]),
+        Part::Public(prefix[5]),
+        Part::Public(prefix[6]),
+        Part::Public(prefix[7]),
+        Part::Public(prefix[8]),
+        Part::Public(prefix[9]),
         Part::Public(SIGNATURE_TERMINATION.as_bytes()),
         Part::Public(b"\n"),
         Part::Value(&hash),

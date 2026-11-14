@@ -875,7 +875,7 @@ fn a_query_sent_with_reserved_bytes_raw_is_judged_over_its_canonical_form() {
     let s = sign(SECRET, AKID, Some("p=a%2Fb%3Ac"), b"", None);
     assert_eq!(
         run(&s.lines, Some("p=a/b:c"), Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 }
 
@@ -995,7 +995,7 @@ fn run(
     query: Option<&str>,
     body: Option<&[u8]>,
     fake: &mut Fake,
-) -> Judgement {
+) -> Judgement<'static> {
     run_with_authority(lines, query, body, b"", fake)
 }
 
@@ -1006,7 +1006,7 @@ fn run_with_authority(
     body: Option<&[u8]>,
     authority: &[u8],
     fake: &mut Fake,
-) -> Judgement {
+) -> Judgement<'static> {
     let req = Request {
         method: b"POST",
         path: PATH.as_bytes(),
@@ -1019,7 +1019,7 @@ fn run_with_authority(
         now: NOW,
         authority,
     };
-    judge(&req, fake)
+    judge(&req, fake).into_static()
 }
 
 #[test]
@@ -1028,7 +1028,7 @@ fn a_signed_request_over_a_live_credential_is_its_access_key_id() {
     let mut fake = Fake::default();
     assert_eq!(
         run(&s.lines, None, Some(b""), &mut fake),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
     assert_eq!(
         fake.reads,
@@ -1043,7 +1043,7 @@ fn a_signed_body_that_matches_its_hash_is_admitted() {
     let s = sign(SECRET, AKID, None, body, None);
     assert_eq!(
         run(&s.lines, None, Some(body), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 }
 
@@ -1052,7 +1052,7 @@ fn an_already_canonical_escaped_query_param_is_judged_unchanged() {
     let s = sign(SECRET, AKID, Some("p=a%2Fb"), b"", None);
     assert_eq!(
         run(&s.lines, Some("p=a%2Fb"), Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 }
 
@@ -1066,7 +1066,7 @@ fn header_names_match_case_insensitively() {
         .collect();
     assert_eq!(
         run(&upper, None, Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 }
 
@@ -1077,7 +1077,7 @@ fn an_uppercase_declared_hash_binds_the_body_case_insensitively() {
     let s = sign(SECRET, AKID, None, body, Some(&upper));
     assert_eq!(
         run(&s.lines, None, Some(body), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 }
 
@@ -1099,7 +1099,7 @@ fn a_signed_header_line_that_is_not_visible_ascii_rejects() {
     let mut fake = Fake::default();
     assert_eq!(
         run(&s.lines, None, Some(b""), &mut fake),
-        Judgement::Identity(AKID.to_string()),
+        Judgement::Identity(AKID.into()),
         "control: the captured request is admitted"
     );
     let mut replay = s.lines.clone();
@@ -1113,7 +1113,7 @@ fn a_signed_header_line_that_is_not_visible_ascii_rejects() {
     other.push(("x-other".to_string(), "\u{e9}vil".to_string()));
     assert_eq!(
         run(&other, None, Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 }
 
@@ -1234,7 +1234,7 @@ fn a_leading_space_before_the_algorithm_is_still_sigv4() {
     lines[0].1 = format!("  {}", s.auth);
     assert_eq!(
         run(&lines, None, Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 }
 
@@ -1370,7 +1370,7 @@ fn a_signed_host_with_no_host_line_is_judged_over_the_http2_authority() {
             host.as_bytes(),
             &mut Fake::default()
         ),
-        Judgement::Identity(AKID.to_string()),
+        Judgement::Identity(AKID.into()),
         "the authority stands in for the missing host line"
     );
     assert_eq!(
@@ -1398,7 +1398,7 @@ fn a_signed_host_with_no_host_line_is_judged_over_the_http2_authority() {
             b"other.example",
             &mut Fake::default()
         ),
-        Judgement::Identity(AKID.to_string()),
+        Judgement::Identity(AKID.into()),
         "the host line wins"
     );
 }
@@ -1418,7 +1418,7 @@ fn a_secret_that_is_not_utf8_never_admits() {
     };
     assert_eq!(
         run(&s.lines, None, Some(b""), &mut utf8),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 }
 
@@ -1470,7 +1470,7 @@ fn a_path_with_a_reserved_byte_is_judged_over_its_double_encoded_canonical_uri()
     };
     assert_eq!(
         judge(&req(wire), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 
     assert_eq!(
@@ -1481,7 +1481,7 @@ fn a_path_with_a_reserved_byte_is_judged_over_its_double_encoded_canonical_uri()
 
 /// A request judged against a client signature over `canonical_uri`, scoped to `service`, its
 /// wire path `wire`.
-fn judge_path(service: &str, canonical_uri: &str, wire: &str) -> Judgement {
+fn judge_path(service: &str, canonical_uri: &str, wire: &str) -> Judgement<'static> {
     let (amzdate, datestamp) = format_amz_time(NOW);
     let payload_hash = sha256_hex(b"");
     let headers = vec![
@@ -1519,12 +1519,12 @@ fn judge_path(service: &str, canonical_uri: &str, wire: &str) -> Judgement {
         now: NOW,
         authority: b"",
     };
-    judge(&req, &mut Fake::default())
+    judge(&req, &mut Fake::default()).into_static()
 }
 
 #[test]
 fn an_s3_scoped_request_is_judged_over_its_path_encoded_once() {
-    let admitted = Judgement::Identity(AKID.to_string());
+    let admitted = Judgement::Identity(AKID.into());
     assert_eq!(
         judge_path("s3", "/bucket/key%3A1", "/bucket/key%3A1"),
         admitted
@@ -1590,7 +1590,7 @@ fn a_repeated_signed_header_is_judged_over_all_its_values() {
 
     assert_eq!(
         run(&lines_for("a,b"), None, Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.to_string())
+        Judgement::Identity(AKID.into())
     );
 
     assert_eq!(
@@ -1850,7 +1850,7 @@ fn a_requests_debug_names_its_lines_but_prints_no_value() {
 }
 
 /// The info lines `judge` logs over `lines` at `now`, and its judgement.
-fn logged_judging(lines: &[(String, String)], now: u64) -> (Judgement, String) {
+fn logged_judging(lines: &[(String, String)], now: u64) -> (Judgement<'static>, String) {
     let req = Request {
         method: b"POST",
         path: PATH.as_bytes(),
@@ -1864,8 +1864,9 @@ fn logged_judging(lines: &[(String, String)], now: u64) -> (Judgement, String) {
         authority: b"",
     };
     let cap = crate::diagnostics::Log::new(tracing::Level::DEBUG);
-    let judged =
-        tracing::subscriber::with_default(cap.subscriber(), || judge(&req, &mut Fake::default()));
+    let judged = tracing::subscriber::with_default(cap.subscriber(), || {
+        judge(&req, &mut Fake::default()).into_static()
+    });
     (judged, cap.messages().join("\n"))
 }
 
@@ -2064,7 +2065,7 @@ fn a_parsed_authorization_debug_withholds_the_signature() {
 
 #[test]
 fn a_logged_access_key_id_is_escaped_and_capped() {
-    assert_eq!(shown_id(&"A".repeat(129)), "A".repeat(128));
+    assert_eq!(shown_id(&"A".repeat(129)).to_string(), "A".repeat(128));
     let akid = format!("AKID\t\"x\"{}", "A".repeat(300));
     let s = sign(SECRET, &akid, None, b"", None);
     let (judged, logged) = logged_judging(&s.lines, NOW);
@@ -2085,7 +2086,7 @@ fn a_logged_access_key_id_is_escaped_and_capped() {
 
 #[test]
 fn a_non_s3_request_is_judged_over_its_normalized_path() {
-    let admitted = Judgement::Identity(AKID.to_string());
+    let admitted = Judgement::Identity(AKID.into());
     for (wire, canonical) in [
         ("//example//", "/example/"),
         ("/example/..", "/"),
@@ -2238,7 +2239,7 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
 /// name merely opening with `s3` over its path encoded twice.
 #[test]
 fn every_s3_signing_name_is_judged_over_its_path_encoded_once() {
-    let admitted = Judgement::Identity(AKID.to_string());
+    let admitted = Judgement::Identity(AKID.into());
     for service in ["s3", "s3-outposts", "s3-object-lambda", "s3express"] {
         assert_eq!(
             judge_path(service, "/bucket//./key%3A1", "/bucket//./key%3A1"),

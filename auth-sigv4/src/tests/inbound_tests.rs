@@ -2222,12 +2222,12 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
     ];
     // Lines the list does not name: each is a miss, the worst case for a linear scan.
     lines.extend((0..100_000).map(|i| (format!("x-other-{i}"), "v".to_string())));
-    let started = std::time::Instant::now();
+    let started = clock_start();
     assert_eq!(
         run(&lines, None, Some(b""), &mut Fake::default()),
         Judgement::Reject
     );
-    let took = started.elapsed();
+    let took = clock_since(started);
     assert!(
         took < std::time::Duration::from_secs(10),
         "the prefilter took {took:?}"
@@ -2305,9 +2305,9 @@ fn many_signed_headers_are_selected_in_near_linear_time() {
         payload_hash: &payload_hash,
         amzdate,
     };
-    let started = std::time::Instant::now();
+    let started = clock_start();
     assert_eq!(verify_inbound_sigv4(&parsed, &req, secret, now), Ok(()));
-    let elapsed = started.elapsed();
+    let elapsed = clock_since(started);
     assert!(
         elapsed < std::time::Duration::from_secs(5),
         "selecting {N} signed headers took {elapsed:?}"
@@ -2394,4 +2394,14 @@ fn parse_amz_date_refuses_every_non_digit_field() {
     }
     assert_eq!(parse_amz_date("99991231T235959Z"), Some(253_402_300_799));
     assert_eq!(parse_amz_date("19700101T000001Z"), Some(1));
+}
+
+/// The start of a timed stretch: the one clock read of this fn.
+fn clock_start() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+/// How long a stretch begun at `started` has run: the one clock read of this fn.
+fn clock_since(started: std::time::Instant) -> std::time::Duration {
+    started.elapsed()
 }

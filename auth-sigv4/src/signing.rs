@@ -24,7 +24,6 @@ use busbar_contract::abi::sdk::chip::{Refused, SealedValue};
 use busbar_contract::abi::sdk::cred::{Cred, Parts};
 use busbar_contract::header::is_legal_header_value;
 use smallvec::SmallVec;
-use zeroize::Zeroizing;
 
 use crate::inbound::{AUTHORIZATION, X_AMZ_CONTENT_SHA256, X_AMZ_DATE, X_AMZ_SECURITY_TOKEN};
 use crate::recipe::{self, Aws4Request, Secret, Token};

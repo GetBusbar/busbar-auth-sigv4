@@ -2364,3 +2364,33 @@ fn a_non_ascii_signed_header_name_is_refused() {
         Err(VerifyError::SignedHeadersMismatch)
     );
 }
+
+/// DEPENDENCY-LADDER S17: `x-amz-date` is exactly sixteen ASCII bytes, `YYYYMMDD` `T` `HHMMSS`
+/// `Z`, every date and time field plain digits: no sign, no space, no second 60, no hour 24, and
+/// nothing before the epoch.
+#[test]
+fn parse_amz_date_refuses_every_non_digit_field() {
+    for bad in [
+        "+0240101T000000Z",
+        "-0240101T000000Z",
+        " 0240101T000000Z",
+        "2024010 T000000Z",
+        "20240101T+00000Z",
+        "20240101T00000 Z",
+        "20240101T240000Z",
+        "20240101T236000Z",
+        "20240101T235960Z",
+        "20240100T000000Z",
+        "20240001T000000Z",
+        "19691231T235959Z",
+        "00000101T000000Z",
+        "20240101t000000Z",
+        "20240101T000000z",
+        "20240101T000000Z ",
+        "2024\u{e9}101T00000Z",
+    ] {
+        assert_eq!(parse_amz_date(bad), None, "{bad:?}");
+    }
+    assert_eq!(parse_amz_date("99991231T235959Z"), Some(253_402_300_799));
+    assert_eq!(parse_amz_date("19700101T000001Z"), Some(1));
+}

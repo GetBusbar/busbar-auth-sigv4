@@ -32,7 +32,6 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use smallvec::SmallVec;
-use zeroize::Zeroizing;
 
 use crate::recipe::{self, Aws4Request};
 use crate::text::Page;
@@ -488,7 +487,7 @@ pub trait SecretBytes {
     fn bytes(&self) -> &[u8];
 }
 
-impl SecretBytes for Zeroizing<Vec<u8>> {
+impl SecretBytes for busbar_contract::secure::SecureVec {
     fn bytes(&self) -> &[u8] {
         self
     }
@@ -501,7 +500,7 @@ impl SecretBytes for busbar_contract::abi::sdk::services::CredentialSecret {
 }
 
 /// What the host's `records.secret` answered for one credential.
-pub enum Read<S: SecretBytes = Zeroizing<Vec<u8>>> {
+pub enum Read<S: SecretBytes = busbar_contract::secure::SecureVec> {
     /// The secret (wiped on drop), and whether the credential is live. For an id the host does not
     /// hold, an empty secret, not live.
     Secret {

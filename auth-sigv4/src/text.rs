@@ -10,7 +10,6 @@ use std::fmt;
 use std::ops::Deref;
 
 use smallvec::{Array, SmallVec};
-use zeroize::Zeroize;
 
 /// Text with `A`'s bytes held inline; always valid UTF-8.
 pub(crate) struct Text<A: Array<Item = u8>> {
@@ -127,7 +126,11 @@ impl<A: Array<Item = u8>> Clone for Text<A> {
 
 impl<A: Array<Item = u8>> Drop for Text<A> {
     fn drop(&mut self) {
-        self.bytes.as_mut_slice().zeroize();
+        // Wipe the text before its storage is released; `black_box` keeps the stores from being
+        // elided as dead (the fleet bans `Zeroize::zeroize`; core offers no public slice wipe yet).
+        let bytes = self.bytes.as_mut_slice();
+        bytes.fill(0);
+        std::hint::black_box(bytes);
     }
 }
 

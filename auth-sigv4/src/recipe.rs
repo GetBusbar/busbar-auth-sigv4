@@ -12,15 +12,13 @@
 //! context instead (the same bytes, so the same digest), with no intermediate copy. The day key,
 //! the string-to-sign's HMAC and the signature stay in the SDK's sealed values on every path.
 
-use busbar_contract::abi::sdk::chip::{CredentialPart as Part, Digest, Refused, SealedValue};
-use busbar_contract::abi::sdk::cred::Cred;
-use smallvec::SmallVec;
 #[cfg(test)]
-use zeroize::Zeroizing;
-
 use crate::inbound::X_AMZ_SECURITY_TOKEN;
 use crate::sigv4::{SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
 use crate::text::{Page, Wide};
+use busbar_contract::abi::sdk::chip::{CredentialPart as Part, Digest, Refused, SealedValue};
+use busbar_contract::abi::sdk::cred::Cred;
+use smallvec::SmallVec;
 
 /// The request a signature covers. `headers` are (name, value) pairs in any order; names are
 /// case-insensitive and values are normalized here, so a caller lends what it was sent.

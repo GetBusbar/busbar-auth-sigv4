@@ -902,7 +902,7 @@ struct Fake {
 }
 
 impl SecretSource for Fake {
-    type Secret = Zeroizing<Vec<u8>>;
+    type Secret = busbar_contract::secure::SecureVec;
 
     fn read(&mut self, kind: &str, id: &str) -> Read {
         self.reads.push((kind.to_string(), id.to_string()));
@@ -920,7 +920,7 @@ impl SecretSource for Fake {
             _ => (Vec::new(), false),
         };
         Read::Secret {
-            secret: Zeroizing::new(secret),
+            secret: busbar_contract::secure::SecureVec::from(secret),
             live,
         }
     }

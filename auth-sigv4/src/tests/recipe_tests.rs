@@ -175,7 +175,8 @@ fn both_custody_paths_build_the_oracle_string_to_sign() {
                 let mut r = request(headers);
                 r.canonical_query = query;
                 let mut signed_headers = Page::new();
-                let text = string_to_sign(&r, token, &mut signed_headers).expect("builds");
+                let text =
+                    string_to_sign(&r, token.map(Token::Own), &mut signed_headers).expect("builds");
                 let signed = signed_headers.to_string();
                 let (oracle, oracle_signed) = oracle_string_to_sign(&r, token);
                 let label = format!("{headers:?} {query:?} {}", token.is_some());

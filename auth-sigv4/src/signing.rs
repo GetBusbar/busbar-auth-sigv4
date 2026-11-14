@@ -186,10 +186,7 @@ impl<'a> CredentialView<'a> {
 
 /// `findings` as the list `SigningCredential::parse` answers.
 fn findings_list(findings: Findings) -> Vec<&'static str> {
-    // busbar:expect(bp::fresh_buffer, reason = "error: only a refused credential builds its finding list")
-    let mut list = Vec::with_capacity(3);
-    list.extend(findings.iter());
-    list
+    findings.iter().collect()
 }
 
 /// A credential split for signing: the secret and the session token are each held redacted

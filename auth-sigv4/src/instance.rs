@@ -60,16 +60,15 @@ pub(crate) enum Signed {
 /// The reason a caller's credential cannot sign: one `caller credential: <finding>` per finding, joined
 /// by `; `.
 fn caller_refusal(findings: Findings) -> String {
-    // busbar:expect(bp::fresh_buffer, reason = "error: only a refused caller credential builds its reason")
-    let mut reason = String::new();
+    let mut pieces: SmallVec<[&str; 6]> = SmallVec::new();
     for (i, finding) in findings.iter().enumerate() {
         if i > 0 {
-            reason.push_str("; ");
+            pieces.push("; ");
         }
-        reason.push_str("caller credential: ");
-        reason.push_str(finding);
+        pieces.push("caller credential: ");
+        pieces.push(finding);
     }
-    reason
+    pieces.concat()
 }
 
 /// One plugin instance: the `VerifyPlugin` and `OutboundPlugin` the door kit serves.

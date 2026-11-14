@@ -5,13 +5,15 @@
 //! use this plugin's recipes over the SDK's sealed primitives. Test fixtures (`tests/fixtures.rs`) read signatures
 //! only through its dev-only wire sink.
 
-use percent_encoding::{
-    percent_decode, percent_encode, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC,
-};
+use std::fmt::Write as _;
+
+use percent_encoding::percent_decode;
 use ring::digest;
+use smallvec::SmallVec;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
-use zeroize::Zeroizing;
+
+use crate::text::{Page, Stamp};
 
 /// The seconds in a day: the one constant the date arithmetic and the day-key schedule share.
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
@@ -47,25 +49,27 @@ pub(crate) fn sha256_hex64(data: &[u8]) -> Hex64 {
     Hex64(out)
 }
 
-/// The SigV4 unreserved set's complement for a query component: every byte but
-/// `A-Z a-z 0-9 - _ . ~` is `%XX` (uppercase hex).
-const QUERY_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
-/// [`QUERY_SET`] with `/` kept: a path's separators stay as they are.
-const PATH_SET: &AsciiSet = &QUERY_SET.remove(b'/');
-
 /// `x-amz-date`'s basic ISO-8601 UTC form, `YYYYMMDDTHHMMSSZ`, as the inbound check parses it.
 pub(crate) const AMZ_DATE: &[BorrowedFormatItem<'static>] =
     format_description!("[year][month][day]T[hour][minute][second]Z");
 
-/// Append `b` URI-encoded per SigV4: a byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), or `/`
-/// when `keep_slash`, as itself; every other byte as `%XX` (uppercase hex).
-fn push_encoded(out: &mut String, b: u8, keep_slash: bool) {
-    let set = if keep_slash { PATH_SET } else { QUERY_SET };
-    out.extend(percent_encode(&[b], set));
+/// A byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), which SigV4 keeps literal.
+fn unreserved(b: u8) -> bool {
+    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~')
+}
+
+/// `b` URI-encoded per SigV4, as the bytes and how many of them count: a byte of the unreserved
+/// set (or `/` when `keep_slash`) as itself, every other byte as `%XX` (uppercase hex).
+fn encoded(b: u8, keep_slash: bool) -> ([u8; 3], usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    if unreserved(b) || (keep_slash && b == b'/') {
+        ([b, 0, 0], 1)
+    } else {
+        (
+            [b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 0x0f)]],
+            3,
+        )
+    }
 }
 
 /// Append `b` URI-encoded per SigV4: a byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), or `/`
@@ -73,18 +77,17 @@ fn push_encoded(out: &mut String, b: u8, keep_slash: bool) {
 fn push_encoded(out: &mut Page, b: u8, keep_slash: bool) {
     let (bytes, len) = encoded(b, keep_slash);
     for &byte in &bytes[..len] {
-        out.push(byte as char);
+        out.push(char::from(byte));
     }
 }
 
 /// Append SigV4 URI-encoded `path`: every byte outside the unreserved set (`A-Z a-z 0-9 - _ . ~`)
 /// and `/` becomes `%XX` (uppercase hex). The inbound check derives the canonical URI with it
 /// over the received path.
-#[cfg(test)]
-pub fn uri_encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    out.extend(utf8_percent_encode(path, PATH_SET));
-    out
+fn push_uri_encoded_path(out: &mut Page, path: &str) {
+    for &b in path.as_bytes() {
+        push_encoded(out, b, true);
+    }
 }
 
 /// The S3 signing names whose canonical URI is the path encoded once, never normalized: the ones
@@ -127,7 +130,7 @@ fn push_normalized_encoded_path(out: &mut Page, path: &str) {
             }
             s => {
                 out.push('/');
-                out.extend(utf8_percent_encode(s, PATH_SET));
+                push_uri_encoded_path(out, s);
             }
         }
     }
@@ -197,7 +200,7 @@ fn canonical_query_bytes(raw: &str) -> impl Iterator<Item = u8> + '_ {
 /// Append one query name or value in canonical form ([`canonical_query_bytes`]).
 fn push_canonical_query_component(out: &mut Page, raw: &str) {
     for byte in canonical_query_bytes(raw) {
-        out.push(byte as char);
+        out.push(char::from(byte));
     }
 }
 
@@ -263,6 +266,44 @@ pub(crate) fn amz_stamps(epoch_secs: u64) -> (Stamp, Stamp) {
     let _ = write!(datestamp, "{year:04}{month:02}{day:02}");
     let _ = write!(amzdate, "{year:04}{month:02}{day:02}T{h:02}{mi:02}{s:02}Z");
     (amzdate, datestamp)
+}
+
+/// [`push_normalized_encoded_path`] over a fresh buffer, as text: the one-pass form the signer runs.
+#[cfg(test)]
+fn normalize_and_encode(path: &str) -> String {
+    let mut out = Page::new();
+    push_normalized_encoded_path(&mut out, path);
+    out.to_string()
+}
+
+/// `path` normalized as AWS normalizes a non-S3 canonical URI (the oracle [`normalize_and_encode`]
+/// is pinned against): empty and `.` segments dropped (so
+/// `//` collapses), each `..` removing the segment before it (never above the root), the result
+/// rooted at `/` and keeping a trailing `/` when the path ends in one (or in `.` / `..`). An empty
+/// path is `/`.
+#[cfg(test)]
+fn normalize_path(path: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                kept.pop();
+            }
+            s => kept.push(s),
+        }
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    let trailing = path.contains('/') && matches!(last, "" | "." | "..");
+    let mut out = String::with_capacity(path.len() + 1);
+    for s in &kept {
+        out.push('/');
+        out.push_str(s);
+    }
+    if out.is_empty() || trailing {
+        out.push('/');
+    }
+    out
 }
 
 /// [`push_uri_encoded_path`] over a fresh buffer, as text.

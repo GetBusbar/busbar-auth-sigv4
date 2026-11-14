@@ -12,8 +12,6 @@
 //! context instead (the same bytes, so the same digest), with no intermediate copy. The day key,
 //! the string-to-sign's HMAC and the signature stay in the SDK's sealed values on every path.
 
-use std::borrow::Cow;
-
 use busbar_contract::abi::sdk::chip::{CredentialPart as Part, Digest, Refused, SealedValue};
 use busbar_contract::abi::sdk::cred::Cred;
 use smallvec::SmallVec;
@@ -180,10 +178,11 @@ fn string_to_sign<H: AsRef<str>>(
     for line in &lines {
         let name = &name_bytes[line.name.0..line.name.1];
         if previous == Some(name) {
-            out.public(b",");
+            canonical.push(Part::Public(b","));
         } else {
             if previous.is_some() {
-                out.public(b"\n");
+                canonical.push(Part::Public(b"\n"));
+                signed_headers.push(';');
             }
             canonical.push(Part::Public(name));
             canonical.push(Part::Public(b":"));
@@ -197,7 +196,7 @@ fn string_to_sign<H: AsRef<str>>(
         previous = Some(name);
     }
     if previous.is_some() {
-        out.public(b"\n");
+        canonical.push(Part::Public(b"\n"));
     }
     let canonical_headers = SealedValue::compose(&canonical);
     let request = SealedValue::compose(&[

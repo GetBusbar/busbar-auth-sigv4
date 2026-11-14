@@ -121,7 +121,7 @@ pub(crate) fn sign_v4_with_key(
 }
 
 /// The fields a binding signed, each value as the text the host would write.
-pub(crate) fn plain<'a>(fields: impl IntoIterator<Item = Field<'a>>) -> Vec<(String, String)> {
+pub(crate) fn plain(fields: impl IntoIterator<Item = Field>) -> Vec<(String, String)> {
     fields
         .into_iter()
         .map(|(name, value)| {

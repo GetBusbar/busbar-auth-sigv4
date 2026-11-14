@@ -39,7 +39,7 @@ use crate::text::Page;
 use busbar_contract::constant_time_eq;
 
 use crate::sigv4::{
-    canonical_query, canonical_uri, AMZ_DATE, SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
+    push_canonical_query, push_canonical_uri, AMZ_DATE, SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
 };
 use time::PrimitiveDateTime;
 

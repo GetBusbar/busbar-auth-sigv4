@@ -624,15 +624,15 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
     // Borrowed from the request: every name match below is ASCII case-insensitive.
     // The client-supplied list is parsed ONCE (sorted, so each query is a binary search): scanning
     // it per request line would cost lines x names on a request that is rejected anyway.
-    let mut signed_names: SmallVec<[&str; 16]> = SmallVec::new();
-    signed_names.extend(
-        parsed
-            .signed_headers
-            .split(';')
-            .map(str::trim)
-            .filter(|h| !h.is_empty()),
-    );
-    signed_names.sort_unstable_by(|a, b| cmp_ascii_ci(a, b));
+    let mut signed_names: Vec<Cow<'_, str>> = parsed
+        .signed_headers
+        .split(';')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(ascii_lowercase)
+        .collect();
+    signed_names.sort();
+    signed_names.dedup();
     let signed = |name: &str| {
         signed_names
             .binary_search_by(|h| cmp_ascii_ci(h, name))

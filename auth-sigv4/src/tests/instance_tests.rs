@@ -216,7 +216,7 @@ fn passthrough_on_a_keyed_handle_signs_with_each_callers_own_credential() {
     assert_eq!(authorization_of(signed_as(&s, handle, MODE_OWN, "")), own);
 }
 
-/// Owner-signed 2026-10-30 (OWNER-QUEUE.md): "sigv4 with no credential is a passthrough-only
+/// Owner-signed 2026-10-30 (owner sign-off queue): "sigv4 with no credential is a passthrough-only
 /// binding and is allowed; a malformed credential is still refused at open." So `open_outbound`
 /// with NO credential answers a READY handle; own-mode `fields` on it FAILS with the reason (was:
 /// READY with no field); passthrough with a good caller credential signs; and a malformed own

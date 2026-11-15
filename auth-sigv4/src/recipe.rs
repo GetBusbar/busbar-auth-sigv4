@@ -12,7 +12,6 @@
 //! context instead (the same bytes, so the same digest), with no intermediate copy. The day key,
 //! the string-to-sign's HMAC and the signature stay in the SDK's sealed values on every path.
 
-#[cfg(test)]
 use crate::inbound::X_AMZ_SECURITY_TOKEN;
 use crate::sigv4::{SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
 use crate::text::{Page, Wide};

@@ -264,7 +264,7 @@ dependencies = [
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=8f1975982793028be815b593614af25b70a030e4#8f1975982793028be815b593614af25b70a030e4"
+source = "git+https://github.com/GetBusbar/busbar?rev=e702d4a49cb37ab735858c10a46ff45ef3084e93#e702d4a49cb37ab735858c10a46ff45ef3084e93"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -298,7 +298,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=8f1975982793028be815b593614af25b70a030e4#8f1975982793028be815b593614af25b70a030e4"
+source = "git+https://github.com/GetBusbar/busbar?rev=e702d4a49cb37ab735858c10a46ff45ef3084e93#e702d4a49cb37ab735858c10a46ff45ef3084e93"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -311,7 +311,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto-backend"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?branch=dev#8f1975982793028be815b593614af25b70a030e4"
+source = "git+https://github.com/GetBusbar/busbar?branch=dev#e702d4a49cb37ab735858c10a46ff45ef3084e93"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -326,7 +326,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=8f1975982793028be815b593614af25b70a030e4#8f1975982793028be815b593614af25b70a030e4"
+source = "git+https://github.com/GetBusbar/busbar?rev=e702d4a49cb37ab735858c10a46ff45ef3084e93#e702d4a49cb37ab735858c10a46ff45ef3084e93"
 dependencies = [
  "arc-swap",
  "busbar-contract",
@@ -1489,7 +1489,7 @@ version = "2.1.1"
 source = "git+https://github.com/MattJackson/serde-saphyr?rev=61b12ca45482dbecb3b8461ead62ae05d3777493#61b12ca45482dbecb3b8461ead62ae05d3777493"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

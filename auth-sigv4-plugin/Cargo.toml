@@ -22,6 +22,8 @@ busbar-auth-sigv4 = { path = "../auth-sigv4" }
 busbar-contract = { workspace = true }
 
 [dev-dependencies]
+# The unported raw-ABI tests (verify_door, outbound_clock, conformance_unported) still load through the loader.
+busbar-plugin-loader = { workspace = true, features = ["test-support"] }
 # The one busbar test dependency (SDK-SAFE-TEST-HOST): the linked door and the cdylib are loaded and
 # driven through it, and its R131 scan is `tests/abi_scan.rs`.
 busbar-plugin-test = { workspace = true }

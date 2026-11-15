@@ -92,7 +92,7 @@ fn a_fields_call_without_an_authority_fails_with_its_reason() {
             pending.leak_loans();
             panic!("fields answered SHORT with room for the whole answer");
         }
-    }
+    };
 }
 
 #[test]

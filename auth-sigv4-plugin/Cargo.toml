@@ -22,12 +22,14 @@ busbar-auth-sigv4 = { path = "../auth-sigv4" }
 busbar-contract = { workspace = true }
 
 [dev-dependencies]
-# The existing dev-only retirement barrier proves ticket cleanup before measuring counts.
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
+# The one busbar test dependency (SDK-SAFE-TEST-HOST): the linked door and the cdylib are loaded and
+# driven through it, and its R131 scan is `tests/abi_scan.rs`.
 busbar-plugin-test = { workspace = true }
 # The binary-level both-ways suite (`tests/sigv4_both_ways.rs`, moved from busbar's root): it
 # recomputes the SigV4 signatures it sends and receives (sha2, hex) and reads the admin API's JSON.
 hex = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# `test_caller_binding()`, the host's sealed caller fixture, which the facade does not re-export yet
+# (handoff row "facade: caller binding"): the one busbar dev-dependency besides the facade.
 busbar-contract = { workspace = true, features = ["test-seal"] }

@@ -24,6 +24,7 @@ busbar-contract = { workspace = true }
 [dev-dependencies]
 # The existing dev-only retirement barrier proves ticket cleanup before measuring counts.
 busbar-plugin-loader = { workspace = true, features = ["test-support"] }
+busbar-plugin-test = { workspace = true }
 # The binary-level both-ways suite (`tests/sigv4_both_ways.rs`, moved from busbar's root): it
 # recomputes the SigV4 signatures it sends and receives (sha2, hex) and reads the admin API's JSON.
 hex = { workspace = true }

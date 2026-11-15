@@ -241,7 +241,6 @@ version = "1.6.0"
 dependencies = [
  "busbar-auth-sigv4",
  "busbar-contract",
- "busbar-plugin-loader",
  "busbar-plugin-test",
  "hex",
  "serde_json",

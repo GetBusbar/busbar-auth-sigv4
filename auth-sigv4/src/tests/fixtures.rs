@@ -1,51 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Test-only fixture helpers: the SDK's HMAC, the owner's day-key and signature recipes,
-//! and a reader of the fields a binding signs through the SDK's dev-only wire sink.
+//! Test-only fixture helpers: HMAC, the owner's day-key and signature recipes over the reference
+//! crypto (`ring`), and a reader of the fields a signature sets.
 
-use busbar_contract::abi::sdk::chip::SealedValue;
-use busbar_contract::abi::sdk::cred::{Cred, Parts, SealedWrite};
-
+use crate::crypto::reference::Reference;
+use crate::crypto::{Env, Key32};
 use crate::recipe::{self, Aws4Request};
-use crate::signing::{Field, FieldValue};
+use crate::signing::Field;
 
-/// HMAC-SHA256 of `data` under `key`: the contract SDK's ONE wiped HMAC.
-pub(crate) fn hmac(key: &[u8], data: &[u8]) -> busbar_contract::secure::SecureArray<32> {
-    busbar_contract::abi::sdk::hmac::hmac_sha256(key, data)
+/// HMAC-SHA256 of `data` under `key`.
+pub(crate) fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    *Reference
+        .hmac_sha256(key, data)
+        .expect("the reference signs")
+        .as_bytes()
 }
 
-/// The test fixture's day key, derived by the owner recipe over sealed SDK primitives.
-pub(crate) fn signing_key(
-    secret: &str,
-    datestamp: &str,
-    region: &str,
-    service: &str,
-) -> SealedValue {
-    recipe::day_key(
-        &Cred::captured(busbar_contract::secure::SecureVec::from(secret.as_bytes())),
-        datestamp,
-        region,
-        service,
-    )
-}
-
-/// Every byte a sealed SDK value writes, read through the dev-only wire sink.
-fn unseal(parts: Parts) -> Vec<u8> {
-    let mut wire = SealedWrite::new(parts);
-    let mut bytes = Vec::new();
-    let answer =
-        busbar_contract::abi::sdk::test_support::chip::drive_sealed::<()>(&mut wire, |part| {
-            bytes.extend_from_slice(part);
-            std::task::Poll::Ready(Ok(part.len()))
-        });
-    assert!(answer.is_ready());
-    bytes
-}
-
-/// Every byte of a sealed SDK value, read through the dev-only wire sink.
-pub(crate) fn unseal_value(value: &SealedValue) -> Vec<u8> {
-    unseal(Parts::new().sealed(value.field()))
+/// The test fixture's day key, derived by the owner recipe over the reference crypto.
+pub(crate) fn signing_key(secret: &str, datestamp: &str, region: &str, service: &str) -> Key32 {
+    recipe::derive_day_key(&Reference, secret.as_bytes(), datestamp, region, service)
+        .expect("the reference derives")
 }
 
 /// Compute the SigV4 signature hex + the `SignedHeaders` string through the owner recipe
@@ -82,10 +57,10 @@ pub(crate) fn sign_v4<H: AsRef<str>>(
     )
 }
 
-/// Read a sealed signature under a pre-derived day `key` for fixture comparisons.
+/// Sign under a pre-derived day `key` for fixture comparisons.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sign_v4_with_key(
-    key: &SealedValue,
+    key: &Key32,
     region: &str,
     service: &str,
     method: &str,
@@ -97,6 +72,7 @@ pub(crate) fn sign_v4_with_key(
     datestamp: &str,
 ) -> (String, String) {
     let signed = recipe::sign(
+        &Reference,
         key,
         &Aws4Request {
             region,
@@ -112,25 +88,18 @@ pub(crate) fn sign_v4_with_key(
         None,
     )
     .expect("the fixture signs");
-    let bytes = unseal(Parts::new().sealed(signed.signature.field()));
-    (
-        String::from_utf8(bytes).expect("hex signature"),
-        signed.signed_headers,
-    )
+    (signed.signature, signed.signed_headers)
 }
 
-/// The fields a binding signed, each value as the text the host would write.
+/// The fields a signature set, each value as text.
 pub(crate) fn plain(fields: impl IntoIterator<Item = Field>) -> Vec<(String, String)> {
     fields
         .into_iter()
         .map(|(name, value)| {
-            let text = match value {
-                FieldValue::Public(value) => value.to_string(),
-                FieldValue::Sealed(parts) => {
-                    String::from_utf8(unseal(parts)).expect("a signed field is text")
-                }
-            };
-            (name.to_string(), text)
+            (
+                name.to_string(),
+                String::from_utf8(value.0.clone()).expect("a signed field is text"),
+            )
         })
         .collect()
 }

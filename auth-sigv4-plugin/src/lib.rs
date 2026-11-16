@@ -1,36 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `sigv4` auth as a droppable busbar plugin: the `cdylib` a signed tarball carries
-//! (`kind: auth`, key `sigv4`). The logic crate exposes only its registration entry, and its door
-//! (`busbar_auth_sigv4::door`) is exported as this image's ONE symbol, `busbar_plugin_door`
-//! (`export_door!`), so the library carries exactly the door a busbar build links.
-//!
-//! This crate is `deny(unsafe_code)`: the export macro's `#[unsafe(no_mangle)]` is the one reviewed
-//! `unsafe` here, written as an explicit `unsafe` attribute, which the lint accepts; no other
-//! `unsafe` exists here.
+//! The `sigv4` auth as a droppable `kind: auth` plugin: the logic crate exposes only its `PLUGIN`
+//! header, exported here as this image's ONE symbol, `busbar_plugin` (`export!`, whose one
+//! `#[unsafe(no_mangle)]` attribute is the only `unsafe` token a plugin crate carries, so this
+//! crate cannot `forbid(unsafe_code)`). The logic crate holds no `unsafe` and exports nothing, so
+//! a build that links it carries no symbol.
 
-#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
-pub use busbar_auth_sigv4::{door, MACRO_DOOR};
-
-/// The exported door: the macro's `#[unsafe(no_mangle)]` symbol.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod exported {
-    busbar_contract::export_door!(busbar_auth_sigv4::door);
-}
+busbar_plugin_abi::export!(busbar_auth_sigv4::PLUGIN);

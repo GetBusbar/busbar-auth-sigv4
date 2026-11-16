@@ -1,51 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `open_outbound`'s body for `sigv4`: bind the style to its credential and settings
-//! ([`open_binding`]). Never touches the network. The per-request presentation, both credential
-//! modes, is [`crate::signing::SigV4Binding::sign`] through the door kit's `fields`
-//! (`crate::instance::SigV4::sign`).
+//! The `sigv4` style's settings: judge `{service, region, region_unread}` ([`params`]). Never
+//! touches the network, and never reads a credential: the credential is a secret handle the
+//! instance keeps, read through custody on each call (`instance`).
 //!
 //! The settings schema: `{service, region}`, each trimmed and 1 to 64 of `[a-z0-9-]` (refused at
 //! open otherwise, `settings.<key>: <reason>`). The content type a signature covers is the one
-//! the request is sent with (the style declares `STYLE_NEEDS_HEADERS` and signs the sent value),
-//! never a setting. `region_unread` is the kernel's warning for a region it defaulted at seal,
-//! logged with each signature. The keys core forwards from its shared provider schema (`token_url`,
-//! `token_uri`, `scope`, `subject`) are ignored with one WARN each at the bind. Any other key is
-//! refused by name (``settings: unknown key `<k>` ``), never ignored.
+//! the request is sent with, never a setting. `region_unread` is core's warning for a region it
+//! defaulted, logged with each signature. The keys core forwards from its shared provider schema
+//! (`token_url`, `token_uri`, `scope`, `subject`) mean nothing to this style: `migrate` drops them
+//! with one report line each, and any other key is refused by name (``settings: unknown key
+//! `<k>` ``), never ignored.
 //!
-//! The credential: `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`, checked here,
-//! at open (`SigningCredential::parse`): one that is not UTF-8, has no `:`, has an empty access
-//! key id or secret, an access key id or session token no header value may carry, or an empty
-//! session token, is refused — never bound to sign nothing. No credential at all opens: the
-//! contract defines that as a passthrough-only binding, which signs only with a caller's
-//! credential (own-mode `fields` on it FAILS, never sends the request unsigned).
-//!
-//! The refusals: a binding that cannot open answers FAILED with one
-//! line per finding, each `credential: <text>` or `settings: <text>`. The kernel composes the
-//! sentence — `provider '<p>' <style> credential (from <src>) is invalid: <text>`, or
-//! `provider '<p>' <text>`. No line ever carries the credential's bytes.
+//! The refusals: a config that cannot open answers REFUSED R_CONFIG with one line per finding,
+//! each `settings: <text>` or `settings.<key>: <reason>`. No line ever carries a credential's bytes.
 
-use busbar_contract::abi::sdk::auth_kit::json_error;
-use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
-use crate::signing::{SigV4Binding, SigV4Params, SigningCredential};
+use sonic_rs::{JsonValueTrait, Value};
 
-/// The log target the bind's lines have always carried (this code was the `style` module).
-const LOG_TARGET: &str = "busbar_auth_sigv4::style";
+use crate::signing::SigV4Params;
 
 /// AWS Signature Version 4.
 pub const SIGV4: &str = "sigv4";
 
-/// One finding that refuses a binding.
+/// The settings object of a config: key to JSON value.
+pub(crate) type Bag = BTreeMap<String, Value>;
+
+/// One finding that refuses a config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The credential is invalid: the kernel wraps it in `<style> credential (from <src>) is
-    /// invalid:`.
-    Credential(String),
-    /// The settings are: the kernel prefixes `provider '<p>' `.
+    /// The settings are: core prefixes `provider '<p>' `.
     Settings(String),
-    /// One setting is: `settings.<key>: <reason>`, the contract's instance-relative form (S2).
+    /// One setting is: `settings.<key>: <reason>`, the contract's instance-relative form.
     Setting {
         /// The setting's key.
         key: &'static str,
@@ -55,10 +43,9 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The line `open_outbound` answers.
+    /// The line a refused config answers.
     pub fn line(&self) -> String {
         match self {
-            Refusal::Credential(t) => format!("credential: {t}"),
             Refusal::Settings(t) => format!("settings: {t}"),
             Refusal::Setting { key, reason } => format!("settings.{key}: {reason}"),
         }
@@ -70,7 +57,7 @@ const SERVICE_SHAPE: &str = "not an AWS service name (1 to 64 of a-z, 0-9 and -)
 /// Why a `region` setting is refused.
 const REGION_SHAPE: &str = "not an AWS region (1 to 64 of a-z, 0-9 and -)";
 /// Why an absent (missing, null or blank) `service` or `region` is refused: one reason for both
-/// paths, [`scope_findings`] (blank) and [`sigv4_params`] (missing or null).
+/// paths, [`scope_findings`] (blank) and [`params`] (missing or null).
 const REQUIRED: &str = "required for sigv4 signing";
 
 /// Whether `s` (already trimmed) has the shape of an AWS service name or region: 1 to 64 of
@@ -84,94 +71,83 @@ fn scope_shaped(s: &str) -> bool {
 
 /// The scope settings, `service` and `region`, wherever they are present in `m`: each a string,
 /// trimmed, of [`scope_shaped`]'s shape. One refusal per setting that is not (a non-string one
-/// keeps its `expected a string` refusal). The plugin-level settings (`validate`, `open`, `refresh`) and the
-/// bind check them alike.
-pub(crate) fn scope_findings(m: &Map<String, Value>) -> Vec<Refusal> {
+/// keeps its `expected a string` refusal).
+pub(crate) fn scope_findings(m: &Bag) -> Vec<Refusal> {
     let mut findings = Vec::new();
     for (key, shape) in [("service", SERVICE_SHAPE), ("region", REGION_SHAPE)] {
         match text(m, key) {
             Err(r) => findings.push(r),
             Ok(Some(v)) if !scope_shaped(v.trim()) => {
-                findings.push(Refusal::Setting { key, reason: shape })
+                findings.push(Refusal::Setting { key, reason: shape });
             }
-            Ok(None) if matches!(m.get(key), Some(Value::String(_))) => {
-                findings.push(Refusal::Setting {
-                    key,
-                    reason: REQUIRED,
-                })
-            }
+            Ok(None) if is_string(m, key) => findings.push(Refusal::Setting {
+                key,
+                reason: REQUIRED,
+            }),
             Ok(_) => {}
         }
     }
     findings
 }
 
-/// The settings object (`{}` when absent).
-fn object(settings: Option<&[u8]>) -> Result<Map<String, Value>, Refusal> {
-    let Some(bytes) = settings.filter(|b| !b.is_empty()) else {
-        return Ok(Map::new());
-    };
-    match serde_json::from_slice::<Value>(bytes) {
-        Ok(Value::Object(m)) => Ok(m),
-        Ok(_) => Err(Refusal::Settings(
-            "outbound auth settings must be a JSON object".to_string(),
-        )),
-        Err(e) => Err(Refusal::Settings(json_error(
-            "outbound auth settings are not JSON",
-        )(e))),
-    }
+/// Whether `m` holds `key` as a JSON string (blank or not).
+fn is_string(m: &Bag, key: &str) -> bool {
+    m.get(key).is_some_and(|v| v.as_str().is_some())
 }
 
 /// A non-blank string setting.
-fn text(m: &Map<String, Value>, key: &'static str) -> Result<Option<String>, Refusal> {
+fn text(m: &Bag, key: &'static str) -> Result<Option<String>, Refusal> {
     match m.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-        Some(Value::String(_)) => Ok(None),
-        Some(_) => Err(Refusal::Setting {
-            key,
-            reason: "expected a string",
-        }),
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().is_empty() => Ok(Some(s.to_string())),
+            Some(_) => Ok(None),
+            None => Err(Refusal::Setting {
+                key,
+                reason: "expected a string",
+            }),
+        },
     }
 }
 
-/// The style settings this plugin reads.
-/// `region_unread` is the kernel's: the warning it hands in when it resolved `region` at seal to the
-/// dialect's default (see [`SigV4Params::region_unread`]).
+/// The style settings this plugin reads. `region_unread` is core's: the warning it hands in when it
+/// resolved `region` to the dialect's default (see [`SigV4Params::region_unread`]).
 const KNOWN_KEYS: [&str; 3] = ["service", "region", "region_unread"];
 
-/// The keys core forwards from its shared provider/style schema (its `StyleParams`) to every
-/// style's instance open and bind. They mean nothing to sigv4 and are ignored, never refused
-/// (lead ruling 2026-10-30): a 1.5.5 config carrying one on a sigv4 provider booted.
-const FORWARDED_KEYS: [&str; 4] = ["token_url", "token_uri", "scope", "subject"];
+/// The keys core forwards from its shared provider schema into every style's settings. They mean
+/// nothing to sigv4: `migrate` drops each with one report line (IF §12.10 item 1e), so no open
+/// instance holds one.
+pub(crate) const FORWARDED_KEYS: [&str; 4] = ["token_url", "token_uri", "scope", "subject"];
 
-/// One refusal per key the style settings name that this plugin does not read and core does not
-/// forward from its shared schema.
-pub(crate) fn unknown_keys(m: &Map<String, Value>) -> Vec<Refusal> {
+/// One refusal per key the settings name that this plugin does not read and core does not forward
+/// from its shared schema.
+pub(crate) fn unknown_keys(m: &Bag) -> Vec<Refusal> {
     m.keys()
         .filter(|k| !KNOWN_KEYS.contains(&k.as_str()) && !FORWARDED_KEYS.contains(&k.as_str()))
         .map(|k| Refusal::Settings(format!("unknown key `{}`", k.escape_debug())))
         .collect()
 }
 
-/// One WARN per forwarded key the bind ignores.
-fn warn_ignored(m: &Map<String, Value>) {
-    for key in m.keys().filter(|k| FORWARDED_KEYS.contains(&k.as_str())) {
-        tracing::warn!(
-            target: LOG_TARGET,
-            module = "sigv4",
-            "settings.{key}: not used by the sigv4 style; ignored"
-        );
-    }
+/// The refusal of a style word this plugin does not serve.
+pub(crate) fn unserved_style(style: &str) -> Refusal {
+    Refusal::Settings(format!(
+        "outbound auth style `{}` is not served by this plugin",
+        style.escape_default()
+    ))
 }
 
-/// The style's params, or EVERY finding against them: a missing `service` or `region`, then each
-/// invalid scope setting, then an invalid `region_unread`.
-fn sigv4_params(m: &Map<String, Value>) -> Result<SigV4Params, Vec<Refusal>> {
-    let mut findings = Vec::new();
+/// The style's params, or EVERY finding against them: an unknown key, a missing `service` or
+/// `region`, then each invalid scope setting, then an invalid `region_unread`.
+///
+/// # Errors
+///
+/// Every finding, in that order.
+pub(crate) fn params(m: &Bag) -> Result<SigV4Params, Vec<Refusal>> {
+    let mut findings = unknown_keys(m);
     let mut required = |key| {
         let value = text(m, key);
-        if matches!(&value, Ok(None)) && !matches!(m.get(key), Some(Value::String(_))) {
+        if matches!(&value, Ok(None)) && !is_string(m, key) {
             findings.push(Refusal::Setting {
                 key,
                 reason: REQUIRED,
@@ -197,83 +173,6 @@ fn sigv4_params(m: &Map<String, Value>) -> Result<SigV4Params, Vec<Refusal>> {
         region: region.trim().to_string(),
         region_unread,
     })
-}
-
-/// Bind `style` (`sigv4`) to `credential` under `settings` — `open_outbound`'s body.
-///
-/// # Errors
-///
-/// Every finding that refuses the binding: the settings first (an unknown key, then a missing or
-/// invalid param), then each finding of the credential.
-pub fn open_binding(
-    style: &str,
-    credential: Option<&[u8]>,
-    settings: Option<&[u8]>,
-) -> Result<SigV4Binding, Vec<Refusal>> {
-    let bound = bind(style, credential, settings);
-    if let Err(refusals) = &bound {
-        let reason = refusals
-            .iter()
-            .map(Refusal::line)
-            .collect::<Vec<_>>()
-            .join("; ");
-        tracing::info!(
-            target: LOG_TARGET,
-            module = "sigv4",
-            reason = reason.as_str(),
-            "sigv4 outbound binding refused"
-        );
-    }
-    bound
-}
-
-/// [`open_binding`]'s findings, unlogged.
-fn bind(
-    style: &str,
-    credential: Option<&[u8]>,
-    settings: Option<&[u8]>,
-) -> Result<SigV4Binding, Vec<Refusal>> {
-    if style != SIGV4 {
-        return Err(vec![Refusal::Settings(format!(
-            "outbound auth style `{}` is not served by this plugin",
-            style.escape_default()
-        ))]);
-    }
-    let m = object(settings).map_err(|r| vec![r])?;
-    let mut findings = unknown_keys(&m);
-    let params = match sigv4_params(&m) {
-        Ok(p) => Some(p),
-        Err(f) => {
-            findings.extend(f);
-            None
-        }
-    };
-    let cred = match credential {
-        None => None,
-        Some(bytes) => match std::str::from_utf8(bytes) {
-            Err(_) => {
-                findings.push(Refusal::Credential(
-                    "the credential is not UTF-8".to_string(),
-                ));
-                None
-            }
-            Ok(text) => match SigningCredential::parse(text) {
-                Ok(c) => Some(c),
-                Err(f) => {
-                    findings.extend(f.into_iter().map(|f| Refusal::Credential(f.to_string())));
-                    None
-                }
-            },
-        },
-    };
-    match params {
-        // A passthrough-only binding (the contract's `None`): it signs only a caller's credential.
-        Some(params) if findings.is_empty() => {
-            warn_ignored(&m);
-            Ok(SigV4Binding::new(params, cred))
-        }
-        _ => Err(findings),
-    }
 }
 
 #[cfg(test)]

@@ -6,44 +6,32 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "AWS SigV4 as one auth-kind plugin on the auth kind's memory ABI: the outbound sigv4 style (the operator's own credential or the caller's), and the inbound SigV4 verify (moved from the kernel) over the host's records.secret."
+description = "AWS SigV4 as one auth-kind plugin on the MIN-3 interface: the outbound sigv4 style (the operator's own credential or the caller's), and the inbound SigV4 verify (moved from the kernel) over core's issued credentials."
 
-# MOVED from busbar (crates/busbar-auth-sigv4 at busbar bb0c7f71d4, history imported;
-# BUSBAR-1.6.0.md §9: every plugin lives in its own repo). It has since diverged from the kernel's
-# copy (the contract SDK's sealed credentials, the host's records.secret, the signed header set).
 
 [lints]
 workspace = true
 
 [lib]
-# rlib only: the LINKED door (`busbar_auth_sigv4::door`, the `DoorFn` a compiled-in row holds) and the
-# tests. The DROPPED door is the sibling `busbar-auth-sigv4-plugin` cdylib, the same door behind the
-# one exported symbol: this crate exports none, and is `#![forbid(unsafe_code)]`.
+# rlib only: the logic and its `PLUGIN` header. A build that LINKS this crate registers `PLUGIN` as its
+# `sigv4` row (no symbol is exported from here); the dropped-in cdylib is `busbar-auth-sigv4-plugin`
+# (same repo), which exports the same header as `busbar_plugin`.
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's closure is `busbar-contract` plus the third-party crates it needs to
-# do its job (owner ruling 2026-09-28, PLUGIN LIBRARIES): the SigV4 HMAC chain (`hex`; SHA-256 is
-# the crypto facade's `busbar_contract::crypto::sha256`, the keyed HMAC the contract SDK's wiped one), the SigV4 percent codec (`percent-encoding`), the inbound amz-date parse (`time`), the settings and
-# credential JSON (`serde_json`), zeroisation of derived key material (`zeroize`), and the reject log
-# (`tracing`, into the plugin's own log file). No kernel crate,
-# no plane, no sibling auth-kind plugin.
-# Every version is the workspace table's (busbar's at the pin).
 [dependencies]
-busbar-contract = { workspace = true }
-foldhash = { workspace = true }
-hex = { workspace = true }
+# The one busbar crate this plugin names (IF 15 rule 1a), pinned to the rev in the repo's `.busbar-ref`.
+busbar-plugin-abi = { workspace = true }
 percent-encoding = { workspace = true }
-serde_json = { workspace = true }
+# The config is parsed with sonic-rs (the sanctioned parser, AGREED 223) into serde types.
+serde = { workspace = true }
+sonic-rs = { workspace = true }
 smallvec = { workspace = true }
 time = { workspace = true }
-# The inbound check logs each reject (its reason, never the credential) into the plugin's own log.
-tracing = { workspace = true }
-zeroize = { workspace = true }
 
 [dev-dependencies]
-# The HMAC and SHA-256 reference the recipe tests check the facade against.
-ring = { workspace = true }
+# Dev-only: the schema test validates the embedded schema against representative documents, and the
+# recipe's unit tests run over `ring` as the reference crypto in place of the host's.
+hex = { workspace = true }
 jsonschema = { workspace = true }
-# The sealed signing fixture helpers are enabled only in tests.
-busbar-contract = { workspace = true, features = ["test-seal"] }
-tracing-subscriber = { workspace = true, features = ["fmt"] }
+ring = { workspace = true }
+serde_json = { workspace = true }

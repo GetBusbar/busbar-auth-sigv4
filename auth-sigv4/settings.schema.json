@@ -1,40 +1,45 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "SigV4 lifecycle settings",
-  "description": "Instance-level settings, before an outbound signing binding is selected. Credentials are lent separately. An absent blob is equivalent to {}.",
+  "title": "SigV4 auth instance",
+  "description": "One instance is one outbound signing binding (a style, the credential's secret position and the style's settings), or, with no style, an inbound SigV4 verifier. The credential is a secret reference core binds to {\"$secret\": n}; it is absent for a binding that signs only with a caller's credential. The settings are a closed bag; no key is a credential.",
   "type": "object",
-  "default": {},
   "properties": {
-    "service": {
-      "type": [
-        "string",
-        "null"
-      ],
-      "pattern": "^[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[a-z0-9-]{1,64}[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$",
-      "description": "Optional at lifecycle validation; signing bindings require a non-null value. Surrounding Unicode whitespace is trimmed."
+    "style": {
+      "description": "The outbound style this instance presents.",
+      "enum": ["sigv4"]
     },
-    "region": {
-      "type": [
-        "string",
-        "null"
-      ],
-      "pattern": "^[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[a-z0-9-]{1,64}[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$",
-      "description": "Optional at lifecycle validation; signing bindings require a non-null value. Surrounding Unicode whitespace is trimmed."
+    "credential": {
+      "description": "The operator's credential, ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN], as a secret position.",
+      "type": "object",
+      "properties": {
+        "$secret": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      },
+      "required": ["$secret"],
+      "additionalProperties": false
     },
-    "region_unread": {
-      "description": "Host warning about region resolution. Lifecycle accepts any value; the signing binding checks string or null."
-    },
-    "token_url": {
-      "description": "Compatibility/provider setting ignored by this plugin; any JSON value is accepted."
-    },
-    "token_uri": {
-      "description": "Compatibility/provider setting ignored by this plugin; any JSON value is accepted."
-    },
-    "scope": {
-      "description": "Compatibility/provider setting ignored by this plugin; any JSON value is accepted."
-    },
-    "subject": {
-      "description": "Compatibility/provider setting ignored by this plugin; any JSON value is accepted."
+    "settings": {
+      "description": "The style's settings. The provider keys core forwards (token_url, token_uri, scope, subject) are accepted and dropped on open.",
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": ["string", "null"],
+          "pattern": "^[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[a-z0-9-]{1,64}[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$",
+          "description": "The AWS service name the signature is scoped to; required for a binding. Surrounding Unicode whitespace is trimmed."
+        },
+        "region": {
+          "type": ["string", "null"],
+          "pattern": "^[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[a-z0-9-]{1,64}[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$",
+          "description": "The AWS region the signature is scoped to; required for a binding. Surrounding Unicode whitespace is trimmed."
+        },
+        "region_unread": {
+          "description": "Core's warning about region resolution, logged with each signature. Any value passes this schema; the binding checks string or null."
+        },
+        "token_url": { "description": "Provider setting core forwards; dropped on open. Any JSON value." },
+        "token_uri": { "description": "Provider setting core forwards; dropped on open. Any JSON value." },
+        "scope": { "description": "Provider setting core forwards; dropped on open. Any JSON value." },
+        "subject": { "description": "Provider setting core forwards; dropped on open. Any JSON value." }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false

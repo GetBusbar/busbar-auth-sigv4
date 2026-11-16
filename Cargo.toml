@@ -57,8 +57,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "91c94d029793b15ed41bb2316ba291be21505fe3" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "91c94d029793b15ed41bb2316ba291be21505fe3" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -165,6 +165,10 @@ ulid = "1"
 # bom_inside_document_as_content) exist only in core's serde-saphyr/granit-parser forks, and a
 # [patch] takes effect only at the consuming workspace root: these rows are core's
 # [patch.crates-io] rows at the pin in `.busbar-ref`.
+[patch.'https://github.com/GetBusbar/busbar']
+# The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "91c94d029793b15ed41bb2316ba291be21505fe3" }
+
 [patch.crates-io]
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }

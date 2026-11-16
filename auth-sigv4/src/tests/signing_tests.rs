@@ -221,7 +221,8 @@ fn an_authorization_the_wire_cannot_carry_is_refused() {
         region: "us-east-1".to_string(),
         region_unread: None,
     };
-    let credential = CredentialView::parse(&format!("AKIDEXAMPLE:{SECRET}")).expect("parses");
+    let raw = format!("AKIDEXAMPLE:{SECRET}");
+    let credential = CredentialView::parse(&raw).expect("parses");
     assert_eq!(
         sign(&Reference, &params, credential, &facts(&hash)).map(|_| ()),
         Err(SignError::Unsendable)

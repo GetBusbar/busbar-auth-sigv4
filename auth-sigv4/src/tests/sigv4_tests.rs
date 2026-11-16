@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use crate::fixtures::{hmac, sign_v4, sign_v4_with_key, signing_key};
+use crate::fixtures::{sign_v4, sign_v4_with_key, signing_key};
 
 #[test]
 fn format_amz_time_known_epoch() {
@@ -291,25 +291,6 @@ fn canonical_query_encodes_each_name_and_value() {
         canonical_query(Some("x%2Fy=1&x/z=2")),
         "x%2Fy=1&x%2Fz=2",
         "a name is encoded too"
-    );
-}
-
-/// RFC 4231's HMAC-SHA-256 vectors: a short key (case 1) and a key past the block size, hashed
-/// first (case 6).
-#[test]
-fn the_hmac_answers_rfc_4231() {
-    assert_eq!(
-        hex::encode(&hmac(&[0x0b; 20], b"Hi There")[..]),
-        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-    );
-    assert_eq!(
-        hex::encode(
-            &hmac(
-                &[0xaa; 131],
-                b"Test Using Larger Than Block-Size Key - Hash Key First"
-            )[..]
-        ),
-        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
     );
 }
 

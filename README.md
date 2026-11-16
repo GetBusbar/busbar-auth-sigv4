@@ -21,7 +21,7 @@ First-party signed kind:auth plugin cdylib: the sigv4 auth, packaged as a droppa
 
 ## Config
 
-Configured under the `sigv4` module name. The style settings:
+Configured under the `sigv4` module name. One instance is one outbound binding, `{style: sigv4, credential: {...secret reference...}, settings: {...}}`, or, with no `style`, an inbound verifier (`{}`). The style settings:
 
 | key | required | meaning |
 |---|---|---|
@@ -30,9 +30,9 @@ Configured under the `sigv4` module name. The style settings:
 | `region_unread` | no | set by busbar, not by hand: the warning logged with each signature when the region was defaulted |
 
 `token_url`, `token_uri`, `scope` and `subject` (keys busbar forwards from its shared provider
-schema) are ignored with one WARN each at the bind. Any other key is refused by name. A `service` or
-`region` that is not of the shape above is refused at open (`settings.service: ...`,
-`settings.region: ...`), at `validate`, `open` and `refresh` alike.
+schema) mean nothing to this style: `open` drops each with one report line (the canonical config is
+handed back to busbar). Any other key is refused by name. A `service` or `region` that is not of the
+shape above is refused at `check` and `open` alike (`settings.service: ...`, `settings.region: ...`).
 
 ### Upgrading signing settings
 
@@ -49,10 +49,11 @@ runtime fallback; it does not imply that 1.5.5 exposed this plugin setting.
 
 `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`. One that is not UTF-8, has no `:`, has an empty
 access key id or secret, an empty session token, or an access key id or session token no header
-value may carry, is refused at open (one `credential: ...` line per finding, never the
-credential's bytes). No credential at all opens a passthrough-only binding: it signs only with a
-caller's credential, and a request asked to sign with the operator's own fails (it is never sent
-unsigned).
+value may carry, refuses the call (one `credential: ...` line per finding, never the credential's bytes). The
+credential is read through custody on every call, so a rotation applies at once and the plugin holds
+no secret and derives no key it keeps. No credential at all is a passthrough-only binding: it signs
+only with a caller's credential, and a request asked to sign with the operator's own fails (it is
+never sent unsigned).
 
 ### What is signed
 
@@ -69,10 +70,9 @@ decoded and re-encoded (uppercase hex), sorted by name then value.
 - No `authorization` line, or one that does not open with the whole `AWS4-HMAC-SHA256` scheme token: not this plugin's
   credential (busbar tries its next path).
 - Otherwise every failure is the one opaque 401, and the plugin's own log names the reason
-  (`malformed`, `missing-date`, `expired`, `signed-headers`, `signature`, `credential-unavailable`,
-  ...), never the signature, the secret or a token.
+  (`malformed`, `missing-date`, `expired`, `signed-headers`, `signature`, `crypto`, ...), never the signature, the secret or a token.
 - Pre-secret structural and body checks log fixed descriptions such as `unparseable SigV4
-  authorization` or `payload hash mismatch`. Secret-read and signature-stage failures also log
+  authorization` or `payload hash mismatch`. Signature-stage failures also log
   the escaped, capped AccessKeyId.
 - The `Authorization` must parse; `x-amz-content-sha256` and `x-amz-date` must be present and
   signed; `host` must be signed (with no `host` line, as on HTTP/2, the request's authority is the
@@ -85,8 +85,8 @@ decoded and re-encoded (uppercase hex), sorted by name then value.
   duplicate refuses verification instead of being omitted from the signed value.
 - The signature is recomputed the AWS way (as above, the credential scope's service choosing the
   S3 rule or not; a repeated signed header is all its values, comma-joined in order) with the
-  secret busbar's `records.secret` answers for the AccessKeyId (kind `sigv4`), compared in constant
-  time. An unknown AccessKeyId is checked against a fixed dummy secret in equal time. Only a
+  credential busbar issued under the AccessKeyId (`ISSUED_WANTED`, kind `sigv4`: the plugin asks and
+  is called again with the secret), compared in constant time. An unknown AccessKeyId is checked against a fixed dummy secret in equal time. Only a
   verified signature over a live credential admits; the identity's subject is the AccessKeyId.
 
 ## Build
@@ -102,10 +102,8 @@ cargo build --release --locked -p busbar-auth-sigv4-plugin --lib
 BUSBAR_CHECKOUT=<busbar checkout at .busbar-ref> cargo test --release --workspace --locked
 ```
 
-The conformance suite loads the built plugin image: `BUSBAR_PLUGIN_CDYLIB` (an absolute path)
-names it, or it is read from the test profile's own target directory, so build it first in the
-same profile. The end-to-end suite (`tests/sigv4_both_ways.rs`) builds and boots the real `busbar`
-from `BUSBAR_CHECKOUT`; an unset `BUSBAR_CHECKOUT` fails it. No live backend is needed.
+The SDK suites (`tests/suite.rs`) run the plugin on the safe test host; in CI they also run the built
+plugin image: `BUSBAR_PLUGIN_CDYLIB` (an absolute path) names it. No live backend is needed.
 
 ## License
 

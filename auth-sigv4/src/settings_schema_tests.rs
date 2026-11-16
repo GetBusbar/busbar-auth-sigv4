@@ -1,58 +1,77 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The signed schema and the real lifecycle validator agree on representative settings.
+//! The embedded schema and the real config judgement (`instance::read`, the one `open` and `check`
+//! share) agree on representative configs.
 
 use super::*;
+use crate::crypto::reference::Reference;
 use serde_json::{json, Value};
 
-fn check(cases: &[(Value, bool)]) {
-    let schema: Value = serde_json::from_slice(SETTINGS_SCHEMA).expect("schema JSON");
-    let validator = jsonschema::validator_for(&schema).expect("valid settings schema");
-    assert_eq!(STATEMENT.settings_schema.ptr, SETTINGS_SCHEMA.as_ptr());
-    assert_eq!(STATEMENT.settings_schema.len, SETTINGS_SCHEMA.len());
-    assert_eq!(
-        STATEMENT.settings_schema.fmt,
-        busbar_contract::abi::mechanism::call::BLOB_JSON
-    );
-    for (settings, accepted) in cases {
-        let bytes = serde_json::to_vec(settings).expect("settings JSON");
+/// (config, the schema accepts it, `read` accepts it).
+fn check(cases: &[(Value, bool, bool)]) {
+    let schema: Value = serde_json::from_str(CONFIG_SCHEMA).expect("schema JSON");
+    let validator = jsonschema::validator_for(&schema).expect("valid config schema");
+    for (config, schema_accepts, read_accepts) in cases {
+        let bytes = serde_json::to_vec(config).expect("config JSON");
         assert_eq!(
-            validator.is_valid(settings),
-            *accepted,
-            "schema: {settings}"
+            validator.is_valid(config),
+            *schema_accepts,
+            "schema: {config}"
         );
         assert_eq!(
-            plugin_settings(&bytes).is_ok(),
-            *accepted,
-            "lifecycle: {settings}"
+            instance::read(&Reference::default(), &bytes, false).is_ok(),
+            *read_accepts,
+            "read: {config}"
         );
     }
 }
 
 #[test]
-fn settings_schema_matches_sigv4_lifecycle() {
+fn the_config_schema_matches_the_config_judgement() {
+    let scope = json!({"service": "s3", "region": "us-east-1"});
     check(&[
-        (json!({}), true),
-        (json!({"service":null,"region":null}), true),
+        // An inbound verifier takes nothing.
+        (json!({}), true, true),
+        (json!({"style": "sigv4", "settings": scope}), true, true),
         (
-            json!({"service":"\u{2003} s3 \t","region":"us-east-1"}),
+            json!({"style": "sigv4", "credential": {"$secret": 1}, "settings": scope}),
+            true,
             true,
         ),
-        (json!({"service":"a".repeat(64)}), true),
         (
-            json!({"region_unread":42,"token_url":false,"scope":{}}),
+            json!({"style": "sigv4", "settings": {"service": "\u{2003} s3 \t", "region": "us-east-1"}}),
+            true,
             true,
         ),
-        (json!({"service":"a".repeat(65)}), false),
-        (json!({"service":"S3"}), false),
-        (json!({"service":"s3/other"}), false),
-        (json!({"region":"\u{2003} "}), false),
-        (json!({"region":42}), false),
-        (json!({"content_type":"application/json"}), false),
-        (json!({"content_type":[]}), false),
-        (json!({"content_type":null}), false),
-        (json!({"access_key":"secret"}), false),
-        (Value::Null, false),
+        // The provider keys core forwards are accepted (and dropped on open).
+        (
+            json!({"style": "sigv4", "settings": {"service": "s3", "region": "r1", "token_url": false, "scope": {}, "subject": 1}}),
+            true,
+            true,
+        ),
+        (
+            json!({"style": "sigv4", "settings": {"service": "S3", "region": "us-east-1"}}),
+            false,
+            false,
+        ),
+        (
+            json!({"style": "sigv4", "settings": {"service": "s3", "region": 42}}),
+            false,
+            false,
+        ),
+        (
+            json!({"style": "sigv4", "settings": {"service": "s3", "region": "r1", "access_key": "x"}}),
+            false,
+            false,
+        ),
+        (json!({"style": "bearer", "settings": scope}), false, false),
+        (
+            json!({"style": "sigv4", "credential": {"$secret": 1, "x": 1}, "settings": scope}),
+            false,
+            false,
+        ),
+        (json!({"stile": "sigv4"}), false, false),
+        (Value::Null, false, false),
     ]);
 }

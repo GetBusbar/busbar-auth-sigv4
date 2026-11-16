@@ -12,26 +12,19 @@ description = "First-party signed kind:auth plugin cdylib: the sigv4 auth module
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links, and what makes `cargo test` emit the cdylib the conformance test
-# loads (a cdylib-only package builds a trivial test harness and never produces the library).
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
+# rlib: what `cargo test` links.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-auth-sigv4 = { path = "../auth-sigv4" }
-busbar-contract = { workspace = true }
+# `export!` is busbar-ffi's, re-exported by the SDK: the cdylib's only busbar edge besides the logic crate.
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# The unported raw-ABI tests (verify_door, outbound_clock, conformance_unported) still load through the loader.
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-# The one busbar test dependency (SDK-SAFE-TEST-HOST): the linked door and the cdylib are loaded and
-# driven through it, and its R131 scan is `tests/abi_scan.rs`.
+# The one busbar dev-dependency (rule 1b): the safe test host, MemIo, FakeNeeds and the auth suites.
 busbar-plugin-test = { workspace = true }
-# The binary-level both-ways suite (`tests/sigv4_both_ways.rs`, moved from busbar's root): it
-# recomputes the SigV4 signatures it sends and receives (sha2, hex) and reads the admin API's JSON.
+# The independent fixture signer the suite cases are signed with.
 hex = { workspace = true }
-serde_json = { workspace = true }
 sha2 = { workspace = true }
-# `test_caller_binding()`, the host's sealed caller fixture, which the facade does not re-export yet
-# (handoff row "facade: caller binding"): the one busbar dev-dependency besides the facade.
-busbar-contract = { workspace = true, features = ["test-seal"] }

@@ -4,11 +4,12 @@
 //! Tests for `inbound.rs`: busbar-kernel-identity's `ingress_sigv4_tests.rs` ported verbatim (the
 //! parse, the date window, the recomputed signature), the kernel's own SigV4 wiring tests
 //! (`busbar-kernel/src/auth/tests/tests.rs`: the entry gate, the canonical query, the body binding,
-//! `UNSIGNED-PAYLOAD`, an unknown or disabled key), now over [`judge`] with a fake secret source in
-//! place of the governance store, and the host-read rules (the dummy secret never admits, not-live
-//! never admits, a pending or unavailable read).
+//! `UNSIGNED-PAYLOAD`, an unknown or disabled key), now over [`judge`] with a fake of core's issued credentials in
+//! place of the governance store, and the lookup rules (the dummy secret never admits, a credential
+//! core holds none for never admits).
 
 use super::*;
+use crate::crypto::reference::Reference;
 use crate::fixtures::sign_v4;
 use crate::sigv4::{format_amz_time, sha256_hex, uri_encode_path};
 
@@ -72,7 +73,7 @@ fn verify_header_value(signed_value: &str, sent_value: &str) -> Result<(), Verif
         payload_hash: &payload_hash,
         amzdate,
     };
-    verify_inbound_sigv4(&parsed, &req, secret, now)
+    verify_inbound_sigv4(&Reference, &parsed, &req, secret, now)
 }
 
 /// Header-value canonicalization as the PRODUCTION verifier applies it: ASCII spaces are trimmed
@@ -227,7 +228,13 @@ fn an_impossible_calendar_date_cannot_verify_as_a_later_day() {
         let (parsed, headers, hash) =
             signed_fixture(SECRET, "us-east-1", "svc", invalid, &invalid[..8]);
         assert_eq!(
-            verify_inbound_sigv4(&parsed, &inbound(&headers, &hash, invalid), SECRET, now),
+            verify_inbound_sigv4(
+                &Reference,
+                &parsed,
+                &inbound(&headers, &hash, invalid),
+                SECRET,
+                now
+            ),
             Err(VerifyError::MissingDate),
             "{invalid} must not normalize into {actual}"
         );
@@ -254,7 +261,7 @@ fn sigv4_claims_the_whole_scheme_before_decoding_its_parameters() {
             ..Request::default()
         };
         let mut source = Fake::default();
-        assert_eq!(judge(&req, &mut source), expected);
+        assert_eq!(judge_with(&req, &mut source), expected);
         assert!(source.reads.is_empty());
         assert_eq!(carries_sigv4(&req), expected == Judgement::Reject);
     }
@@ -348,7 +355,10 @@ fn test_verify_inbound_sigv4_roundtrip_accepts() {
     let (parsed, headers, ph) =
         signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
     let req = inbound(&headers, &ph, amzdate);
-    assert_eq!(verify_inbound_sigv4(&parsed, &req, secret, now), Ok(()));
+    assert_eq!(
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
+        Ok(())
+    );
 }
 
 #[test]
@@ -405,7 +415,7 @@ fn test_verify_inbound_sigv4_repeated_signed_header_is_its_values_comma_joined()
             payload_hash: &payload_hash,
             amzdate,
         };
-        verify_inbound_sigv4(&parsed, &req, secret, now)
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now)
     };
 
     assert_eq!(check("a,b c"), Ok(()));
@@ -476,7 +486,7 @@ fn the_aws_suite_repeated_and_trimmed_header_vectors_verify() {
             amzdate,
         };
         assert_eq!(
-            verify_inbound_sigv4(&parsed, &req, SECRET, now),
+            verify_inbound_sigv4(&Reference, &parsed, &req, SECRET, now),
             Ok(()),
             "{name}"
         );
@@ -518,7 +528,7 @@ fn test_verify_inbound_sigv4_wrong_secret_rejected() {
     );
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, "a-DIFFERENT-secret", now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, "a-DIFFERENT-secret", now),
         Err(VerifyError::SignatureMismatch)
     );
 }
@@ -536,7 +546,7 @@ fn test_verify_inbound_sigv4_tampered_signature_rejected() {
     parsed.signature = sig;
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignatureMismatch)
     );
 }
@@ -556,7 +566,7 @@ fn test_verify_inbound_sigv4_tampered_body_payload_hash_rejected() {
     }
     let req = inbound(&headers, &tampered, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignatureMismatch)
     );
 }
@@ -571,16 +581,19 @@ fn test_verify_inbound_sigv4_expired_date_rejected() {
     let req = inbound(&headers, &ph, amzdate);
     let now = signed_epoch + CLOCK_SKEW_SECS + 60;
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::Expired)
     );
     let now2 = signed_epoch.saturating_sub(CLOCK_SKEW_SECS + 60);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now2),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now2),
         Err(VerifyError::Expired)
     );
     let now3 = signed_epoch + CLOCK_SKEW_SECS - 1;
-    assert_eq!(verify_inbound_sigv4(&parsed, &req, secret, now3), Ok(()));
+    assert_eq!(
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now3),
+        Ok(())
+    );
 }
 
 #[test]
@@ -596,7 +609,7 @@ fn test_verify_inbound_sigv4_signed_header_missing_rejected() {
         .collect();
     let req = inbound(&pruned, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignedHeadersMismatch)
     );
 }
@@ -640,7 +653,7 @@ fn test_verify_inbound_sigv4_host_must_be_signed() {
         amzdate,
     };
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignedHeadersMismatch)
     );
 }
@@ -655,7 +668,7 @@ fn test_verify_inbound_sigv4_datestamp_must_match_amzdate() {
     parsed.datestamp = "20150831".to_string();
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::MalformedAuthorization)
     );
 }
@@ -673,7 +686,7 @@ fn test_verify_inbound_sigv4_unknown_key_dummy_secret_is_signature_mismatch() {
     );
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, DUMMY_SECRET, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, DUMMY_SECRET, now),
         Err(VerifyError::SignatureMismatch)
     );
 }
@@ -714,7 +727,7 @@ fn test_verify_inbound_sigv4_signed_headers_claim_stripped_rejected() {
     parsed.signed_headers = "host;x-amz-date".to_string();
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignatureMismatch)
     );
 }
@@ -729,7 +742,7 @@ fn test_verify_inbound_sigv4_signed_headers_wrong_sort_rejected() {
     parsed.signed_headers = "x-amz-date;x-amz-content-sha256;host".to_string();
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignedHeadersMismatch)
     );
 }
@@ -743,11 +756,18 @@ fn test_verify_inbound_sigv4_exact_skew_boundary_accepted() {
         signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, signed_epoch + CLOCK_SKEW_SECS),
+        verify_inbound_sigv4(
+            &Reference,
+            &parsed,
+            &req,
+            secret,
+            signed_epoch + CLOCK_SKEW_SECS
+        ),
         Ok(())
     );
     assert_eq!(
         verify_inbound_sigv4(
+            &Reference,
             &parsed,
             &req,
             secret,
@@ -773,7 +793,7 @@ fn test_verify_inbound_sigv4_missing_date_rejected() {
         amzdate: "not-a-date",
     };
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::MissingDate)
     );
 }
@@ -861,7 +881,7 @@ fn the_aws_suite_query_vectors_verify_over_the_received_query() {
             amzdate,
         };
         assert_eq!(
-            verify_inbound_sigv4(&parsed, &req, SECRET, now),
+            verify_inbound_sigv4(&Reference, &parsed, &req, SECRET, now),
             Ok(()),
             "{name}"
         );
@@ -890,40 +910,40 @@ const DEAD_SECRET: &str = "dead/secret+KEY0000000000000000000000000";
 const NOW: u64 = 1_440_938_160;
 const PATH: &str = "/model/vendor.model/converse";
 
-/// The host's `records.secret`, faked: the live and dead credentials by id, an empty secret (not
-/// live) for any other id, and every read recorded (kind, id).
+/// Core's issued credentials, faked: the live credential's secret for [`AKID`], an empty secret
+/// (none, not live) for any other id (a dead credential among them), and every lookup recorded
+/// (kind, id).
 #[derive(Default)]
 struct Fake {
     reads: Vec<(String, String)>,
-    /// Answer this instead of a secret, when set.
-    answer: Option<fn() -> Read>,
     /// Answer these secret bytes for the live id instead of [`SECRET`].
     raw: Option<Vec<u8>>,
 }
 
-impl SecretSource for Fake {
-    type Secret = busbar_contract::secure::SecureVec;
-
-    fn read(&mut self, kind: &str, id: &str) -> Read {
-        self.reads.push((kind.to_string(), id.to_string()));
-        if let Some(a) = self.answer {
-            return a();
-        }
-        let (secret, live): (Vec<u8>, bool) = match id {
-            AKID => (
-                self.raw
-                    .clone()
-                    .unwrap_or_else(|| SECRET.as_bytes().to_vec()),
-                true,
-            ),
-            DEAD_AKID => (DEAD_SECRET.as_bytes().to_vec(), false),
-            _ => (Vec::new(), false),
-        };
-        Read::Secret {
-            secret: busbar_contract::secure::SecureVec::from(secret),
-            live,
+impl Fake {
+    /// The credential core issued under `id`: the secret, or empty.
+    fn issued(&mut self, id: &str) -> Vec<u8> {
+        self.reads
+            .push((CREDENTIAL_KIND.to_string(), id.to_string()));
+        match id {
+            AKID => self
+                .raw
+                .clone()
+                .unwrap_or_else(|| SECRET.as_bytes().to_vec()),
+            _ => Vec::new(),
         }
     }
+}
+
+/// `judge` as core drives it: the first call, and (when it asks for the credential) the second
+/// with what core issued.
+fn judge_with(req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
+    let id = match judge(&Reference, req, Issued::Asked) {
+        Judgement::Wanted(id) => id,
+        other => return other.into_static(),
+    };
+    let secret = fake.issued(id);
+    judge(&Reference, req, Issued::Looked(&secret)).into_static()
 }
 
 /// A client's signed POST: the `Authorization` value and the header lines it sends, signed with
@@ -1019,7 +1039,7 @@ fn run_with_authority(
         now: NOW,
         authority,
     };
-    judge(&req, fake).into_static()
+    judge_with(&req, fake).into_static()
 }
 
 #[test]
@@ -1161,7 +1181,7 @@ fn an_expired_signature_rejects() {
         now: NOW + CLOCK_SKEW_SECS + 60,
         authority: b"",
     };
-    assert_eq!(judge(&req, &mut Fake::default()), Judgement::Reject);
+    assert_eq!(judge_with(&req, &mut Fake::default()), Judgement::Reject);
 }
 
 #[test]
@@ -1188,14 +1208,12 @@ fn unsigned_payload_is_refused() {
     for sentinel in ["UNSIGNED-PAYLOAD", "unsigned-payload"] {
         let s = sign(SECRET, AKID, None, body, Some(sentinel));
         let mut fake = Fake::default();
-        let cap = crate::diagnostics::Log::new(tracing::Level::DEBUG);
-        let judged = tracing::subscriber::with_default(cap.subscriber(), || {
-            run(&s.lines, None, Some(body), &mut fake)
-        });
+        let cap = crate::diagnostics::Log::new(crate::diagnostics::DEBUG);
+        let judged = cap.capture(|| run(&s.lines, None, Some(body), &mut fake));
         assert_eq!(judged, Judgement::Reject, "{sentinel}");
         let logged = cap.messages().join("\n");
         assert!(
-            logged.contains("reason=\"unsigned payload refused\""),
+            logged.contains("reason=unsigned payload refused"),
             "{sentinel}: {logged}"
         );
         assert!(fake.reads.is_empty(), "{sentinel}");
@@ -1285,53 +1303,13 @@ fn a_tampered_path_query_or_method_rejects() {
         now: NOW,
         authority: b"",
     };
-    assert_eq!(judge(&req, &mut Fake::default()), Judgement::Reject);
+    assert_eq!(judge_with(&req, &mut Fake::default()), Judgement::Reject);
     let req = Request {
         method: b"POST",
         path: b"/model/other/converse",
         ..req
     };
-    assert_eq!(judge(&req, &mut Fake::default()), Judgement::Reject);
-}
-
-#[test]
-fn a_pending_read_pends_and_an_unavailable_one_rejects() {
-    let s = sign(SECRET, AKID, None, b"", None);
-    let mut fake = Fake {
-        answer: Some(|| Read::Pending),
-        ..Fake::default()
-    };
-    assert_eq!(
-        run(&s.lines, None, Some(b""), &mut fake),
-        Judgement::Pending
-    );
-    fake.answer = Some(|| Read::Unavailable("declined"));
-    assert_eq!(run(&s.lines, None, Some(b""), &mut fake), Judgement::Reject);
-}
-
-/// r1-test1-10: a `records.secret` outage is operator-actionable: the reject is logged at WARN
-/// naming the service's error, never silently.
-#[test]
-fn an_unavailable_secret_read_rejects_with_a_warn_naming_the_service_error() {
-    let s = sign(SECRET, AKID, None, b"", None);
-    let mut fake = Fake {
-        answer: Some(|| Read::Unavailable("declined")),
-        ..Fake::default()
-    };
-    let warns = crate::diagnostics::Log::new(tracing::Level::WARN);
-    let judged = tracing::subscriber::with_default(warns.subscriber(), || {
-        run(&s.lines, None, Some(b""), &mut fake)
-    });
-    assert_eq!(judged, Judgement::Reject);
-    let logged = warns.messages();
-    assert_eq!(logged.len(), 1, "one WARN: {logged:?}");
-    for want in [
-        "module=\"sigv4\"",
-        "reason=\"credential-unavailable\"",
-        "service_error=\"declined\"",
-    ] {
-        assert!(logged[0].contains(want), "{want}: {logged:?}");
-    }
+    assert_eq!(judge_with(&req, &mut Fake::default()), Judgement::Reject);
 }
 
 /// r1-test1-10: a host that lent no body broke its own rule: the reject is an operator matter,
@@ -1339,14 +1317,11 @@ fn an_unavailable_secret_read_rejects_with_a_warn_naming_the_service_error() {
 #[test]
 fn a_host_that_lent_no_body_rejects_with_a_warn() {
     let s = sign(SECRET, AKID, None, b"", None);
-    let warns = crate::diagnostics::Log::new(tracing::Level::WARN);
-    let judged = tracing::subscriber::with_default(warns.subscriber(), || {
-        run(&s.lines, None, None, &mut Fake::default())
-    });
+    let warns = crate::diagnostics::Log::new(crate::diagnostics::WARN);
+    let judged = warns.capture(|| run(&s.lines, None, None, &mut Fake::default()));
     assert_eq!(judged, Judgement::Reject);
     let logged = warns.messages();
     assert_eq!(logged.len(), 1, "one WARN: {logged:?}");
-    assert!(logged[0].contains("module=\"sigv4\""), "{logged:?}");
     assert!(logged[0].contains("the host lent no body"), "{logged:?}");
 }
 
@@ -1469,12 +1444,12 @@ fn a_path_with_a_reserved_byte_is_judged_over_its_double_encoded_canonical_uri()
         authority: b"",
     };
     assert_eq!(
-        judge(&req(wire), &mut Fake::default()),
+        judge_with(&req(wire), &mut Fake::default()),
         Judgement::Identity(AKID.into())
     );
 
     assert_eq!(
-        judge(&req("/model/acme.model-1:0/converse"), &mut Fake::default()),
+        judge_with(&req("/model/acme.model-1:0/converse"), &mut Fake::default()),
         Judgement::Reject
     );
 }
@@ -1519,7 +1494,7 @@ fn judge_path(service: &str, canonical_uri: &str, wire: &str) -> Judgement<'stat
         now: NOW,
         authority: b"",
     };
-    judge(&req, &mut Fake::default()).into_static()
+    judge_with(&req, &mut Fake::default()).into_static()
 }
 
 #[test]
@@ -1640,7 +1615,7 @@ fn an_unreadable_duplicate_of_a_signed_name_is_never_dropped_from_verification()
         ..Request::default()
     };
     assert_eq!(
-        judge(&request, &mut Fake::default()),
+        judge_with(&request, &mut Fake::default()),
         Judgement::Identity(AKID.into())
     );
     for value in [b"\x80".as_slice(), "é".as_bytes(), b"bad\x7f"] {
@@ -1652,7 +1627,7 @@ fn an_unreadable_duplicate_of_a_signed_name_is_never_dropped_from_verification()
                 tampered.lines.push((b"X-Signed", value));
             }
             let mut source = Fake::default();
-            assert_eq!(judge(&tampered, &mut source), Judgement::Reject);
+            assert_eq!(judge_with(&tampered, &mut source), Judgement::Reject);
             assert!(
                 source.reads.is_empty(),
                 "unreadable signed bytes refuse before a secret read"
@@ -1661,7 +1636,7 @@ fn an_unreadable_duplicate_of_a_signed_name_is_never_dropped_from_verification()
         let mut unsigned = request.clone();
         unsigned.lines.push((b"x-unsigned", value));
         assert_eq!(
-            judge(&unsigned, &mut Fake::default()),
+            judge_with(&unsigned, &mut Fake::default()),
             Judgement::Identity(AKID.into()),
             "unsigned header policy stays the same"
         );
@@ -1758,6 +1733,7 @@ fn a_signed_headers_list_that_repeats_a_name_is_refused_before_any_copying() {
     };
     assert_eq!(
         verify_inbound_sigv4(
+            &Reference,
             &parsed,
             &req,
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
@@ -1817,7 +1793,7 @@ fn a_mixed_case_signed_headers_list_is_refused_before_the_signature_compare() {
     parsed.signed_headers = "Host;x-amz-content-sha256;x-amz-date".to_string();
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignedHeadersMismatch)
     );
 }
@@ -1863,10 +1839,8 @@ fn logged_judging(lines: &[(String, String)], now: u64) -> (Judgement<'static>, 
         now,
         authority: b"",
     };
-    let cap = crate::diagnostics::Log::new(tracing::Level::DEBUG);
-    let judged = tracing::subscriber::with_default(cap.subscriber(), || {
-        judge(&req, &mut Fake::default()).into_static()
-    });
+    let cap = crate::diagnostics::Log::new(crate::diagnostics::DEBUG);
+    let judged = cap.capture(|| judge_with(&req, &mut Fake::default()).into_static());
     (judged, cap.messages().join("\n"))
 }
 
@@ -1960,8 +1934,8 @@ fn each_verification_reject_is_logged_with_its_expected_reason() {
         assert_eq!(judged, Judgement::Reject, "{word}");
         assert_eq!(logged.lines().count(), 1, "logged once: {logged}");
         assert!(
-            logged.contains(&format!("reason=\"{word}\" "))
-                || logged.ends_with(&format!("reason=\"{word}\"")),
+            logged.contains(&format!("reason={word} "))
+                || logged.ends_with(&format!("reason={word})")),
             "{word}: {logged}"
         );
     }
@@ -2014,9 +1988,8 @@ fn missing_body_and_unreadable_request_facts_are_audited_before_secret_lookup() 
                 .collect(),
         };
         let mut source = Fake::default();
-        let cap = crate::diagnostics::Log::new(tracing::Level::DEBUG);
-        let judged =
-            tracing::subscriber::with_default(cap.subscriber(), || judge(&request, &mut source));
+        let cap = crate::diagnostics::Log::new(crate::diagnostics::DEBUG);
+        let judged = cap.capture(|| judge_with(&request, &mut source));
         assert_eq!(judged, Judgement::Reject);
         assert!(source.reads.is_empty());
         let messages = cap.messages();
@@ -2033,14 +2006,11 @@ fn missing_body_and_unreadable_request_facts_are_audited_before_secret_lookup() 
 fn a_bad_signature_reject_is_logged_without_the_signature() {
     let s = sign("not-the-secret", AKID, None, b"", None);
     let signature = s.auth.rsplit("Signature=").next().unwrap().to_string();
-    let cap = crate::diagnostics::Log::new(tracing::Level::DEBUG);
-    let judged = tracing::subscriber::with_default(cap.subscriber(), || {
-        run(&s.lines, None, Some(b""), &mut Fake::default())
-    });
+    let cap = crate::diagnostics::Log::new(crate::diagnostics::DEBUG);
+    let judged = cap.capture(|| run(&s.lines, None, Some(b""), &mut Fake::default()));
     assert_eq!(judged, Judgement::Reject);
     let logged = cap.messages().join("\n");
-    assert!(logged.contains("module=\"sigv4\""), "{logged:?}");
-    assert!(logged.contains("reason=\"signature\""), "{logged:?}");
+    assert!(logged.contains("reason=signature"), "{logged:?}");
     assert!(
         !logged.contains(&signature),
         "the signature leaked: {logged:?}"
@@ -2111,21 +2081,14 @@ fn a_stored_secret_that_is_not_utf8_rejects_with_one_warn() {
         raw: Some(vec![0xff, 0xfe]),
         ..Fake::default()
     };
-    let all = crate::diagnostics::Log::new(tracing::Level::DEBUG);
-    let judged = tracing::subscriber::with_default(all.subscriber(), || {
-        run(&s.lines, None, Some(b""), &mut fake)
-    });
+    let all = crate::diagnostics::Log::new(crate::diagnostics::DEBUG);
+    let judged = all.capture(|| run(&s.lines, None, Some(b""), &mut fake));
     assert_eq!(judged, Judgement::Reject);
     let logged = all.messages();
     assert_eq!(logged.len(), 1, "logged once: {logged:?}");
-    assert!(
-        logged[0].contains("module=\"sigv4\"") && logged[0].contains("reason=\"secret-not-utf8\""),
-        "{logged:?}"
-    );
-    let warns = crate::diagnostics::Log::new(tracing::Level::WARN);
-    tracing::subscriber::with_default(warns.subscriber(), || {
-        run(&s.lines, None, Some(b""), &mut fake)
-    });
+    assert!(logged[0].contains("reason=secret-not-utf8"), "{logged:?}");
+    let warns = crate::diagnostics::Log::new(crate::diagnostics::WARN);
+    warns.capture(|| run(&s.lines, None, Some(b""), &mut fake));
     assert_eq!(warns.messages().len(), 1, "at WARN: {:?}", warns.messages());
 }
 
@@ -2163,14 +2126,26 @@ fn test_verify_inbound_sigv4_authenticates_retained_request_framing_fields() {
             .any(|signed| signed == name));
     }
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &inbound(&headers, &hash, amzdate), secret, now),
+        verify_inbound_sigv4(
+            &Reference,
+            &parsed,
+            &inbound(&headers, &hash, amzdate),
+            secret,
+            now
+        ),
         Ok(())
     );
     for name in ["content-length", "connection", "x-proof"] {
         let mut removed = headers.clone();
         removed.retain(|(field, _)| field != name);
         assert_eq!(
-            verify_inbound_sigv4(&parsed, &inbound(&removed, &hash, amzdate), secret, now),
+            verify_inbound_sigv4(
+                &Reference,
+                &parsed,
+                &inbound(&removed, &hash, amzdate),
+                secret,
+                now
+            ),
             Err(VerifyError::SignedHeadersMismatch),
             "missing {name}"
         );
@@ -2182,13 +2157,20 @@ fn test_verify_inbound_sigv4_authenticates_retained_request_framing_fields() {
             .1
             .push_str("-changed");
         assert_eq!(
-            verify_inbound_sigv4(&parsed, &inbound(&changed, &hash, amzdate), secret, now),
+            verify_inbound_sigv4(
+                &Reference,
+                &parsed,
+                &inbound(&changed, &hash, amzdate),
+                secret,
+                now
+            ),
             Err(VerifyError::SignatureMismatch),
             "changed {name}"
         );
     }
     assert_eq!(
         verify_inbound_sigv4(
+            &Reference,
             &parsed,
             &inbound(&headers, &hash, amzdate),
             "wrong-secret",
@@ -2306,7 +2288,10 @@ fn many_signed_headers_are_selected_in_near_linear_time() {
         amzdate,
     };
     let started = clock_start();
-    assert_eq!(verify_inbound_sigv4(&parsed, &req, secret, now), Ok(()));
+    assert_eq!(
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
+        Ok(())
+    );
     let elapsed = clock_since(started);
     assert!(
         elapsed < std::time::Duration::from_secs(5),
@@ -2361,7 +2346,7 @@ fn a_non_ascii_signed_header_name_is_refused() {
         amzdate,
     };
     assert_eq!(
-        verify_inbound_sigv4(&parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignedHeadersMismatch)
     );
 }

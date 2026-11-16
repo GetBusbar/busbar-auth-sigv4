@@ -387,7 +387,9 @@ fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
     );
     let mut r = request();
     r.body_sha256 = None;
-    let e = run(&r, &format!("AKID:{SECRET}"), Who::Own).expect_err("refused");
+    let e = run(&r, &format!("AKID:{SECRET}"), Who::Own)
+        .map(|_| ())
+        .expect_err("refused");
     assert_eq!((e.code(), e.text()), (refused::R_INVALID, NO_BODY_HASH));
 }
 
@@ -397,7 +399,7 @@ fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
 #[test]
 fn a_credential_that_cannot_sign_refuses_the_call() {
     let r = request();
-    let e = run(&r, "AKIA:", Who::Own).expect_err("refused");
+    let e = run(&r, "AKIA:", Who::Own).map(|_| ()).expect_err("refused");
     assert_eq!(
         (e.code(), e.text()),
         (
@@ -405,13 +407,17 @@ fn a_credential_that_cannot_sign_refuses_the_call() {
             "credential: the secret access key is empty"
         )
     );
-    let e = run(&r, "no-colon-at-all", Who::Own).expect_err("refused");
+    let e = run(&r, "no-colon-at-all", Who::Own)
+        .map(|_| ())
+        .expect_err("refused");
     assert_eq!(
         e.text(),
         "credential: expected ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]"
     );
     assert!(!e.text().contains("no-colon"));
-    let e = run(&r, ":secret:", Who::Caller).expect_err("refused");
+    let e = run(&r, ":secret:", Who::Caller)
+        .map(|_| ())
+        .expect_err("refused");
     assert_eq!(e.code(), refused::R_BAD_CREDENTIAL);
     assert_eq!(
         e.text(),
@@ -428,6 +434,7 @@ fn a_credential_that_cannot_sign_refuses_the_call() {
         format!("AK:{SECRET}").as_bytes(),
         Who::Own,
     )
+    .map(|_| ())
     .expect_err("refused");
     assert_eq!(e.text(), signing::AUTHORIZATION_UNSENDABLE);
 }

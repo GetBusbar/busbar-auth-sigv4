@@ -57,8 +57,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "8cd8ba2e213a7a67eb9af77ca893271d2dce91d6" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "8cd8ba2e213a7a67eb9af77ca893271d2dce91d6" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "6b3deafa69d2916a9b46bcb8271cf4646bfbd1aa" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "6b3deafa69d2916a9b46bcb8271cf4646bfbd1aa" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -167,7 +167,7 @@ ulid = "1"
 # [patch.crates-io] rows at the pin in `.busbar-ref`.
 [patch.'https://github.com/GetBusbar/busbar']
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "8cd8ba2e213a7a67eb9af77ca893271d2dce91d6" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "6b3deafa69d2916a9b46bcb8271cf4646bfbd1aa" }
 
 [patch.crates-io]
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }

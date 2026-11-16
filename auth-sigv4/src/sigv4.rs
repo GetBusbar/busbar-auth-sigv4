@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Public SigV4 path, query and time canonicalization. Credential derivation and signatures
-//! use this plugin's recipes over the SDK's sealed primitives. Test fixtures (`tests/fixtures.rs`) read signatures
-//! only through its dev-only wire sink.
+//! Public SigV4 path, query and time canonicalization, and the hex form of a digest. The
+//! credential derivation and the signatures are `recipe`'s, over the host's crypto.
 
 use std::fmt::Write as _;
 
@@ -24,28 +23,33 @@ pub const SIGV4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// The terminating scope component appended to every Credential scope and fed to the HMAC chain.
 pub const SIGNATURE_TERMINATION: &str = "aws4_request";
 
-/// Lowercase hex SHA-256 of `data`.
+/// Lowercase hex SHA-256 of `data`, through the reference crypto.
 #[cfg(test)]
 pub fn sha256_hex(data: &[u8]) -> String {
-    sha256_hex64(data).as_str().to_owned()
+    let digest = crate::crypto::Env::sha256(&crate::crypto::reference::Reference::default(), data)
+        .expect("the reference digests");
+    Hex64::of(&digest).as_str().to_owned()
 }
 
-/// A lowercase hex SHA-256, held on the stack.
+/// A lowercase hex of 32 bytes (a SHA-256 or an HMAC-SHA-256), held on the stack.
 pub(crate) struct Hex64([u8; 64]);
 
 impl Hex64 {
+    /// The 64 lowercase hex digits of `bytes`.
+    pub(crate) fn of(bytes: &[u8; 32]) -> Self {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0_u8; 64];
+        for (pair, &b) in out.chunks_exact_mut(2).zip(bytes) {
+            pair[0] = DIGITS[usize::from(b >> 4)];
+            pair[1] = DIGITS[usize::from(b & 0x0f)];
+        }
+        Hex64(out)
+    }
+
     /// The 64 hex digits.
     pub(crate) fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).expect("hex digits are ASCII")
+        std::str::from_utf8(&self.0).unwrap_or_default()
     }
-}
-
-/// Lowercase hex SHA-256 of `data`, without a heap copy.
-pub(crate) fn sha256_hex64(data: &[u8]) -> Hex64 {
-    let mut out = [0_u8; 64];
-    hex::encode_to_slice(busbar_contract::crypto::sha256(data), &mut out)
-        .expect("a SHA-256 is 64 hex digits");
-    Hex64(out)
 }
 
 /// `x-amz-date`'s basic ISO-8601 UTC form, `YYYYMMDDTHHMMSSZ`, as the inbound check parses it.

@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! SigV4 framing and key derivation owned by this auth plugin. All computed credential
-//! material stays in the SDK's guarded values, including canonicalized session tokens.
+//! SigV4 framing and key derivation owned by this auth plugin, over the host's crypto
+//! ([`Env`]): the day key is an HMAC chain, the canonical request is hashed with the host's
+//! SHA-256 and the signature is the host's HMAC over the string to sign.
 //!
-//! THE CANONICAL REQUEST'S CUSTODY: it is composed and hashed inside the SDK's wiped values
-//! ([`SealedValue`]) whenever any byte of it could be credential material: a session token, a
-//! query (a presigned URL carries its signature and token there), or the value of any signed
-//! header outside [`PUBLIC_HEADERS`] (an `x-amz-*` line can carry an SSE-C key or a forwarded
-//! token). Only when every byte is a public request fact is it streamed straight into a SHA-256
-//! context instead (the same bytes, so the same digest), with no intermediate copy. The day key,
-//! the string-to-sign's HMAC and the signature stay in the SDK's sealed values on every path.
+//! THE CANONICAL REQUEST'S CUSTODY: it is composed in a [`Canon`] (wiped on drop) because any byte
+//! of it may be credential material: a session token, a query (a presigned URL carries its
+//! signature and token there), or the value of a signed `x-amz-*` line (an SSE-C key, a forwarded
+//! token). The day key and the signature's raw bytes live in [`Key32`] (wiped on drop), and the
+//! derivation seed in [`Wiped`].
 
-use crate::inbound::X_AMZ_SECURITY_TOKEN;
-use crate::sigv4::{SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
-use crate::text::{Page, Wide};
-use busbar_contract::abi::sdk::chip::{CredentialPart as Part, Digest, Refused, SealedValue};
-use busbar_contract::abi::sdk::cred::Cred;
+use std::fmt::Write as _;
+
+use busbar_plugin_abi::host::{ct_eq, CryptoErr};
 use smallvec::SmallVec;
+
+use crate::crypto::{Env, Key32, Wiped};
+use crate::inbound::X_AMZ_SECURITY_TOKEN;
+use crate::sigv4::{Hex64, SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
+use crate::text::{Canon, Page, Wide};
 
 /// The request a signature covers. `headers` are (name, value) pairs in any order; names are
 /// case-insensitive and values are normalized here, so a caller lends what it was sent.
@@ -33,66 +35,41 @@ pub(crate) struct Aws4Request<'a, H = String> {
     pub datestamp: &'a str,
 }
 
-/// What a signature is keyed by: an operator's sealed credential, or the secret bytes a caller or
-/// the host lent for this one call (never copied: the sealed key is composed straight from them).
-#[derive(Clone, Copy)]
-pub(crate) enum Secret<'a> {
-    /// The operator's own credential, sealed at open.
-    Own(&'a Cred),
-    /// Secret bytes lent for this call.
-    Lent(&'a [u8]),
-}
-
-/// A session token, signed as the `x-amz-security-token` header.
-#[derive(Clone, Copy)]
-pub(crate) enum Token<'a> {
-    /// The operator's own token, sealed at open.
-    Own(&'a Cred),
-    /// A token lent for this call.
-    Lent(&'a str),
-}
-
 /// A signature, and the `SignedHeaders` list it covers.
 #[cfg(test)]
 pub(crate) struct Signature {
-    pub signature: SealedValue,
+    pub signature: String,
     pub signed_headers: String,
 }
 
-fn public(bytes: &[u8]) -> SealedValue {
-    SealedValue::compose(&[Part::Public(bytes)])
-}
-
-/// The day key for `date`, `region` and `service` under `secret`.
+/// The day key for `date`, `region` and `service` under the secret access key `secret`.
+///
+/// # Errors
+///
+/// The host's crypto error.
 pub(crate) fn derive_day_key(
-    secret: Secret<'_>,
+    env: &impl Env,
+    secret: &[u8],
     date: &str,
     region: &str,
     service: &str,
-) -> SealedValue {
-    let secret = match secret {
-        Secret::Own(cred) => Part::Credential(cred),
-        Secret::Lent(bytes) => Part::Public(bytes),
-    };
-    let mut key = SealedValue::compose(&[Part::Public(b"AWS4"), secret]);
-    for component in [date, region, service, SIGNATURE_TERMINATION] {
-        key = key.hmac_sha256(&public(component.as_bytes()));
+) -> Result<Key32, CryptoErr> {
+    let mut seed = Wiped(Vec::with_capacity(4 + secret.len()));
+    seed.0.extend_from_slice(b"AWS4");
+    seed.0.extend_from_slice(secret);
+    let mut key = env.hmac_sha256(&seed.0, date.as_bytes())?;
+    for component in [region, service, SIGNATURE_TERMINATION] {
+        key = env.hmac_sha256(key.as_bytes(), component.as_bytes())?;
     }
-    key
-}
-
-/// [`derive_day_key`] over a sealed credential.
-#[cfg(test)]
-pub(crate) fn day_key(secret: &Cred, date: &str, region: &str, service: &str) -> SealedValue {
-    derive_day_key(Secret::Own(secret), date, region, service)
+    Ok(key)
 }
 
 /// One header line of the canonical request: where its lowercased name and its value sit in the
-/// buffers the lines were written to, and its place in the request (a duplicate name keeps its
-/// values in request order, which [`insert_line`] keeps).
+/// buffers the lines were written to. A duplicate name keeps its values in request order, which
+/// [`insert_line`] keeps.
 struct Line {
     name: (usize, usize),
-    value: Value,
+    value: (usize, usize),
 }
 
 /// Insert `line` after every line of an equal or lesser name, so `lines` stays ordered by name as
@@ -104,18 +81,14 @@ fn insert_line(lines: &mut SmallVec<[Line; 24]>, names: &Wide, line: Line) {
     lines.insert(at, line);
 }
 
-/// A header value: normalized text in the value buffer, or the sealed session token.
-enum Value {
-    Text((usize, usize)),
-    Token,
-}
-
-/// The string to sign for `r`; the `SignedHeaders` list is written to `signed_headers`.
+/// The string to sign for `r`; the `SignedHeaders` list is written to `signed_headers`. `token`
+/// is the session token, signed as the `x-amz-security-token` line in place of any sent one.
 fn string_to_sign<H: AsRef<str>>(
+    env: &impl Env,
     r: &Aws4Request<'_, H>,
-    token: Option<Token<'_>>,
+    token: Option<&str>,
     signed_headers: &mut Page,
-) -> Result<SealedValue, Refused> {
+) -> Result<Wide, CryptoErr> {
     let mut names = Wide::new();
     let mut values = Wide::new();
     let mut lines: SmallVec<[Line; 24]> = SmallVec::new();
@@ -132,137 +105,131 @@ fn string_to_sign<H: AsRef<str>>(
             &names,
             Line {
                 name: (name_from, names.len()),
-                value: Value::Text((value_from, values.len())),
+                value: (value_from, values.len()),
             },
         );
     }
-    let mut sealed_token = None;
-    match token {
-        Some(Token::Own(cred)) => {
-            if !cred.is_text() {
-                return Err(Refused("the session token is not text"));
-            }
-            sealed_token = Some(cred.normalize_ascii_spaces());
-            let name_from = names.len();
-            names.push_str(X_AMZ_SECURITY_TOKEN);
-            insert_line(
-                &mut lines,
-                &names,
-                Line {
-                    name: (name_from, names.len()),
-                    value: Value::Token,
-                },
-            );
-        }
-        Some(Token::Lent(text)) => {
-            let (name_from, value_from) = (names.len(), values.len());
-            names.push_str(X_AMZ_SECURITY_TOKEN);
-            values.push_spaced(text);
-            insert_line(
-                &mut lines,
-                &names,
-                Line {
-                    name: (name_from, names.len()),
-                    value: Value::Text((value_from, values.len())),
-                },
-            );
-        }
-        None => {}
+    if let Some(text) = token {
+        let (name_from, value_from) = (names.len(), values.len());
+        names.push_str(X_AMZ_SECURITY_TOKEN);
+        values.push_spaced(text);
+        insert_line(
+            &mut lines,
+            &names,
+            Line {
+                name: (name_from, names.len()),
+                value: (value_from, values.len()),
+            },
+        );
     }
-    let (name_bytes, value_bytes) = (names.as_bytes(), values.as_bytes());
-    let mut canonical: SmallVec<[Part<'_>; 64]> = SmallVec::new();
-    let mut previous: Option<&[u8]> = None;
+    let mut canonical_headers = Canon::new();
+    let mut previous: Option<(usize, usize)> = None;
     for line in &lines {
-        let name = &name_bytes[line.name.0..line.name.1];
-        if previous == Some(name) {
-            canonical.push(Part::Public(b","));
+        let name = &names[line.name.0..line.name.1];
+        let same = previous.is_some_and(|(from, to)| &names[from..to] == name);
+        if same {
+            canonical_headers.push(',');
         } else {
             if previous.is_some() {
-                canonical.push(Part::Public(b"\n"));
+                canonical_headers.push('\n');
                 signed_headers.push(';');
             }
-            canonical.push(Part::Public(name));
-            canonical.push(Part::Public(b":"));
-            signed_headers.push_str(&names[line.name.0..line.name.1]);
+            canonical_headers.push_str(name);
+            canonical_headers.push(':');
+            signed_headers.push_str(name);
         }
-        match (&line.value, &sealed_token) {
-            (Value::Text(range), _) => canonical.push(Part::Public(&value_bytes[range.0..range.1])),
-            (Value::Token, Some(sealed)) => canonical.push(Part::Value(sealed)),
-            (Value::Token, None) => {}
-        }
-        previous = Some(name);
+        canonical_headers.push_str(&values[line.value.0..line.value.1]);
+        previous = Some(line.name);
     }
     if previous.is_some() {
-        canonical.push(Part::Public(b"\n"));
+        canonical_headers.push('\n');
     }
-    let canonical_headers = SealedValue::compose(&canonical);
-    let request = SealedValue::compose(&[
-        Part::Public(r.method.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.canonical_uri.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.canonical_query.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Value(&canonical_headers),
-        Part::Public(b"\n"),
-        Part::Public(signed_headers.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.payload_hash.as_bytes()),
-    ]);
-    let hash = request.digest(Digest::Sha256).hex_lower();
-    Ok(SealedValue::compose(&[
-        Part::Public(SIGV4_ALGORITHM.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.amzdate.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Public(r.datestamp.as_bytes()),
-        Part::Public(b"/"),
-        Part::Public(r.region.as_bytes()),
-        Part::Public(b"/"),
-        Part::Public(r.service.as_bytes()),
-        Part::Public(b"/"),
-        Part::Public(SIGNATURE_TERMINATION.as_bytes()),
-        Part::Public(b"\n"),
-        Part::Value(&hash),
-    ]))
+    let mut request = Canon::new();
+    for part in [
+        r.method,
+        "\n",
+        r.canonical_uri,
+        "\n",
+        r.canonical_query,
+        "\n",
+        canonical_headers.as_str(),
+        "\n",
+        signed_headers.as_str(),
+        "\n",
+        r.payload_hash,
+    ] {
+        request.push_str(part);
+    }
+    let hash = Hex64::of(&env.sha256(request.as_bytes())?);
+    let mut text = Wide::new();
+    let _ = write!(
+        text,
+        "{SIGV4_ALGORITHM}\n{}\n{}/{}/{}/{SIGNATURE_TERMINATION}\n{}",
+        r.amzdate,
+        r.datestamp,
+        r.region,
+        r.service,
+        hash.as_str()
+    );
+    Ok(text)
 }
 
-/// Sign `request` under `key`, writing the `SignedHeaders` list to `signed_headers`.
+/// Sign `request` under `key`, writing the `SignedHeaders` list to `signed_headers`: the
+/// lowercase-hex signature.
+///
+/// # Errors
+///
+/// The host's crypto error.
 pub(crate) fn sign_into<H: AsRef<str>>(
-    key: &SealedValue,
+    env: &impl Env,
+    key: &Key32,
     request: &Aws4Request<'_, H>,
-    token: Option<Token<'_>>,
+    token: Option<&str>,
     signed_headers: &mut Page,
-) -> Result<SealedValue, Refused> {
-    let text = string_to_sign(request, token, signed_headers)?;
-    Ok(key.hmac_sha256(&text).hex_lower())
+) -> Result<Hex64, CryptoErr> {
+    let text = string_to_sign(env, request, token, signed_headers)?;
+    let mac = env.hmac_sha256(key.as_bytes(), text.as_bytes())?;
+    Ok(Hex64::of(mac.as_bytes()))
 }
 
 /// [`sign_into`] with the list returned beside the signature.
 #[cfg(test)]
 pub(crate) fn sign<H: AsRef<str>>(
-    key: &SealedValue,
+    env: &impl Env,
+    key: &Key32,
     request: &Aws4Request<'_, H>,
-    token: Option<&Cred>,
-) -> Result<Signature, Refused> {
+    token: Option<&str>,
+) -> Result<Signature, CryptoErr> {
     let mut signed_headers = Page::new();
-    let signature = sign_into(key, request, token.map(Token::Own), &mut signed_headers)?;
+    let signature = sign_into(env, key, request, token, &mut signed_headers)?;
     Ok(Signature {
-        signature,
-        signed_headers: signed_headers.to_string(),
+        signature: signature.as_str().to_owned(),
+        signed_headers: signed_headers.as_str().to_owned(),
     })
 }
 
-/// Whether `presented` is the signature `request` carries under the day key `secret` derives.
+/// Whether `presented` is the signature `request` carries under the day key `secret` derives,
+/// compared in constant time.
+///
+/// # Errors
+///
+/// The host's crypto error: no verdict.
 pub(crate) fn verify<H: AsRef<str>>(
-    secret: Secret<'_>,
+    env: &impl Env,
+    secret: &[u8],
     request: &Aws4Request<'_, H>,
     presented: &str,
-) -> bool {
-    let key = derive_day_key(secret, request.datestamp, request.region, request.service);
+) -> Result<bool, CryptoErr> {
+    let key = derive_day_key(
+        env,
+        secret,
+        request.datestamp,
+        request.region,
+        request.service,
+    )?;
     let mut signed_headers = Page::new();
-    sign_into(&key, request, None, &mut signed_headers)
-        .is_ok_and(|signature| signature.verify_eq(presented.as_bytes()))
+    let signature = sign_into(env, &key, request, None, &mut signed_headers)?;
+    Ok(ct_eq(signature.as_str().as_bytes(), presented.as_bytes()))
 }
 
 #[cfg(test)]

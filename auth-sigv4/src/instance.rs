@@ -1,255 +1,508 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! ONE INSTANCE: the handles (generation data). No token cache, no waker: a sigv4 binding never
-//! mints and never pends — `tick` only pre-derives day keys ahead of midnight. Nothing of `verify`'s is kept here: no secret, no
-//! verdict, no per-ticket state (the kernel never cached a SigV4 verdict, and the secret is the
-//! host's `records.secret` answer, read on every call). The answers' memory, the instance pointer
-//! and the host tables are the contract kit's (`busbar_contract::auth_door!`), so this crate holds
-//! no per-thread or process-global store.
+//! The plugin: one instance is one outbound `sigv4` binding (IF §12.18) or one inbound verifier.
+//!
+//! A binding's config is `{style, credential: {"$secret": n}, settings}`. The instance keeps the
+//! style's params and the credential's HANDLE, never the credential: the own credential is read
+//! through custody on every call (a rotation applies at once), so the instance holds no secret, no
+//! derived key and no cache. A config with no `style` is an inbound verifier (`verify` only).
+//!
+//! `open` is the migration (round 31): [`read`] judges the config on every load path, drops the
+//! provider keys the style does not read ([`crate::migrate`]) and `settled` hands the canonical
+//! config back when anything was dropped.
 
-use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::fmt;
 
-use foldhash::HashMap;
-use smallvec::SmallVec;
+use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_abi::need::need as needs;
+use busbar_plugin_abi::need::{ChainBytes, SecretHandle};
+use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::records::{settled, tag, Full, Out, Records, Reply, Writer};
+use busbar_plugin_abi::{auth, Auth};
+use serde::{Deserialize, Serialize};
 
-use crate::signing::{CredentialView, Field, Findings, SigV4Binding, SignFacts};
+use crate::crypto::{Env, Wiped};
+use crate::inbound::{self, Issued, Judgement};
+use crate::settings_style::{self, Bag, Refusal};
+use crate::signing::{self, CredentialView, SigV4Params, SignError, SignFacts};
+use crate::sigv4::Hex64;
+use crate::{cold, migrate};
 
-/// How often `tick` re-checks the SigV4 day keys while a binding is open.
-const PREDERIVE_TICK_NS: u64 = 60 * 1_000_000_000;
-
-/// One handle: its generation and its binding.
-type Handle = (u64, Arc<SigV4Binding>);
-
-/// The handles an instance holds: each with its binding, and the handles of each generation, so
-/// that `retire` drops a generation's handles without a sweep of every other generation's.
-#[derive(Default)]
-struct Handles {
-    by_handle: HashMap<u64, Handle>,
-    by_generation: HashMap<u64, Vec<u64>>,
+/// The config's `credential`: `{"$secret": n}`, the position core wrote (IF §6.3, §12.7).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRef {
+    #[serde(rename = "$secret")]
+    n: u32,
 }
 
-/// What `fields` answers in passthrough mode when the host lent no caller credential.
-pub(crate) const NO_CALLER_CREDENTIAL: &str =
-    "sigv4 passthrough: the caller presented no credential; the request is not sent unsigned";
-
-/// Whose credential one `fields` call signs with. No `Debug`: it carries the caller's credential.
-#[derive(Clone, Copy)]
-pub(crate) enum Who<'a> {
-    /// The operator's own bound credential (`MODE_OWN`).
-    Own,
-    /// The caller's verified credential, passed per request (`MODE_PASSTHROUGH`); `None` when the
-    /// host lent none.
-    Caller(Option<&'a [u8]>),
+/// The instance's config as core bound it. Unknown keys are refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    /// The outbound style; absent = an inbound verifier.
+    #[serde(default)]
+    style: Option<String>,
+    /// The credential's secret position (absent: a passthrough-only binding).
+    #[serde(default)]
+    credential: Option<SecretRef>,
+    /// The style's settings.
+    #[serde(default)]
+    settings: Option<Bag>,
 }
 
-/// What one `fields` call on a held handle answers. No `Debug`: its fields carry credential
-/// material.
-pub(crate) enum Signed {
-    /// The fields to set, in order (never none: a request with nothing to sign with FAILS).
-    Fields(Vec<Field>),
-    /// Nothing can be signed, for this reason: a request fact the host lent that cannot be signed,
-    /// no credential of the binding's own (own mode), no caller credential or a malformed one
-    /// (passthrough), or an `Authorization` value no header may carry. The request FAILS; it is
-    /// never sent unsigned.
-    Failed(Cow<'static, str>),
+/// The canonical config `settled` hands back.
+#[derive(Serialize)]
+struct Canonical<'a> {
+    style: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential: Option<SecretRef>,
+    settings: &'a Bag,
 }
 
-/// One plugin instance: the `VerifyPlugin` and `OutboundPlugin` the door kit serves.
-pub struct SigV4 {
-    generation: AtomicU64,
-    next_handle: AtomicU64,
-    /// Each handle: its generation and its binding (kept until retire).
-    handles: RwLock<Handles>,
-    /// Whether `tick` has warned that the wall clock cannot be read (once per outage: re-armed by
-    /// the next tick that reads it).
-    clock_warned: AtomicBool,
-}
+/// The text of a config that is not the `{style, credential, settings}` shape. It never echoes
+/// what it was given.
+const CONFIG_SHAPE: &str =
+    "config: must be {\"style\": \"sigv4\", \"credential\": {\"$secret\": n}, \
+     \"settings\": {\"service\": .., \"region\": ..}}, or {} for an inbound verifier (the value is \
+     not echoed)";
+/// The refusal of a credential or settings with no style.
+const NO_STYLE: &str = "config: credential and settings need a style (an inbound verifier \
+     takes neither)";
+/// The refusal of an `outbound` call on an instance that is not a binding.
+const NOT_A_BINDING: &str = "sigv4: this instance is an inbound verifier, not an outbound binding";
 
-impl SigV4 {
-    /// An instance at `generation`.
-    pub(crate) fn new(generation: u64) -> Self {
-        Self {
-            generation: AtomicU64::new(generation),
-            next_handle: AtomicU64::new(1),
-            handles: RwLock::new(Handles::default()),
-            clock_warned: AtomicBool::new(false),
+/// The refusals' lines, one per line, as the REFUSED R_CONFIG text names the fields.
+fn lines(refusals: &[Refusal]) -> String {
+    let mut out = String::new();
+    for (i, refusal) in refusals.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
         }
+        out.push_str(&refusal.line());
     }
+    out
+}
 
-    /// `refresh`: the generation later handles belong to, stored under the handles write lock
-    /// (the lock rule, see [`Self::keep`]).
-    pub(crate) fn set_generation(&self, generation: u64) {
-        let _handles = self.handles.write().unwrap_or_else(PoisonError::into_inner);
-        self.generation.store(generation, Ordering::Release);
+/// One outbound binding: the style's params and the credential's handle.
+#[derive(Debug)]
+pub(crate) struct Binding {
+    params: SigV4Params,
+    secret: Option<SecretHandle>,
+}
+
+/// What a config comes to: the binding (none for an inbound verifier) and, when `read` dropped
+/// anything, the canonical config.
+pub(crate) struct Read {
+    binding: Option<Binding>,
+    canonical: Option<String>,
+}
+
+/// Judge a config and build what it names. The same judgement serves `check` (`opening` false: a
+/// dry run, no report) and `open`; there is no I/O in it.
+///
+/// # Errors
+///
+/// REFUSED R_CONFIG naming each finding, never a value.
+pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<Read, Fail> {
+    let parsed: Config = sonic_rs::from_slice(config)
+        .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
+    let Some(style) = parsed.style else {
+        if parsed.credential.is_some() || parsed.settings.is_some() {
+            return Err(Fail::refused_because(refused::R_CONFIG, NO_STYLE));
+        }
+        return Ok(Read {
+            binding: None,
+            canonical: None,
+        });
+    };
+    if style != settings_style::SIGV4 {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            lines(&[settings_style::unserved_style(&style)]),
+        ));
     }
-
-    /// Keep `binding` under a new handle of the current generation.
-    ///
-    /// THE LOCK RULE: the generation is read, and the handle stored, under the handles WRITE lock;
-    /// [`Self::set_generation`] (`refresh`) stores the new generation under that same lock and
-    /// [`Self::retire`] sweeps under it. The three are therefore ordered: a handle can never be
-    /// stored under a generation a retire has already swept (it would then never drop).
-    pub(crate) fn keep(&self, binding: SigV4Binding) -> u64 {
-        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        let binding = Arc::new(binding);
-        let mut handles = self.handles.write().unwrap_or_else(PoisonError::into_inner);
-        let generation = self.generation.load(Ordering::Acquire);
-        handles.by_handle.insert(handle, (generation, binding));
-        handles
-            .by_generation
-            .entry(generation)
-            .or_default()
-            .push(handle);
-        handle
-    }
-
-    /// The binding behind `handle`.
-    #[cfg(test)]
-    pub(crate) fn binding(&self, handle: u64) -> Option<Arc<SigV4Binding>> {
-        self.handles
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .by_handle
-            .get(&handle)
-            .map(|(_, b)| b.clone())
-    }
-
-    /// `f` over the binding behind `handle`, borrowed under the handles read lock (no `Arc`
-    /// clone and drop on the request path). `f` takes no handles lock.
-    fn with_binding<T>(&self, handle: u64, f: impl FnOnce(&SigV4Binding) -> T) -> Option<T> {
-        self.handles
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .by_handle
-            .get(&handle)
-            .map(|(_, b)| f(b))
-    }
-
-    /// Whether a binding for `handle` is held (no `Arc` clone).
-    pub(crate) fn has_binding(&self, handle: u64) -> bool {
-        self.handles
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .by_handle
-            .contains_key(&handle)
-    }
-
-    /// `fields`' body: sign one request on `handle` for `who` over `facts` (`Err`: why the facts
-    /// the host lent cannot be signed). `None` when this generation holds no such handle (REFUSED).
-    pub(crate) fn sign<'f>(
-        &self,
-        handle: u64,
-        who: Who<'_>,
-        facts: Result<SignFacts<'f>, &'static str>,
-    ) -> Option<Signed> {
-        let signed = self.sign_unlogged(handle, who, facts);
-        let reason = match &signed {
-            Some(Signed::Failed(reason)) => reason.as_ref(),
-            Some(Signed::Fields(_)) => return signed,
-            None => {
-                tracing::info!(
-                    module = "sigv4",
-                    handle,
-                    "sigv4 request not signed: REFUSED, no such handle (never opened, or retired)"
-                );
-                return signed;
-            }
+    let mut bag = parsed.settings.unwrap_or_default();
+    let converted = migrate::drop_forwarded(env, &mut bag, opening);
+    let params = settings_style::params(&bag)
+        .map_err(|refusals| Fail::refused_because(refused::R_CONFIG, lines(&refusals)))?;
+    let canonical = if converted {
+        let canonical = Canonical {
+            style: settings_style::SIGV4,
+            credential: parsed.credential,
+            settings: &bag,
         };
-        tracing::info!(module = "sigv4", reason, "sigv4 request not signed: FAILED");
-        signed
-    }
+        Some(
+            sonic_rs::to_string(&canonical)
+                .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?,
+        )
+    } else {
+        None
+    };
+    Ok(Read {
+        binding: Some(Binding {
+            params,
+            secret: parsed.credential.map(|c| SecretHandle(c.n)),
+        }),
+        canonical,
+    })
+}
 
-    /// [`Self::sign`]'s answer, unlogged.
-    fn sign_unlogged(
-        &self,
-        handle: u64,
-        who: Who<'_>,
-        facts: Result<SignFacts<'_>, &'static str>,
-    ) -> Option<Signed> {
-        self.with_binding(handle, |binding| Self::sign_bound(binding, who, facts))
-    }
+/// One plugin instance.
+pub struct SigV4 {
+    binding: Option<Binding>,
+    canonical: Option<String>,
+}
 
-    /// [`Self::sign_unlogged`] over the binding found.
-    fn sign_bound(
-        binding: &SigV4Binding,
-        who: Who<'_>,
-        facts: Result<SignFacts<'_>, &'static str>,
-    ) -> Signed {
-        let facts = match facts {
-            Ok(facts) => facts,
-            Err(reason) => return Signed::Failed(Cow::Borrowed(reason)),
-        };
-        let signed = match who {
-            Who::Own => binding.sign(&facts),
-            Who::Caller(None) => {
-                return Signed::Failed(Cow::Borrowed(NO_CALLER_CREDENTIAL));
-            }
-            Who::Caller(Some(caller)) => {
-                let parsed = std::str::from_utf8(caller)
-                    .map_err(|_| Findings::one("the credential is not UTF-8"))
-                    .and_then(CredentialView::parse);
-                match parsed {
-                    Ok(credential) => binding.sign_lent(credential, &facts),
-                    Err(findings) => {
-                        return Signed::Failed(Cow::Owned(crate::cold::caller_refusal(findings)));
+impl fmt::Debug for SigV4 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigV4").finish_non_exhaustive()
+    }
+}
+
+/// The reasons `outbound` refuses with when a request fact the head lent cannot be signed, one
+/// per fact and fault: the request is never sent unsigned, nor signed over facts it is not sent
+/// with.
+const NO_METHOD: &str = "sigv4 cannot sign: the host lent no method";
+const NO_AUTHORITY: &str = "sigv4 cannot sign: the host lent no authority";
+const CONTENT_TYPE_NOT_UTF8: &str = "sigv4 cannot sign: the content-type value is not UTF-8";
+const AMZ_NOT_UTF8: &str = "sigv4 cannot sign: an x-amz-* line's value is not UTF-8";
+const NO_BODY_HASH: &str = "sigv4 cannot sign: the host lent no body hash";
+
+/// The head of one upstream request, as `outbound` signs it: copies of the few facts a signature
+/// covers (the call awaits custody between reading them and signing).
+struct Head {
+    method: String,
+    authority: String,
+    path: String,
+    query: Option<String>,
+    content_type: Option<String>,
+    /// Every `x-amz-*` line and each further `content-type` line, in order.
+    signed: Vec<(String, String)>,
+    body_sha256: Option<[u8; 32]>,
+    /// The caller's credential, when core lent one (`O_CALLER_CRED`'s value), wiped on drop.
+    caller: Option<Wiped>,
+}
+
+/// The authority, path and query of `url` (`scheme://authority/path?query#fragment`): an empty
+/// path is `/`.
+fn split_url(url: &str) -> Option<(&str, &str, Option<&str>)> {
+    let rest = url.split_once("://")?.1;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(end);
+    let rest = rest.split('#').next().unwrap_or("");
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    let path = if path.is_empty() { "/" } else { path };
+    (!authority.is_empty()).then_some((authority, path, query.filter(|q| !q.is_empty())))
+}
+
+/// Whether `name` is an `x-amz-*` line.
+fn is_amz(name: &str) -> bool {
+    name.len() > 6 && name.as_bytes()[..6].eq_ignore_ascii_case(b"x-amz-")
+}
+
+/// A refusal of a request the head makes unsignable.
+fn invalid(text: &'static str) -> Fail {
+    Fail::refused_because(refused::R_INVALID, text)
+}
+
+/// The head `outbound` was called with: `O_METHOD`, `O_URL`, `PAIR*`, `O_BODY_SHA256?`,
+/// `O_CALLER_CRED*`; every other record (the facts, a scope, a grant) is not this style's.
+fn parse_head(bytes: &[u8]) -> Result<Head, Fail> {
+    let mut method = String::new();
+    let mut url = String::new();
+    let mut content_type: Option<String> = None;
+    let mut signed: Vec<(String, String)> = Vec::new();
+    let mut body_sha256 = None;
+    let mut caller = None;
+    for next in Records::new(bytes) {
+        let rec = next.map_err(Fail::from)?;
+        match rec.tag {
+            auth::tag::O_METHOD => method = String::from(rec.text().map_err(Fail::from)?),
+            auth::tag::O_URL => url = String::from(rec.text().map_err(Fail::from)?),
+            tag::PAIR => {
+                let (name, value) = rec.pair().map_err(Fail::from)?;
+                if name.eq_ignore_ascii_case("content-type") {
+                    let value =
+                        std::str::from_utf8(value).map_err(|_| invalid(CONTENT_TYPE_NOT_UTF8))?;
+                    match content_type {
+                        None => content_type = Some(String::from(value)),
+                        Some(_) => signed.push((String::from("content-type"), String::from(value))),
                     }
+                } else if is_amz(name) {
+                    let value = std::str::from_utf8(value).map_err(|_| invalid(AMZ_NOT_UTF8))?;
+                    signed.push((String::from(name), String::from(value)));
                 }
             }
-        };
-        match signed {
-            Ok(fields) => Signed::Fields(fields),
-            Err(reason) => Signed::Failed(Cow::Borrowed(reason)),
-        }
-    }
-
-    /// `retire`: drop the handles opened at `generation`.
-    pub(crate) fn retire(&self, generation: u64) {
-        let mut handles = self.handles.write().unwrap_or_else(PoisonError::into_inner);
-        let Some(opened) = handles.by_generation.remove(&generation) else {
-            return;
-        };
-        for handle in opened {
-            handles.by_handle.remove(&handle);
-        }
-    }
-
-    /// `tick`: pre-derive every live binding's day keys ahead of midnight, at the host's wall-clock
-    /// `now` (seconds since the epoch). `None`: the clock cannot be read, so no key is derived
-    /// (never 1970's), and the first such tick of each outage warns.
-    ///
-    /// Answers the next tick (`now_ns` plus the tick interval) ALWAYS, on both paths: the schedule
-    /// runs from the instance's open, before any binding exists, and a `0` would end it for good
-    /// (`TickOut::next_tick_ns`), leaving a later binding's day keys to be derived on the request
-    /// path.
-    pub(crate) fn tick_at(&self, now_ns: u64, now: Option<u64>) -> u64 {
-        let next = now_ns.saturating_add(PREDERIVE_TICK_NS);
-        let Some(now) = now else {
-            if !self.clock_warned.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    module = "sigv4",
-                    "the host wall clock is unavailable: the SigV4 day keys are not \
-                     pre-derived (each request derives its own)"
-                );
+            auth::tag::O_BODY_SHA256 => {
+                body_sha256 = <[u8; 32]>::try_from(rec.body).ok();
             }
-            return next;
-        };
-        self.clock_warned.store(false, Ordering::Relaxed);
-        let mut bindings: SmallVec<[Arc<SigV4Binding>; 16]> = SmallVec::new();
-        bindings.extend(
-            self.handles
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .by_handle
-                .values()
-                .map(|(_, b)| b.clone()),
-        );
-        for b in &bindings {
-            b.prederive(now);
+            auth::tag::O_CALLER_CRED => {
+                let (header, value) = rec.pair().map_err(Fail::from)?;
+                caller = Some(Wiped(Vec::from(caller_token(header, value))));
+            }
+            _ => {}
         }
-        next
+    }
+    if method.is_empty() {
+        return Err(invalid(NO_METHOD));
+    }
+    let Some((authority, path, query)) = split_url(&url) else {
+        return Err(invalid(NO_AUTHORITY));
+    };
+    Ok(Head {
+        method,
+        authority: String::from(authority),
+        path: String::from(path),
+        query: query.map(String::from),
+        content_type,
+        signed,
+        body_sha256,
+        caller,
+    })
+}
+
+/// The bearer scheme a caller's `authorization` value may carry: the credential is the token after
+/// it.
+const BEARER_SCHEME: &[u8] = b"bearer ";
+
+/// The credential inside the lent value: an `authorization` value loses its `Bearer ` scheme word,
+/// any other header's value is the credential as it came.
+fn caller_token<'a>(header: &str, value: &'a [u8]) -> &'a [u8] {
+    if header.eq_ignore_ascii_case("authorization") {
+        if let Some((scheme, token)) = value.split_at_checked(BEARER_SCHEME.len()) {
+            if scheme.eq_ignore_ascii_case(BEARER_SCHEME) {
+                return token;
+            }
+        }
+    }
+    value
+}
+
+/// Whose credential a signature is made with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Who {
+    /// The binding's own, read through custody.
+    Own,
+    /// The caller's, lent for this call.
+    Caller,
+}
+
+impl Who {
+    /// The refusal of a credential no signature can be made with.
+    fn refusal(self, text: String) -> Fail {
+        match self {
+            Who::Own => Fail::refused_because(refused::R_CONFIG, text),
+            Who::Caller => Fail::refused_because(refused::R_BAD_CREDENTIAL, text),
+        }
+    }
+
+    /// The prefix and separator of the refusal's lines.
+    fn style(self) -> (&'static str, &'static str) {
+        match self {
+            Who::Own => ("credential", "\n"),
+            Who::Caller => ("caller credential", "; "),
+        }
+    }
+}
+
+/// Sign `head` at `now` (seconds since the epoch) with the credential text `raw`, and write the
+/// fields to set.
+fn answer(
+    env: &impl Env,
+    now: u64,
+    binding: &Binding,
+    head: &Head,
+    raw: &[u8],
+    who: Who,
+) -> Result<Reply, Fail> {
+    let (prefix, sep) = who.style();
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Err(who.refusal(cold::refusal(
+            prefix,
+            sep,
+            signing::Findings::one("the credential is not UTF-8"),
+        )));
+    };
+    let credential = CredentialView::parse(text)
+        .map_err(|findings| who.refusal(cold::refusal(prefix, sep, findings)))?;
+    let Some(body_sha256) = head.body_sha256 else {
+        return Err(invalid(NO_BODY_HASH));
+    };
+    let payload_hash = Hex64::of(&body_sha256);
+    let mut amz: Vec<(&str, &str)> = Vec::with_capacity(head.signed.len());
+    for (name, value) in &head.signed {
+        amz.push((name.as_str(), value.as_str()));
+    }
+    let facts = SignFacts {
+        method: &head.method,
+        host: &head.authority,
+        path: &head.path,
+        query: head.query.as_deref(),
+        content_type: head.content_type.as_deref(),
+        amz_headers: &amz,
+        payload_hash: payload_hash.as_str(),
+        timestamp_epoch: now,
+    };
+    if let Some(unread) = &binding.params.region_unread {
+        // Warn on every signature scoped to the default region, naming the host the request goes to.
+        env.note(level::WARN, &cold::unread_line(&head.authority, unread));
+    }
+    let fields = signing::sign(env, &binding.params, credential, &facts).map_err(|e| match e {
+        SignError::Unsendable => {
+            Fail::refused_because(refused::R_CONFIG, signing::AUTHORIZATION_UNSENDABLE)
+        }
+        SignError::Crypto(e) => Fail::from(e),
+    })?;
+    let mut reply = Reply::new();
+    for (name, value) in &fields {
+        reply.put_pair(auth::tag::SET_HEADER, name, &value.0)?;
+    }
+    // A per-request credential is never cached (`STYLE_PER_REQUEST`): core ignores the fact.
+    reply.put_fact(auth::F_CACHE_S, 0)?;
+    Ok(reply)
+}
+
+/// The body of the `D_STYLE_FLAGS` item for `sigv4`: `MaskRec { mask }` (little-endian `u64`), then
+/// the style word. The credential is bound to one request, so core never caches or shares it.
+pub(crate) fn style_flags() -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + settings_style::SIGV4.len());
+    body.extend_from_slice(&auth::STYLE_PER_REQUEST.to_le_bytes());
+    body.extend_from_slice(settings_style::SIGV4.as_bytes());
+    body
+}
+
+/// The id prefix of a credential this plugin's `D_ISSUED_KIND` issues (the AWS long-term key shape).
+pub(crate) const ISSUED_ID_PREFIX: &str = "AKIA";
+/// The whole AccessKeyId's length, prefix included.
+pub(crate) const ISSUED_ID_LEN: u32 = 20;
+/// The symbols of an AccessKeyId after its prefix.
+pub(crate) const ISSUED_ID_ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+/// The secret access key's length.
+pub(crate) const ISSUED_SECRET_LEN: u32 = 40;
+/// The symbols of the secret access key (the base64 alphabet).
+pub(crate) const ISSUED_SECRET_ALPHABET: &str =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// The body of the `D_ISSUED_SHAPE` item: `IssuedShapeRec { id_len, secret_len }` (little-endian
+/// `u32`s), then exactly three nested TEXT records: the id prefix, the id alphabet, the secret
+/// alphabet. Core draws every symbol from `busbar_crypto` randomness and names no format of its own.
+pub(crate) fn issued_shape() -> Vec<u8> {
+    let mut tail = Reply::new();
+    for text in [ISSUED_ID_PREFIX, ISSUED_ID_ALPHABET, ISSUED_SECRET_ALPHABET] {
+        // A few dozen bytes into an empty reply: it never fills.
+        let _ = tail.put_text(tag::TEXT, text);
+    }
+    let mut body = Vec::with_capacity(8 + tail.as_bytes().len());
+    body.extend_from_slice(&ISSUED_ID_LEN.to_le_bytes());
+    body.extend_from_slice(&ISSUED_SECRET_LEN.to_le_bytes());
+    body.extend_from_slice(tail.as_bytes());
+    body
+}
+
+impl Open for SigV4 {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let read = config.with(|bytes| read(h, bytes, true))?;
+        Ok(Self {
+            binding: read.binding,
+            canonical: read.canonical,
+        })
+    }
+
+    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+        match &self.canonical {
+            Some(bag) => settled::config(w, bag.as_bytes()),
+            None => Ok(()),
+        }
+    }
+
+    /// Judge the config only. This plugin names no endpoint: it never opens or fetches anything.
+    fn check(h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        read(h, config, false).map(|_| ())
+    }
+
+    fn describe(d: &mut Describe<'_>) {
+        d.methods(auth::M_VERIFY | auth::M_OUTBOUND)
+            .facts(auth::FB_NEEDS_BODY | auth::FB_NEEDS_BODY_HASH | auth::FB_PASSTHROUGH)
+            .schema(crate::CONFIG_SCHEMA)
+            .secret_path("/credential");
+        // The credential lines `verify` reads: core strips them upstream whatever the verdict.
+        d.item_text(auth::tag::D_CRED_HEADER, inbound::AUTHORIZATION);
+        d.item_text(auth::tag::D_CRED_HEADER, inbound::X_AMZ_SECURITY_TOKEN);
+        // The credential core issues for this plugin, and its shape.
+        d.item_text(auth::tag::D_ISSUED_KIND, inbound::CREDENTIAL_KIND);
+        d.item(auth::tag::D_ISSUED_SHAPE, &issued_shape());
+        // The one outbound style, and what it consumes.
+        d.item_text(auth::tag::D_OUTBOUND_STYLE, settings_style::SIGV4);
+        d.item(auth::tag::D_STYLE_FLAGS, &style_flags());
+    }
+}
+
+impl Auth for SigV4 {
+    /// The inbound SigV4 check (`inbound::judge`), in its order. Once the request is well formed
+    /// the plugin asks core for the credential it issued under the AccessKeyId (`ISSUED_WANTED`)
+    /// and is called again with it; the verdict is never cached and carries no replay claim.
+    fn verify(&self, h: &Host, req: &auth::AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
+        let headers = req.headers.get();
+        let mut lines: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.len());
+        for pair in headers {
+            lines.push((pair.name.get().as_bytes(), pair.value.get()));
+        }
+        let query = req.query.get();
+        let request = inbound::Request {
+            method: req.method.get().as_bytes(),
+            path: req.path.get().as_bytes(),
+            query: (!query.is_empty()).then_some(query.as_bytes()),
+            lines,
+            body: Some(req.body.get()),
+            now: req.now_s,
+            authority: req.authority.get().as_bytes(),
+        };
+        let issued = if req.flags & auth::REQ_ISSUED_LOOKED_UP != 0 {
+            Issued::Looked(req.issued.get())
+        } else {
+            Issued::Asked
+        };
+        match inbound::judge(h, &request, issued) {
+            Judgement::Pass => Err(Fail::refused(auth::NOT_MINE)),
+            Judgement::Reject => Err(Fail::refused(auth::BAD_CREDENTIAL)),
+            Judgement::Wanted(id) => {
+                out.put_text(auth::tag::ISSUED_WANTED, id)?;
+                Ok(())
+            }
+            Judgement::Identity(subject) => {
+                out.put_text(tag::ID_SUBJECT, &subject)?;
+                out.put_fact(auth::F_CACHE_S, 0)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// THE ONE PER-REQUEST CALL, both credential modes: a caller's credential lent with the call
+    /// signs the request at once; otherwise the own credential is read through custody and signs
+    /// it. A credential that cannot sign refuses the call, never sends the request unsigned.
+    async fn outbound(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+        let Some(binding) = &self.binding else {
+            return Err(Fail::refused_because(refused::R_CONFIG, NOT_A_BINDING));
+        };
+        let head = req.with(parse_head)?;
+        if let Some(caller) = &head.caller {
+            return answer(h, h.now_s(), binding, &head, &caller.0, Who::Caller);
+        }
+        let Some(handle) = binding.secret else {
+            return Err(Fail::refused_because(
+                refused::R_CONFIG,
+                signing::NO_OWN_CREDENTIAL,
+            ));
+        };
+        let secret = needs::secret(handle).await.map_err(Fail::from)?;
+        let raw: &[u8] = &secret;
+        answer(h, h.now_s(), binding, &head, raw, Who::Own)
     }
 }
 

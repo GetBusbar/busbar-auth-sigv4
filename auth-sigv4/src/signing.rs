@@ -121,7 +121,7 @@ impl From<CryptoErr> for SignError {
 
 /// The findings against a credential that cannot sign, in the order they are reported: at most one
 /// each for the access key id, the secret and the session token, or the shape alone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Findings(pub(crate) [Option<&'static str>; 3]);
 
 impl Findings {

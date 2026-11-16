@@ -22,8 +22,8 @@ pub(crate) type Stamp = Text<[u8; 32]>;
 pub(crate) type Page = Text<[u8; 256]>;
 /// Header names and values, an `Authorization` prefix: spills past 512 bytes.
 pub(crate) type Wide = Text<[u8; 512]>;
-/// A date or a payload hash carried in a field: spills past 64 bytes.
-pub(crate) type Short = Text<[u8; 64]>;
+/// A canonical request or its header block, which may carry credential material: spills past 1 KiB.
+pub(crate) type Canon = Text<[u8; 1024]>;
 
 impl<A: Array<Item = u8>> Text<A> {
     /// Empty text.
@@ -36,13 +36,6 @@ impl<A: Array<Item = u8>> Text<A> {
     /// The text.
     pub(crate) fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes).unwrap_or_default()
-    }
-
-    /// Text holding `s`.
-    pub(crate) fn of(s: &str) -> Self {
-        let mut text = Self::new();
-        text.push_str(s);
-        text
     }
 
     /// Append `c`.

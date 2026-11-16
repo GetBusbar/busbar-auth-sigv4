@@ -5,6 +5,8 @@
 # dependency-policy exceptions listed below.
 [graph]
 all-features = false
+# IF 15 rule 0: dev edges (busbar-plugin-test and what it pulls in) are governed by rule 1b alone.
+exclude-dev = true
 
 [advisories]
 version = 2

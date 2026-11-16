@@ -1,992 +1,465 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE HANDLE BOOKKEEPING AND `fields`' BODY ([`SigV4::sign`]), both credential modes — no mint,
-//! no wire, no waiting ticket: a sigv4 binding signs synchronously. The frames around it (the
-//! fields written under the short-buffer rule, a FAILED call's reason) are the contract kit's, driven through the real loader by the `-plugin` crate's conformance script.
+//! THE INSTANCE: the config judgement (`read`, the one `open` and `check` share, with the
+//! migration folded into it), the head `outbound` parses and the answer it writes, both credential
+//! modes, over the reference crypto. The whole call, custody read included, runs through the SDK
+//! auth suite in the plugin crate's `tests/suite.rs`.
 
 use super::*;
-use crate::settings_style as style;
-use crate::signing::SigningCredential;
-use crate::sigv4::sha256_hex;
-use busbar_contract::abi::auth::{MODE_OWN, MODE_PASSTHROUGH};
-use busbar_contract::abi::mechanism::call::Outcome;
+use crate::crypto::reference::{take_lines, Reference};
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::host::level;
 
-const SETTINGS: &str = r#"{"service":"svc","region":"us-east-1"}"#;
+const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+const NOW: u64 = 1_440_938_160;
+const SCOPE: &str = r#"{"service":"svc","region":"us-east-1"}"#;
 
-/// Whose credential `mode` signs with: the caller's (`caller`, none when empty) in passthrough.
-fn who(mode: u32, caller: &str) -> Who<'_> {
-    if mode == MODE_PASSTHROUGH {
-        Who::Caller((!caller.is_empty()).then_some(caller.as_bytes()))
-    } else {
-        Who::Own
+fn read_ok(config: &str, opening: bool) -> Read {
+    match read(&Reference, config.as_bytes(), opening) {
+        Ok(read) => read,
+        Err(e) => panic!("{config}: refused: {}", e.text()),
     }
 }
 
-/// What a `fields` call answers for `signed`: its outcome, whether it set any field, and a FAILED
-/// call's reason (empty otherwise).
-fn answered(signed: Option<Signed>) -> (Outcome, bool, String) {
-    match signed {
-        None => (Outcome::Refused, false, String::new()),
-        Some(Signed::Failed(reason)) => (Outcome::Failed, false, reason.into_owned()),
-        Some(Signed::Fields(fields)) => (Outcome::Ready, !fields.is_empty(), String::new()),
+fn refusal(config: &str) -> (u32, String) {
+    match read(&Reference, config.as_bytes(), true) {
+        Ok(_) => panic!("{config}: opened"),
+        Err(e) => (e.code(), e.text().to_string()),
     }
-}
-
-fn fields(s: &SigV4, handle: u64, mode: u32, caller: &str) -> (Outcome, bool) {
-    let (outcome, signed, _) = fields_said(s, handle, mode, caller);
-    (outcome, signed)
-}
-
-/// The facts the host lends for every call here, over `hash`.
-fn facts_over(hash: &str) -> SignFacts<'_> {
-    // The host lends the walked request's method on every call.
-    SignFacts {
-        method: "POST",
-        host: "runtime.signer.example",
-        path: "/model/m/converse",
-        query: None,
-        content_type: None,
-        payload_hash: hash,
-        timestamp_epoch: 1_440_938_160,
-        amz_headers: &[],
-    }
-}
-
-/// [`fields`], with a FAILED call's reason.
-fn fields_said(s: &SigV4, handle: u64, mode: u32, caller: &str) -> (Outcome, bool, String) {
-    answered(signed_as(s, handle, mode, caller))
-}
-
-/// What [`SigV4::sign`] answers on `handle` for `mode` and `caller`, unreduced.
-fn signed_as(s: &SigV4, handle: u64, mode: u32, caller: &str) -> Option<Signed> {
-    // The facts lend the payload hash to the answer, so it outlives the call.
-    const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    assert_eq!(sha256_hex(b""), EMPTY_HASH);
-    s.sign(handle, who(mode, caller), Ok(facts_over(EMPTY_HASH)))
-}
-
-/// The value of field `name` among `signed`'s fields, none when it is not set.
-fn field_of(signed: Option<Signed>, name: &str) -> Option<String> {
-    match signed {
-        Some(Signed::Fields(fields)) => crate::fixtures::plain(fields)
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str().to_owned()),
-        _ => panic!("the handle signs"),
-    }
-}
-
-/// The `authorization` field among `signed`'s fields.
-fn authorization_of(signed: Option<Signed>) -> String {
-    match signed {
-        Some(Signed::Fields(fields)) => crate::fixtures::plain(fields)
-            .into_iter()
-            .find(|(n, _)| n == "authorization")
-            .map(|(_, v)| v)
-            .expect("an authorization is set"),
-        _ => panic!("the handle signs"),
-    }
-}
-
-fn open(s: &SigV4, cred: Option<&str>) -> u64 {
-    let binding = style::open_binding(
-        style::SIGV4,
-        cred.map(str::as_bytes),
-        Some(SETTINGS.as_bytes()),
-    )
-    .expect("the binding opens");
-    s.keep(binding)
 }
 
 #[test]
-fn own_mode_signs_with_the_operator_credential_and_passthrough_with_the_callers() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let caller_owned = open(&s, Some("AKIDCALLER:CALLERSECRET"));
-    let hash = sha256_hex(b"");
-    let authorization = |handle, who| {
-        authorization_of(s.sign(
-            handle,
-            who,
-            Ok(SignFacts {
-                method: "POST",
-                host: "runtime.signer.example",
-                path: "/model/m/converse",
-                query: None,
-                content_type: None,
-                payload_hash: &hash,
-                timestamp_epoch: 1_440_938_160,
-                amz_headers: &[],
-            }),
-        ))
-    };
-    let caller = authorization(handle, Who::Caller(Some(b"AKIDCALLER:CALLERSECRET")));
-    let own = authorization(handle, Who::Own);
-    assert!(caller.contains("Credential=AKIDCALLER/"), "{caller}");
-    assert!(own.contains("Credential=AKIDEXAMPLE/"), "{own}");
-    assert_eq!(caller, authorization(caller_owned, Who::Own));
-    assert_ne!(
-        caller.rsplit("Signature=").next(),
-        own.rsplit("Signature=").next()
-    );
-    assert_eq!(fields(&s, handle, MODE_OWN, ""), (Outcome::Ready, true));
+fn an_empty_config_is_an_inbound_verifier() {
+    let read = read_ok("{}", true);
+    assert!(read.binding.is_none() && read.canonical.is_none());
+    assert_eq!(refusal(r#"{"settings":{}}"#).0, refused::R_CONFIG);
     assert_eq!(
-        fields(&s, handle, MODE_PASSTHROUGH, "AKIDCALLER:CALLERSECRET"),
-        (Outcome::Ready, true),
-        "the caller's own credential signs, independent of the operator's binding"
-    );
-
-    assert_eq!(
-        fields_said(&s, handle, MODE_PASSTHROUGH, ""),
-        (Outcome::Failed, false, NO_CALLER_CREDENTIAL.to_string()),
-        "no caller credential: nothing to sign with, so the request fails with the reason"
+        refusal(r#"{"credential":{"$secret":1}}"#).0,
+        refused::R_CONFIG
     );
 }
 
-/// r1-test0-1 / r1-test1-4: in passthrough on a handle that holds its own operator credential, the
-/// CALLER's credential signs: its access key id in the scope, its own signature (the one a fresh
-/// binding over that caller computes), its own session token, and never the operator's. Two callers
-/// on one handle share nothing.
 #[test]
-fn passthrough_on_a_keyed_handle_signs_with_each_callers_own_credential() {
-    let s = SigV4::new(1);
-    let operator = "AKIDEXAMPLE:SECRET";
-    let handle = open(&s, Some(operator));
-    let params = style::open_binding(
-        style::SIGV4,
-        Some(operator.as_bytes()),
-        Some(SETTINGS.as_bytes()),
-    )
-    .expect("the binding opens")
-    .params()
-    .clone();
-    let hash = sha256_hex(b"");
-    let reference = |caller: &str| {
-        let credential = SigningCredential::parse(caller).expect("a good caller credential");
-        let fields = SigV4Binding::new(params.clone(), Some(credential))
-            .sign(&facts_over(&hash))
-            .expect("signs");
-        crate::fixtures::plain(fields)
-            .iter()
-            .find(|(n, _)| n == "authorization")
-            .map(|(_, v)| v.as_str().to_owned())
-            .expect("an authorization")
-    };
-
-    let own = authorization_of(signed_as(&s, handle, MODE_OWN, ""));
-    assert!(own.contains("Credential=AKIDEXAMPLE/"), "{own}");
-
-    let a = "AKIDCALLER:CALLERSECRET:TOKENA";
-    let b = "AKIDOTHER:OTHERSECRET:TOKENB";
-    let auth_a = authorization_of(signed_as(&s, handle, MODE_PASSTHROUGH, a));
-    assert!(auth_a.contains("Credential=AKIDCALLER/"), "{auth_a}");
-    assert!(!auth_a.contains("AKIDEXAMPLE"), "{auth_a}");
-    assert_ne!(auth_a, own, "the caller's signature is not the operator's");
-    assert_eq!(
-        auth_a,
-        reference(a),
-        "signed with exactly the caller's credential"
-    );
-
-    let auth_b = authorization_of(signed_as(&s, handle, MODE_PASSTHROUGH, b));
-    assert!(auth_b.contains("Credential=AKIDOTHER/"), "{auth_b}");
-    assert_ne!(auth_b, auth_a, "two callers do not share a day key");
-    assert_ne!(auth_b, own);
-    assert_eq!(auth_b, reference(b));
-
-    assert_eq!(
-        field_of(
-            signed_as(&s, handle, MODE_PASSTHROUGH, b),
-            "x-amz-security-token"
-        )
-        .as_deref(),
-        Some("TOKENB"),
-        "the caller's own session token"
-    );
-    assert_eq!(
-        field_of(
-            signed_as(&s, handle, MODE_PASSTHROUGH, a),
-            "x-amz-security-token"
-        )
-        .as_deref(),
-        Some("TOKENA")
-    );
-    // The operator binding is undisturbed afterwards.
-    assert_eq!(authorization_of(signed_as(&s, handle, MODE_OWN, "")), own);
-}
-
-/// Owner-signed 2026-10-30 (owner sign-off queue): "sigv4 with no credential is a passthrough-only
-/// binding and is allowed; a malformed credential is still refused at open." So `open_outbound`
-/// with NO credential answers a READY handle; own-mode `fields` on it FAILS with the reason (was:
-/// READY with no field); passthrough with a good caller credential signs; and a malformed own
-/// credential is refused at open, never bound.
-#[test]
-fn a_keyless_binding_fails_in_own_mode_but_still_serves_passthrough() {
-    let s = SigV4::new(1);
-    let handle = open(&s, None);
+fn a_binding_keeps_its_params_and_the_credentials_handle_only() {
+    let config = format!(r#"{{"style":"sigv4","credential":{{"$secret":7}},"settings":{SCOPE}}}"#);
+    let read = read_ok(&config, true);
+    let binding = read.binding.expect("a binding");
+    assert_eq!(binding.params.service, "svc");
+    assert_eq!(binding.params.region, "us-east-1");
+    assert_eq!(binding.secret, Some(SecretHandle(7)));
     assert!(
-        <SigV4 as busbar_contract::abi::sdk::auth_outbound::OutboundPlugin>::outbound_ready(
-            &s, handle
-        ),
-        "the keyless binding is a READY handle"
+        read.canonical.is_none(),
+        "a canonical config is a fixed point"
     );
+    let keyless = read_ok(&format!(r#"{{"style":"sigv4","settings":{SCOPE}}}"#), true);
+    assert_eq!(keyless.binding.expect("a binding").secret, None);
+}
+
+/// The provider keys core forwards are dropped with one report line each on `open`, and the
+/// canonical config handed back holds none of them; a dry run (`check`) reports nothing.
+#[test]
+fn forwarded_provider_keys_are_dropped_with_one_report_line_each() {
+    let config = r#"{"style":"sigv4","credential":{"$secret":2},"settings":{"service":"svc","region":"us-east-1","token_url":"https://x","scope":"s","subject":"u"}}"#;
+    let _ = take_lines();
+    let read = read_ok(config, true);
+    let lines = take_lines();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (key, (at, line)) in ["token_url", "scope", "subject"].iter().zip(
+        // dropped in FORWARDED_KEYS order: token_url, token_uri, scope, subject
+        lines.iter(),
+    ) {
+        assert_eq!(*at, level::INFO);
+        assert!(line.starts_with(&format!("settings.{key}:")), "{line}");
+        assert!(!line.contains("https://x"), "a value leaked: {line}");
+    }
+    let canonical = read.canonical.expect("something was dropped");
     assert_eq!(
-        fields_said(&s, handle, MODE_OWN, ""),
-        (
-            Outcome::Failed,
-            false,
-            crate::signing::NO_OWN_CREDENTIAL.to_string()
-        ),
-        "no operator credential: the request is not sent unsigned"
+        serde_json::from_str::<serde_json::Value>(&canonical).expect("JSON"),
+        serde_json::json!({
+            "style": "sigv4",
+            "credential": {"$secret": 2},
+            "settings": {"service": "svc", "region": "us-east-1"},
+        })
     );
-    assert_eq!(
-        fields(&s, handle, MODE_PASSTHROUGH, "AKIDCALLER:CALLERSECRET"),
-        (Outcome::Ready, true)
-    );
-    let refused = style::open_binding(
-        style::SIGV4,
-        Some(b"not-a-valid-key"),
-        Some(SETTINGS.as_bytes()),
-    )
-    .expect_err("a malformed own credential is refused at open");
-    assert_eq!(
-        refused.iter().map(style::Refusal::line).collect::<Vec<_>>(),
-        ["credential: expected ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]"]
-    );
+    // The canonical config is a fixed point: nothing is dropped or handed back again.
+    let again = read_ok(&canonical, true);
+    assert!(again.canonical.is_none());
+    assert!(take_lines().is_empty());
+    // A dry run converts the same and reports nothing.
+    let dry = read_ok(config, false);
+    assert!(dry.canonical.is_some());
+    assert!(take_lines().is_empty());
 }
 
 #[test]
-fn an_unsendable_or_malformed_credential_is_refused_at_open_or_fails_its_request() {
-    for operator in ["AKID:SECRET:TOK\r\nEN", "not-a-valid-key"] {
-        assert!(
-            style::open_binding(
-                style::SIGV4,
-                Some(operator.as_bytes()),
-                Some(SETTINGS.as_bytes())
-            )
-            .is_err(),
-            "{operator:?} is refused at open"
-        );
-    }
-    let s = SigV4::new(1);
-    let quiet = open(&s, Some("AKID:SECRET:CLEAN"));
-    assert_eq!(fields(&s, quiet, MODE_OWN, ""), (Outcome::Ready, true));
-    for (caller, reason) in [
-        (
-            "AKID:SECRET:TOK\r\nEN",
-            "caller credential: the session token holds a byte no header value may carry",
-        ),
-        (
-            "not-a-valid-key",
-            "caller credential: expected ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]",
-        ),
-        (
-            ":",
-            "caller credential: the access key id is empty; caller credential: the secret \
-             access key is empty",
-        ),
+fn a_config_in_no_known_shape_is_refused_without_echoing_it() {
+    for bad in [
+        "not json",
+        "[1]",
+        "null",
+        r#"{"style":"sigv4","stile":"x"}"#,
+        r#"{"style":"sigv4","credential":{"$secret":"hunter2"},"settings":{}}"#,
     ] {
-        assert_eq!(
-            fields_said(&s, quiet, MODE_PASSTHROUGH, caller),
-            (Outcome::Failed, false, reason.to_string()),
-            "{caller:?}"
-        );
+        let (code, text) = refusal(bad);
+        assert_eq!(code, refused::R_CONFIG, "{bad}");
+        assert!(text.starts_with("config: must be"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
     }
+    let (code, text) = refusal(&format!(r#"{{"style":"kerberos","settings":{SCOPE}}}"#));
+    assert_eq!(code, refused::R_CONFIG);
     assert_eq!(
-        answered(s.sign(
-            quiet,
-            Who::Caller(Some(&[0xff_u8][..])),
-            Ok(SignFacts {
-                method: "POST",
-                host: "h",
-                path: "/p",
-                query: None,
-                content_type: None,
-                payload_hash: &sha256_hex(b""),
-                timestamp_epoch: 1,
-                amz_headers: &[],
-            })
-        )),
-        (
-            Outcome::Failed,
-            false,
-            "caller credential: the credential is not UTF-8".to_string()
-        )
+        text,
+        "settings: outbound auth style `kerberos` is not served by this plugin"
+    );
+    let (_, text) = refusal(r#"{"style":"sigv4","settings":{}}"#);
+    assert_eq!(
+        text,
+        "settings.service: required for sigv4 signing\nsettings.region: required for sigv4 signing"
     );
 }
 
+/// The `D_ISSUED_SHAPE` body: the two lengths, then exactly three nested TEXT records (the id
+/// prefix, the id alphabet, the secret alphabet), byte-equal to the 1.5.5 marks.
 #[test]
-fn retire_drops_the_generations_handles() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    s.retire(1);
-    assert_eq!(fields(&s, handle, MODE_OWN, ""), (Outcome::Refused, false));
-}
-
-#[test]
-fn tick_answers_its_next_tick_with_or_without_an_open_binding() {
-    let s = SigV4::new(1);
-    let minute = 60 * 1_000_000_000;
+fn the_issued_shape_is_the_1_5_5_marks() {
+    let body = issued_shape();
+    assert_eq!(body[..4], 20_u32.to_le_bytes());
+    assert_eq!(body[4..8], 40_u32.to_le_bytes());
+    let texts: Vec<&str> = Records::new(&body[8..])
+        .map(|rec| {
+            let rec = rec.expect("a record");
+            assert_eq!(rec.tag, tag::TEXT);
+            rec.text().expect("text")
+        })
+        .collect();
     assert_eq!(
-        s.tick_at(1_000, None),
-        1_000 + minute,
-        "no binding open yet: the schedule goes on, a minute on"
+        texts,
+        [
+            "AKIA",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        ]
     );
-    open(&s, Some("AKIDEXAMPLE:SECRET"));
-    assert_eq!(s.tick_at(1_000, None), 1_000 + minute);
-    assert_eq!(s.tick_at(1_000, Some(1_440_938_160)), 1_000 + minute);
-    assert_eq!(s.tick_at(u64::MAX - 1, None), u64::MAX, "saturates");
 }
 
-/// The walked request a `fields` call is lent: its method, path (as sent) and query, and the
-/// header envelope it is sent with (`STYLE_NEEDS_HEADERS`).
-struct Walked {
-    method: &'static str,
-    path: &'static str,
-    query: Option<&'static str>,
-    content_type: Option<&'static str>,
+/// The `D_STYLE_FLAGS` body: `STYLE_PER_REQUEST`, then the style word.
+#[test]
+fn the_style_flags_say_per_request() {
+    let body = style_flags();
+    assert_eq!(body[..8], auth::STYLE_PER_REQUEST.to_le_bytes());
+    assert_eq!(&body[8..], b"sigv4");
 }
 
-/// The `authorization` field `fields` sets for `walked` on the operator's binding `handle`.
-fn authorization(s: &SigV4, handle: u64, walked: &Walked) -> String {
-    let hash = sha256_hex(b"");
-    let headers: Vec<(&[u8], &[u8])> = walked
-        .content_type
-        .map(|ct| (&b"Content-Type"[..], ct.as_bytes()))
-        .into_iter()
-        .collect();
-    let facts = SignFacts {
-        method: walked.method,
-        host: "runtime.signer.example",
-        path: walked.path,
-        query: walked.query.filter(|q| !q.is_empty()),
-        content_type: crate::sent_content_type(headers).expect("text"),
-        payload_hash: &hash,
-        timestamp_epoch: 1_440_938_160,
-        amz_headers: &[],
-    };
-    authorization_of(s.sign(handle, Who::Own, Ok(facts)))
+#[test]
+fn a_url_splits_into_authority_path_and_query() {
+    assert_eq!(
+        split_url("https://bedrock-runtime.eu-west-1.amazonaws.com/model/m/converse?a=1#f"),
+        Some((
+            "bedrock-runtime.eu-west-1.amazonaws.com",
+            "/model/m/converse",
+            Some("a=1")
+        ))
+    );
+    assert_eq!(
+        split_url("http://svc.example:8080"),
+        Some(("svc.example:8080", "/", None))
+    );
+    assert_eq!(
+        split_url("https://svc.example?x=1"),
+        Some(("svc.example", "/", Some("x=1")))
+    );
+    assert_eq!(
+        split_url("https://svc.example/p?"),
+        Some(("svc.example", "/p", None))
+    );
+    assert_eq!(split_url("https:///p"), None);
+    assert_eq!(split_url("/p"), None);
 }
 
-/// The `authorization` AWS computes for a request with this canonical method, URI and query over
-/// `signed` (beside `host` and the two `x-amz-*` fields), its empty body signed.
-fn expected(
-    method: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    signed: &[(&str, &str)],
-) -> String {
-    let hash = crate::sigv4::sha256_hex(b"");
-    let mut headers: Vec<(String, String)> = signed
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect();
-    headers.push(("host".to_string(), "runtime.signer.example".to_string()));
-    headers.push(("x-amz-content-sha256".to_string(), hash.clone()));
-    headers.push(("x-amz-date".to_string(), "20150830T123600Z".to_string()));
+#[test]
+fn a_caller_authorization_loses_its_bearer_word() {
+    assert_eq!(caller_token("Authorization", b"Bearer AK:S"), b"AK:S");
+    assert_eq!(caller_token("authorization", b"bEaReR AK:S"), b"AK:S");
+    assert_eq!(caller_token("authorization", b"AK:S"), b"AK:S");
+    assert_eq!(caller_token("x-other", b"Bearer AK:S"), b"Bearer AK:S");
+}
+
+/// One `outbound` request's records, as core writes them.
+struct Request<'a> {
+    method: &'a str,
+    url: &'a str,
+    headers: Vec<(&'a str, &'a [u8])>,
+    body_sha256: Option<[u8; 32]>,
+    caller: Option<(&'a str, &'a [u8])>,
+}
+
+fn request<'a>() -> Request<'a> {
+    Request {
+        method: "POST",
+        url: "https://svc.us-east-1.amazonaws.com/model/m/converse",
+        headers: vec![("content-type", b"application/json")],
+        body_sha256: Some(sha256(b"{}")),
+        caller: None,
+    }
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    use crate::crypto::Env;
+    Reference.sha256(data).expect("digests")
+}
+
+fn bytes(r: &Request<'_>) -> Vec<u8> {
+    let mut w = Reply::new();
+    w.put_text(auth::tag::O_METHOD, r.method).expect("room");
+    w.put_text(auth::tag::O_URL, r.url).expect("room");
+    for (name, value) in &r.headers {
+        w.put_pair(tag::PAIR, name, value).expect("room");
+    }
+    if let Some(sha) = &r.body_sha256 {
+        w.put(auth::tag::O_BODY_SHA256, sha).expect("room");
+    }
+    if let Some((header, value)) = r.caller {
+        w.put_pair(auth::tag::O_CALLER_CRED, header, value)
+            .expect("room");
+    }
+    w.put_fact(auth::F_MIN_VALID_S, 60).expect("room");
+    w.as_bytes().to_vec()
+}
+
+fn binding() -> Binding {
+    Binding {
+        params: SigV4Params {
+            service: "svc".into(),
+            region: "us-east-1".into(),
+            region_unread: None,
+        },
+        secret: Some(SecretHandle(1)),
+    }
+}
+
+/// The `SET_HEADER` fields of an answer, and its facts.
+fn fields(reply: &Reply) -> (Vec<(String, String)>, Vec<(u32, u64)>) {
+    let mut set = Vec::new();
+    let mut facts = Vec::new();
+    for rec in Records::new(reply.as_bytes()) {
+        let rec = rec.expect("a record");
+        if rec.tag == auth::tag::SET_HEADER {
+            let (name, value) = rec.pair().expect("a pair");
+            set.push((
+                name.to_string(),
+                String::from_utf8(value.to_vec()).expect("text"),
+            ));
+        } else if rec.tag == tag::FACT {
+            let fact: busbar_plugin_abi::records::FactRec = rec.pod().expect("a fact");
+            facts.push((fact.key, fact.value));
+        }
+    }
+    (set, facts)
+}
+
+fn run(r: &Request<'_>, raw: &str, who: Who) -> Result<Reply, Fail> {
+    let head = parse_head(&bytes(r))?;
+    answer(&Reference, NOW, &binding(), &head, raw.as_bytes(), who)
+}
+
+fn authorization_for(access_key: &str, secret: &str, r: &Request<'_>) -> String {
+    let hash = crate::sigv4::sha256_hex(b"{}");
+    let host = "svc.us-east-1.amazonaws.com";
+    let signed_over = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        ("host".to_string(), host.to_string()),
+        ("x-amz-content-sha256".to_string(), hash.clone()),
+        ("x-amz-date".to_string(), "20150830T123600Z".to_string()),
+    ];
     let (signature, signed_headers) = crate::fixtures::sign_v4(
-        "SECRET",
+        secret,
         "us-east-1",
         "svc",
-        method,
-        canonical_uri,
-        canonical_query,
-        &headers,
+        r.method,
+        "/model/m/converse",
+        "",
+        &signed_over,
         &hash,
         "20150830T123600Z",
         "20150830",
     );
     format!(
-        "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/svc/aws4_request, \
+        "AWS4-HMAC-SHA256 Credential={access_key}/20150830/us-east-1/svc/aws4_request, \
          SignedHeaders={signed_headers}, Signature={signature}"
     )
 }
 
 #[test]
-fn fields_signs_the_walked_requests_method_and_query() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let walked = Walked {
-        method: "GET",
-        path: "/foundation-models",
-        query: Some("byProvider=anthropic&byOutputModality=TEXT"),
-        content_type: Some("application/json"),
-    };
+fn the_own_credential_signs_the_head_core_built() {
+    let r = request();
+    let reply = run(&r, &format!("AKIDEXAMPLE:{SECRET}"), Who::Own).expect("signs");
+    let (set, facts) = fields(&reply);
     assert_eq!(
-        authorization(&s, handle, &walked),
-        expected(
-            "GET",
-            "/foundation-models",
-            "byOutputModality=TEXT&byProvider=anthropic",
-            &[("content-type", "application/json")],
-        )
+        set.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["authorization", "x-amz-date", "x-amz-content-sha256"]
     );
+    assert_eq!(set[0].1, authorization_for("AKIDEXAMPLE", SECRET, &r));
+    assert_eq!(set[1].1, "20150830T123600Z");
+    assert_eq!(set[2].1, crate::sigv4::sha256_hex(b"{}"));
+    // A per-request credential states F_CACHE_S 0; core ignores it (STYLE_PER_REQUEST).
+    assert_eq!(facts, [(auth::F_CACHE_S, 0)]);
 }
 
 #[test]
-fn fields_signs_the_double_encoded_canonical_uri() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let walked = Walked {
-        method: "POST",
-        path: "/model/anthropic.claude-3-haiku-20240307-v1%3A0/converse",
-        query: None,
-        content_type: Some("application/json"),
-    };
-    assert_eq!(
-        authorization(&s, handle, &walked),
-        expected(
-            "POST",
-            "/model/anthropic.claude-3-haiku-20240307-v1%253A0/converse",
-            "",
-            &[("content-type", "application/json")],
-        )
-    );
+fn a_caller_credential_signs_the_same_way() {
+    let mut r = request();
+    r.caller = Some(("authorization", b"Bearer CALLERID:calleR/secret"));
+    let head = parse_head(&bytes(&r)).expect("parses");
+    let lent = head.caller.as_ref().expect("a caller credential");
+    assert_eq!(lent.0, b"CALLERID:calleR/secret");
+    let reply = answer(&Reference, NOW, &binding(), &head, &lent.0, Who::Caller).expect("signs");
+    let (set, _) = fields(&reply);
+    assert_eq!(set[0].1, authorization_for("CALLERID", "calleR/secret", &r));
 }
 
 #[test]
-fn an_s3_binding_signs_the_path_encoded_once() {
-    let s = SigV4::new(1);
-    let settings = r#"{"service":"s3","region":"us-east-1"}"#;
-    let binding = style::open_binding(
-        style::SIGV4,
-        Some(b"AKIDEXAMPLE:SECRET"),
-        Some(settings.as_bytes()),
+fn the_head_is_parsed_for_what_a_signature_covers() {
+    let mut r = request();
+    r.headers = vec![
+        ("content-type", b"application/json"),
+        ("grpc-timeout", b"5S"),
+        ("content-length", b"2"),
+        ("X-Amz-Meta-A", b"v"),
+        ("content-type", b"text/plain"),
+    ];
+    r.url = "https://svc.example/p/q?b=2&a=1";
+    let head = parse_head(&bytes(&r)).expect("parses");
+    assert_eq!(head.method, "POST");
+    assert_eq!(head.authority, "svc.example");
+    assert_eq!(head.path, "/p/q");
+    assert_eq!(head.query.as_deref(), Some("b=2&a=1"));
+    assert_eq!(head.content_type.as_deref(), Some("application/json"));
+    // Every x-amz-* line and each further content-type line; never grpc-timeout or content-length.
+    assert_eq!(
+        head.signed,
+        [
+            ("X-Amz-Meta-A".to_string(), "v".to_string()),
+            ("content-type".to_string(), "text/plain".to_string()),
+        ]
+    );
+    assert_eq!(head.body_sha256, Some(sha256(b"{}")));
+}
+
+#[test]
+fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
+    let mut r = request();
+    r.method = "";
+    assert_eq!(
+        parse_head(&bytes(&r))
+            .map(|_| ())
+            .expect_err("refused")
+            .text(),
+        NO_METHOD
+    );
+    let mut r = request();
+    r.url = "/just/a/path";
+    assert_eq!(
+        parse_head(&bytes(&r))
+            .map(|_| ())
+            .expect_err("refused")
+            .text(),
+        NO_AUTHORITY
+    );
+    let mut r = request();
+    r.headers.push(("content-type", &[0xff]));
+    r.headers.remove(0);
+    assert_eq!(
+        parse_head(&bytes(&r))
+            .map(|_| ())
+            .expect_err("refused")
+            .text(),
+        CONTENT_TYPE_NOT_UTF8
+    );
+    let mut r = request();
+    r.headers.push(("x-amz-meta-a", &[0xff]));
+    assert_eq!(
+        parse_head(&bytes(&r))
+            .map(|_| ())
+            .expect_err("refused")
+            .text(),
+        AMZ_NOT_UTF8
+    );
+    let mut r = request();
+    r.body_sha256 = None;
+    let e = run(&r, &format!("AKID:{SECRET}"), Who::Own).expect_err("refused");
+    assert_eq!((e.code(), e.text()), (refused::R_INVALID, NO_BODY_HASH));
+}
+
+/// A credential that cannot sign refuses the call, never sends the request unsigned: an own
+/// credential as `R_CONFIG` `credential:` lines, a caller's as `R_BAD_CREDENTIAL`; neither names
+/// a byte of the credential.
+#[test]
+fn a_credential_that_cannot_sign_refuses_the_call() {
+    let r = request();
+    let e = run(&r, "AKIA:", Who::Own).expect_err("refused");
+    assert_eq!(
+        (e.code(), e.text()),
+        (
+            refused::R_CONFIG,
+            "credential: the secret access key is empty"
+        )
+    );
+    let e = run(&r, "no-colon-at-all", Who::Own).expect_err("refused");
+    assert_eq!(
+        e.text(),
+        "credential: expected ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]"
+    );
+    assert!(!e.text().contains("no-colon"));
+    let e = run(&r, ":secret:", Who::Caller).expect_err("refused");
+    assert_eq!(e.code(), refused::R_BAD_CREDENTIAL);
+    assert_eq!(
+        e.text(),
+        "caller credential: the access key id is empty; caller credential: the session token is empty"
+    );
+    let mut bad = binding();
+    bad.params.service = "svc\u{7f}".into();
+    let head = parse_head(&bytes(&r)).expect("parses");
+    let e = answer(
+        &Reference,
+        NOW,
+        &bad,
+        &head,
+        format!("AK:{SECRET}").as_bytes(),
+        Who::Own,
     )
-    .expect("the binding opens");
-    let handle = s.keep(binding);
-    let hash = sha256_hex(b"");
-    for (wire, canonical) in [
-        ("/bucket/key%3A1", "/bucket/key%3A1"),
-        ("/bucket/a%2fb c", "/bucket/a%2Fb%20c"),
-        ("/bucket//a/./b", "/bucket//a/./b"),
-    ] {
-        let facts = SignFacts {
-            method: "GET",
-            host: "bucket.s3.amazonaws.com",
-            path: wire,
-            query: None,
-            content_type: None,
-            payload_hash: &hash,
-            timestamp_epoch: 1_440_938_160,
-            amz_headers: &[],
-        };
-        let headers = [
-            ("host".to_string(), "bucket.s3.amazonaws.com".to_string()),
-            ("x-amz-content-sha256".to_string(), hash.clone()),
-            ("x-amz-date".to_string(), "20150830T123600Z".to_string()),
-        ];
-        let (signature, signed_headers) = crate::fixtures::sign_v4(
-            "SECRET",
-            "us-east-1",
-            "s3",
-            "GET",
-            canonical,
-            "",
-            &headers,
-            &hash,
-            "20150830T123600Z",
-            "20150830",
-        );
-        assert_eq!(
-            authorization_of(s.sign(handle, Who::Own, Ok(facts))),
-            format!(
-                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/s3/aws4_request, \
-                 SignedHeaders={signed_headers}, Signature={signature}"
-            ),
-            "{wire}"
-        );
+    .expect_err("refused");
+    assert_eq!(e.text(), signing::AUTHORIZATION_UNSENDABLE);
+}
+
+/// Core's `region_unread` warning is logged with each signature, naming the host.
+#[test]
+fn a_defaulted_region_warns_on_every_signature() {
+    let r = request();
+    let mut b = binding();
+    b.params.region_unread = Some("could not derive the signing region".into());
+    let head = parse_head(&bytes(&r)).expect("parses");
+    let _ = take_lines();
+    for _ in 0..2 {
+        answer(
+            &Reference,
+            NOW,
+            &b,
+            &head,
+            format!("AK:{SECRET}").as_bytes(),
+            Who::Own,
+        )
+        .expect("signs");
     }
-}
-
-/// The outbound signer reaches the same S3 rule as the inbound check: a binding scoped to each
-/// S3 signing name signs the path encoded once, never normalized; one scoped to a name that only
-/// opens with `s3` signs it normalized and encoded twice.
-#[test]
-fn every_s3_signing_name_binding_signs_the_path_encoded_once() {
-    let hash = sha256_hex(b"");
-    let wire = "/bucket//./key%3A1";
-    for (service, canonical) in [
-        ("s3", wire),
-        ("s3-outposts", wire),
-        ("s3-object-lambda", wire),
-        ("s3express", wire),
-        ("s3control", "/bucket/key%253A1"),
-    ] {
-        let s = SigV4::new(1);
-        let settings = format!(r#"{{"service":"{service}","region":"us-east-1"}}"#);
-        let binding = style::open_binding(
-            style::SIGV4,
-            Some(b"AKIDEXAMPLE:SECRET"),
-            Some(settings.as_bytes()),
-        )
-        .expect("the binding opens");
-        let handle = s.keep(binding);
-        let facts = SignFacts {
-            method: "GET",
-            host: "bucket.s3.amazonaws.com",
-            path: wire,
-            query: None,
-            content_type: None,
-            payload_hash: &hash,
-            timestamp_epoch: 1_440_938_160,
-            amz_headers: &[],
-        };
-        let headers = [
-            ("host".to_string(), "bucket.s3.amazonaws.com".to_string()),
-            ("x-amz-content-sha256".to_string(), hash.clone()),
-            ("x-amz-date".to_string(), "20150830T123600Z".to_string()),
-        ];
-        let (signature, signed_headers) = crate::fixtures::sign_v4(
-            "SECRET",
-            "us-east-1",
-            service,
-            "GET",
-            canonical,
-            "",
-            &headers,
-            &hash,
-            "20150830T123600Z",
-            "20150830",
-        );
-        assert_eq!(
-            authorization_of(s.sign(handle, Who::Own, Ok(facts))),
-            format!(
-                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/{service}/aws4_request, \
-                 SignedHeaders={signed_headers}, Signature={signature}"
-            ),
-            "{service}"
-        );
-    }
-}
-
-#[test]
-fn fields_signs_the_content_type_only_as_sent() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let mut walked = Walked {
-        method: "POST",
-        path: "/model/m/converse",
-        query: None,
-        content_type: None,
-    };
-    assert_eq!(
-        authorization(&s, handle, &walked),
-        expected("POST", "/model/m/converse", "", &[]),
-        "none sent, none signed"
-    );
-    walked.content_type = Some("application/x-amz-json-1.1");
-    assert_eq!(
-        authorization(&s, handle, &walked),
-        expected(
-            "POST",
-            "/model/m/converse",
-            "",
-            &[("content-type", "application/x-amz-json-1.1")],
-        ),
-        "the sent value, signed"
-    );
-}
-
-#[test]
-fn fields_signs_the_query_in_its_canonical_encoding() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let walked = Walked {
-        method: "GET",
-        path: "/foundation-models",
-        query: Some("prefix=a/b:c&marker=x%2fy&k=%7E&flag"),
-        content_type: None,
-    };
-    assert_eq!(
-        authorization(&s, handle, &walked),
-        expected(
-            "GET",
-            "/foundation-models",
-            "flag=&k=~&marker=x%2Fy&prefix=a%2Fb%3Ac",
-            &[],
-        )
-    );
-}
-
-/// An already canonical query is signed unchanged: encoding is idempotent over the canonical form.
-#[test]
-fn fields_signs_an_already_canonical_query_unchanged() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let walked = Walked {
-        method: "GET",
-        path: "/foundation-models",
-        query: Some("marker=x%2Fy&prefix=a%2Fb%3Ac"),
-        content_type: None,
-    };
-    assert_eq!(
-        authorization(&s, handle, &walked),
-        expected(
-            "GET",
-            "/foundation-models",
-            "marker=x%2Fy&prefix=a%2Fb%3Ac",
-            &[],
-        )
-    );
-}
-
-#[test]
-fn the_head_the_transport_completes_signs_to_1_5_5s_bytes() {
-    const VECTOR: &str = "AWS4-HMAC-SHA256 \
-        Credential=AKIDEXAMPLE/20150830/us-east-1/svc/aws4_request, \
-        SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, \
-        Signature=758de1b14d97b1d58b6307ff4c2924f7bdb3cbe3773ed02f7329925faee62472";
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let body: &[u8] = br#"{"messages":[]}"#;
-    let hash = sha256_hex(body);
-    let line = |name: &'static str, value: &'static str| (name.as_bytes(), value.as_bytes());
-    let sign = |head: &[(&'static [u8], &'static [u8])]| {
-        let facts = SignFacts {
-            method: "POST",
-            host: "runtime.signer.example",
-            path: "/model/m/converse",
-            query: None,
-            content_type: crate::sent_content_type(head.iter().copied()).expect("text"),
-            payload_hash: &hash,
-            timestamp_epoch: 1_440_938_160,
-            amz_headers: &crate::sent_signing_headers(head.iter().copied()).expect("text"),
-        };
-        authorization_of(s.sign(handle, Who::Own, Ok(facts)))
-    };
-    let plane_only = [line("content-type", "application/json")];
-    let completed = [
-        line("content-type", "application/json"),
-        line("host", "runtime.signer.example"),
-        line("accept", "*/*"),
-    ];
-    assert_eq!(sign(&plane_only), VECTOR, "1.5.5's signature");
-    assert_eq!(
-        sign(&completed),
-        VECTOR,
-        "the transport's host and accept lines leave the signature 1.5.5's"
-    );
-}
-
-/// `outbound_ready` is true for a handle this generation holds and for no other: not for one never
-/// opened, not for one whose generation was retired.
-#[test]
-fn outbound_ready_is_false_for_an_unknown_or_retired_handle() {
-    use busbar_contract::abi::sdk::auth_outbound::OutboundPlugin;
-    let s = SigV4::new(1);
-    assert!(!s.outbound_ready(7), "never opened");
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    assert!(s.outbound_ready(handle));
-    assert!(!s.outbound_ready(handle + 1), "a handle never handed out");
-    s.retire(1);
-    assert!(!s.outbound_ready(handle), "its generation was retired");
-}
-
-/// `tick` pre-derives each live binding's key for today, so the first request of the day finds it
-/// held rather than deriving it on the request path; within the hour before UTC midnight, tomorrow's
-/// too. The wall-clock time is passed explicitly (N, audit round 1: never the test's own clock, so
-/// the answer does not depend on when the test runs).
-#[test]
-fn tick_holds_todays_day_key_on_each_open_binding() {
-    const NOON: u64 = 1_440_938_160;
-    const LATE: u64 = 1_440_977_400;
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let binding = s.binding(handle).expect("the binding is held");
-    assert!(binding.held().is_empty(), "nothing derived before a tick");
-    s.tick_at(1_000, Some(NOON));
-    assert_eq!(binding.held(), ["20150830"]);
-    s.tick_at(2_000, Some(LATE));
-    assert_eq!(binding.held(), ["20150830", "20150831"]);
-}
-
-#[test]
-fn a_multibyte_service_is_refused_at_open() {
-    let settings = r#"{"service":"ébedrock","region":"us-east-1"}"#;
-    let refused = crate::settings_style::open_binding(
-        "sigv4",
-        Some(b"AKID:SECRET"),
-        Some(settings.as_bytes()),
-    )
-    .expect_err("the binding is refused");
-    assert_eq!(
-        refused.iter().map(style::Refusal::line).collect::<Vec<_>>(),
-        ["settings.service: not an AWS service name (1 to 64 of a-z, 0-9 and -)"]
-    );
-}
-
-#[test]
-fn no_length_line_is_ever_signed() {
-    const VECTOR: &str = "AWS4-HMAC-SHA256 \
-        Credential=AKIDEXAMPLE/20150830/us-east-1/svc/aws4_request, \
-        SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, \
-        Signature=758de1b14d97b1d58b6307ff4c2924f7bdb3cbe3773ed02f7329925faee62472";
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let hash = sha256_hex(br#"{"messages":[]}"#);
-    let line = |name: &'static str, value: &'static str| (name.as_bytes(), value.as_bytes());
-    let heads: [&[(&[u8], &[u8])]; 4] = [
-        &[line("content-type", "application/json")],
-        &[
-            line("content-type", "application/json"),
-            line("content-length", "15"),
-        ],
-        &[
-            line("content-type", "application/json"),
-            line("content-length", "0"),
-        ],
-        &[
-            line("content-type", "application/json"),
-            line("host", "runtime.signer.example"),
-            line("accept", "*/*"),
-            line("content-length", "15"),
-        ],
-    ];
-    for head in heads {
-        let facts = SignFacts {
-            method: "POST",
-            host: "runtime.signer.example",
-            path: "/model/m/converse",
-            query: None,
-            content_type: crate::sent_content_type(head.iter().copied()).expect("text"),
-            payload_hash: &hash,
-            timestamp_epoch: 1_440_938_160,
-            amz_headers: &crate::sent_signing_headers(head.iter().copied()).expect("text"),
-        };
-        let authorization = authorization_of(s.sign(handle, Who::Own, Ok(facts)));
-        let signed = authorization
-            .split("SignedHeaders=")
-            .nth(1)
-            .and_then(|r| r.split(',').next())
-            .expect("a SignedHeaders list");
+    let lines = take_lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (at, line) in &lines {
+        assert_eq!(*at, level::WARN);
+        assert!(line.contains("svc.us-east-1.amazonaws.com"), "{line}");
         assert!(
-            !signed.split(';').any(|h| h == "content-length"),
-            "no length line is signed: {authorization}"
+            line.contains("could not derive the signing region"),
+            "{line}"
         );
-        assert_eq!(
-            authorization, VECTOR,
-            "a head with or without a length line signs to 1.5.5's bytes"
-        );
+        assert!(!line.contains(SECRET), "the secret leaked: {line}");
     }
-}
-
-#[test]
-fn a_failed_fields_call_is_logged_once_without_the_credential() {
-    let s = SigV4::new(1);
-    let h = open(&s, None);
-    let cap = crate::diagnostics::Log::new(tracing::Level::DEBUG);
-    tracing::subscriber::with_default(cap.subscriber(), || {
-        fields(&s, h, MODE_PASSTHROUGH, "AKIDLOGGED:SECRETLOGGED:TOK\r\nEN");
-        fields(&s, h, MODE_OWN, "");
-        fields(&s, h, MODE_PASSTHROUGH, "AKIDCLEAN:SECRETCLEAN");
-    });
-    let logged = cap.messages();
-    assert_eq!(logged.len(), 2, "{logged:?}");
-    assert!(
-        logged.iter().all(|l| l.contains("module=\"sigv4\"")),
-        "{logged:?}"
-    );
-    assert!(
-        logged[0].contains("caller credential: the session token holds a byte"),
-        "{logged:?}"
-    );
-    assert!(
-        logged[1].contains("holds no credential of its own"),
-        "{logged:?}"
-    );
-    for secret in ["AKIDLOGGED", "SECRETLOGGED", "SECRETCLEAN"] {
-        assert!(
-            !logged.join("\n").contains(secret),
-            "{secret} leaked: {logged:?}"
-        );
-    }
-}
-
-#[test]
-fn a_non_s3_binding_signs_the_normalized_path() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    for (wire, canonical) in [
-        ("//example//", "/example/"),
-        ("/example/..", "/"),
-        ("/example1/example2/../..", "/"),
-        ("/./", "/"),
-        ("/./example", "/example"),
-        ("//", "/"),
-        ("/a/b/../c%3A", "/a/c%253A"),
-        ("/a/b/.", "/a/b/"),
-    ] {
-        let walked = Walked {
-            method: "GET",
-            path: wire,
-            query: None,
-            content_type: None,
-        };
-        assert_eq!(
-            authorization(&s, handle, &walked),
-            expected("GET", canonical, "", &[]),
-            "{wire}"
-        );
-    }
-}
-
-#[test]
-fn a_clock_that_cannot_be_read_skips_the_prederive_and_warns_once() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let binding = s.binding(handle).expect("the binding is held");
-    let cap = crate::diagnostics::Log::new(tracing::Level::WARN);
-    let next = tracing::subscriber::with_default(cap.subscriber(), || {
-        let next = s.tick_at(1_000, None);
-        s.tick_at(2_000, None);
-        next
-    });
-    assert!(next > 1_000, "the schedule goes on");
-    assert!(
-        binding.held().is_empty(),
-        "no key derived: {:?}",
-        binding.held()
-    );
-    let warned = cap.messages();
-    assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(warned[0].contains("module=\"sigv4\""), "{warned:?}");
-}
-
-#[test]
-fn a_clock_that_recovers_then_fails_again_warns_again() {
-    let s = SigV4::new(1);
-    open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let cap = crate::diagnostics::Log::new(tracing::Level::WARN);
-    tracing::subscriber::with_default(cap.subscriber(), || {
-        s.tick_at(1_000, None);
-        s.tick_at(2_000, None);
-        s.tick_at(3_000, Some(1_440_938_160));
-        s.tick_at(4_000, None);
-        s.tick_at(5_000, None);
-    });
-    let warned = cap.messages();
-    assert_eq!(warned.len(), 2, "one WARN per outage: {warned:?}");
-    assert!(
-        warned
-            .iter()
-            .all(|w| w.contains("wall clock is unavailable")),
-        "{warned:?}"
-    );
-}
-
-#[test]
-fn a_fields_call_on_an_unknown_or_retired_handle_is_logged() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    s.retire(1);
-    let cap = crate::diagnostics::Log::new(tracing::Level::DEBUG);
-    tracing::subscriber::with_default(cap.subscriber(), || {
-        assert_eq!(fields(&s, 999, MODE_OWN, ""), (Outcome::Refused, false));
-        assert_eq!(fields(&s, handle, MODE_OWN, ""), (Outcome::Refused, false));
-    });
-    let logged = cap.messages();
-    assert_eq!(logged.len(), 2, "{logged:?}");
-    assert!(
-        logged[0].contains("module=\"sigv4\"") && logged[0].contains("handle=999"),
-        "{logged:?}"
-    );
-    assert!(
-        logged[1].contains(&format!("handle={handle}")),
-        "{logged:?}"
-    );
-}
-
-#[test]
-fn a_handle_kept_while_the_generation_moves_takes_the_new_generation() {
-    let s = Arc::new(SigV4::new(1));
-    let guard = s.handles.write().unwrap();
-    let kept = {
-        let s = s.clone();
-        std::thread::spawn(move || {
-            let binding = style::open_binding(
-                style::SIGV4,
-                Some(b"AKIDEXAMPLE:SECRET"),
-                Some(SETTINGS.as_bytes()),
-            )
-            .unwrap();
-            s.keep(binding)
-        })
-    };
-    while s.next_handle.load(Ordering::Relaxed) == 1 && !kept.is_finished() {
-        std::thread::yield_now();
-    }
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    assert!(!kept.is_finished(), "keep() waits on the held handles lock");
-    s.generation.store(2, Ordering::Release);
-    drop(guard);
-    let handle = kept.join().unwrap();
-    s.retire(1);
-    assert!(
-        s.binding(handle).is_some(),
-        "kept after the move: generation 2's"
-    );
-    s.retire(2);
-    assert!(s.binding(handle).is_none());
-}
-
-#[test]
-fn keep_refresh_retire_are_ordered() {
-    use busbar_contract::abi::sdk::auth_outbound::OutboundPlugin;
-    let s = SigV4::new(1);
-    let a = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    s.refresh(b"{}", &[], 2).unwrap();
-    let b = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    s.retire(1);
-    let held: Vec<u64> = s
-        .handles
-        .read()
-        .unwrap()
-        .by_handle
-        .values()
-        .map(|(g, _)| *g)
-        .collect();
-    assert_eq!(held, [2]);
-    assert!(s.binding(a).is_none() && s.binding(b).is_some());
-}
-
-/// A request sent with two `content-type` lines and an `x-amz-*` line signs every one of them, as
-/// the header walk `fields` makes finds them: the repeated content type joins the first in order
-/// (AWS's comma-joined value), and lines SigV4 does not sign (`accept`) stay out.
-#[test]
-fn every_sent_content_type_and_amz_line_is_signed() {
-    let s = SigV4::new(1);
-    let handle = open(&s, Some("AKIDEXAMPLE:SECRET"));
-    let hash = sha256_hex(b"");
-    let head: [(&[u8], &[u8]); 4] = [
-        (b"Content-Type", b"application/json"),
-        (b"accept", b"*/*"),
-        (b"X-Amz-Meta-Tag", b"blue"),
-        (b"content-type", b"charset=utf-8"),
-    ];
-    let amz = crate::sent_signing_headers(head.iter().copied()).expect("text");
-    let facts = SignFacts {
-        method: "GET",
-        host: "runtime.signer.example",
-        path: "/",
-        query: None,
-        content_type: crate::sent_content_type(head.iter().copied()).expect("text"),
-        payload_hash: &hash,
-        timestamp_epoch: 1_440_938_160,
-        amz_headers: &amz,
-    };
-    assert_eq!(
-        authorization_of(s.sign(handle, Who::Own, Ok(facts))),
-        expected(
-            "GET",
-            "/",
-            "",
-            &[
-                ("content-type", "application/json"),
-                ("content-type", "charset=utf-8"),
-                ("x-amz-meta-tag", "blue"),
-            ],
-        )
-    );
 }

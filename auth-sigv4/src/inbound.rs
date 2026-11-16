@@ -10,18 +10,18 @@
 //! value, quoted or not, as the outbound signer does); the structural gate before the body is
 //! checked; and the credential check (the signed-header prefilter, `UNSIGNED-PAYLOAD` refused, the
 //! body hash against the signed `x-amz-content-sha256` in constant time, the dummy-secret rule).
-//! The HMAC chain and the key derivation are the contract SDK's; the canonical URI and query and
+//! The HMAC chain and the key derivation are `recipe`'s, over the host's crypto; the canonical URI and query and
 //! the algorithm tokens are the outbound signer's (`crate::sigv4`), shared.
 //!
-//! The AccessKeyId is looked up through the host's `records.secret` service
-//! ([`SecretSource`]), which answers an empty secret, not live, for an id it does not hold, in
-//! the time it answers a known one. The full constant-time verification ALWAYS runs, over the
+//! The AccessKeyId is looked up through core's issued credentials (`ISSUED_WANTED`, [`Issued`]),
+//! which answer an empty secret, not live, for an id core does not hold, in the time they answer
+//! a known one. The full constant-time verification ALWAYS runs, over the
 //! plugin's own dummy for a secret that is not live, and only (signature verified AND live)
 //! admits: an unknown id, a disabled or revoked key and a bad signature reject alike.
 //!
 //! Every failure is one answer ([`Judgement::Reject`]): the kernel maps it to its one opaque 401.
 //! The reason never reaches the client: [`judge`] names a coarse category in the plugin's OWN log
-//! (module `sigv4`; an end-user decline at `info`, a host read failure at `warn`). Pre-secret
+//! (an end-user decline at `info`, a host failure at `warn`). Pre-secret
 //! structural and body gates use fixed descriptive reasons; secret-read and signature-stage
 //! failures include the escaped, capped AccessKeyId. The signature-stage reasons share one category,
 //! so the log does not tell an unknown AccessKeyId from a bad signature either. No secret, no
@@ -29,16 +29,19 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use smallvec::SmallVec;
 
+use busbar_plugin_abi::host::{ct_eq, level};
+
+use crate::crypto::Env;
 use crate::recipe::{self, Aws4Request};
-use crate::text::Page;
-use busbar_contract::constant_time_eq;
+use crate::text::{Page, Wide};
 
 use crate::sigv4::{
-    push_canonical_query, push_canonical_uri, AMZ_DATE, SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
+    push_canonical_query, push_canonical_uri, Hex64, AMZ_DATE, SIGNATURE_TERMINATION,
+    SIGV4_ALGORITHM,
 };
 use time::PrimitiveDateTime;
 
@@ -51,15 +54,15 @@ pub const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
 pub const X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
 /// The `authorization` header: the one carrier this plugin's `verify` reads its credential from.
 pub const AUTHORIZATION: &str = "authorization";
-/// The credential kind the host holds SigV4 credentials under (`records.secret`'s `kind`).
+/// The credential kind core issues SigV4 credentials under (`D_ISSUED_KIND`).
 pub const CREDENTIAL_KIND: &str = "sigv4";
 
 /// The AWS sentinel for "I did not hash my body": refused for governed ingress.
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
 /// The secret a not-live or NON-UTF-8 host answer is verified against (never admitted): the
-/// plugin's own dummy, as the kernel's `auth::DUMMY_SECRET`. The host answers an empty, not-live
-/// secret for an unknown id and the verifier swaps this in, so the work matches.
+/// plugin's own dummy, as the kernel's `auth::DUMMY_SECRET`. Core answers an empty secret for an
+/// unknown id and the verifier swaps this in, so the work matches.
 const DUMMY_SECRET: &str = "AWS4-DUMMY-SECRET-FOR-CONSTANT-TIME-REJECT-PATH";
 
 /// The text the verification runs over, and whether the host's secret was UTF-8. The host answers
@@ -102,6 +105,8 @@ pub enum VerifyError {
     /// tampered request, or — indistinguishably — an unknown AccessKeyId verified against a dummy
     /// secret).
     SignatureMismatch,
+    /// The host's crypto answered no verdict (the host's failure, not the client's).
+    Crypto,
 }
 
 impl VerifyError {
@@ -114,6 +119,7 @@ impl VerifyError {
             Self::Expired => "expired",
             Self::SignedHeadersMismatch => "signed-headers",
             Self::SignatureMismatch => "signature",
+            Self::Crypto => "crypto",
         }
     }
 }
@@ -281,7 +287,8 @@ pub struct InboundRequest<'a, H = String> {
 /// # Errors
 ///
 /// The [`VerifyError`] that rejected the request (never surfaced past this module).
-pub fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
+pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
+    env: &impl Env,
     parsed: &ParsedAuthHeader<S>,
     req: &InboundRequest<'_, H>,
     secret: &str,
@@ -360,14 +367,10 @@ pub fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
         datestamp: parsed.datestamp.as_ref(),
     };
 
-    if recipe::verify(
-        recipe::Secret::Lent(secret.as_bytes()),
-        &request,
-        parsed.signature.as_ref(),
-    ) {
-        Ok(())
-    } else {
-        Err(VerifyError::SignatureMismatch)
+    match recipe::verify(env, secret.as_bytes(), &request, parsed.signature.as_ref()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(VerifyError::SignatureMismatch),
+        Err(_) => Err(VerifyError::Crypto),
     }
 }
 
@@ -480,67 +483,28 @@ fn sigv4_authorization<'r>(req: &'r Request<'_>) -> Option<&'r str> {
         .flatten()
 }
 
-/// A secret's bytes, as the check reads them: the host's answer (the contract's
-/// `CredentialSecret`, wiped on drop) on the request path, a wiped buffer in the unit tests.
-pub trait SecretBytes {
-    /// The secret's bytes.
-    fn bytes(&self) -> &[u8];
-}
-
-impl SecretBytes for busbar_contract::secure::SecureVec {
-    fn bytes(&self) -> &[u8] {
-        self
-    }
-}
-
-impl SecretBytes for busbar_contract::abi::sdk::services::CredentialSecret {
-    fn bytes(&self) -> &[u8] {
-        self.secret()
-    }
-}
-
-/// What the host's `records.secret` answered for one credential.
-pub enum Read<S: SecretBytes = busbar_contract::secure::SecureVec> {
-    /// The secret (wiped on drop), and whether the credential is live. For an id the host does not
-    /// hold, an empty secret, not live.
-    Secret {
-        /// The secret's bytes.
-        secret: S,
-        /// `SECRET_LIVE`.
-        live: bool,
-    },
-    /// The read pends: on the op's ticket (answer PENDING; the resumed call re-issues the same
-    /// handle and reads the stored answer), or on none (`records.secret` may pend, so a ticket-less
-    /// `verify` cannot make it: the door answers REFUSED, and the host submits the same `verify` on
-    /// a ticket).
-    Pending,
-    /// The host serves no `records.secret`, refused or failed it, or broke its rules: fail closed.
-    /// The word names the service's error (`unserved`, `refused`, `failed`, `declined`, `broken`,
-    /// `short`), for the log.
-    Unavailable(&'static str),
-}
-
-/// Where the check reads a credential's secret: the host's `records.secret` on the request path, a
-/// fake in the unit tests. Read on EVERY check: nothing is cached between two.
-pub trait SecretSource {
-    /// The secret's holder.
-    type Secret: SecretBytes;
-
-    /// The secret of credential `id` of `kind`.
-    fn read(&mut self, kind: &str, id: &str) -> Read<Self::Secret>;
+/// What the issued-credential lookup has answered so far (IF §8.3 `ISSUED_WANTED`): core looks the
+/// secret up under this plugin's `D_ISSUED_KIND` and calls `verify` again with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Issued<'a> {
+    /// The first call: nothing looked up. The check runs up to the lookup and asks for it.
+    Asked,
+    /// The second call: the secret access key core holds under the AccessKeyId. Empty when core
+    /// holds none for it (an unknown id, a disabled or revoked key).
+    Looked(&'a [u8]),
 }
 
 /// The check's answer for one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Judgement<'a> {
-    /// Not this plugin's credential (no SigV4 `Authorization`): the kernel tries its next path.
+    /// Not this plugin's credential (no SigV4 `Authorization`): the next module tries.
     Pass,
     /// A SigV4 credential that does not verify, for ANY reason: the one opaque 401.
     Reject,
     /// Verified, and the credential is live: the identity's subject is the AccessKeyId.
     Identity(Cow<'a, str>),
-    /// The secret read pends (on the op's ticket, or on none: the door answers REFUSED).
-    Pending,
+    /// The request is well formed and names this AccessKeyId: look its secret up and ask again.
+    Wanted(&'a str),
 }
 
 #[cfg(test)]
@@ -551,7 +515,9 @@ impl Judgement<'_> {
             Judgement::Pass => Judgement::Pass,
             Judgement::Reject => Judgement::Reject,
             Judgement::Identity(subject) => Judgement::Identity(Cow::Owned(subject.into_owned())),
-            Judgement::Pending => Judgement::Pending,
+            Judgement::Wanted(_) => {
+                unreachable!("a test drives the lookup before it keeps an answer")
+            }
         }
     }
 }
@@ -583,35 +549,54 @@ impl fmt::Display for ShownId<'_> {
     }
 }
 
-/// A REJECT, its reason logged at `info` in the plugin's own log (module `sigv4`): an end-user
-/// decline. The client still gets the one opaque 401; no signature, secret or token is logged.
-fn reject(reason: &'static str) -> Judgement<'static> {
-    tracing::info!(module = "sigv4", reason, "sigv4 inbound request rejected");
+/// One log line of this plugin's own: `what`, its reason and, when the client named one, the
+/// escaped, capped AccessKeyId. Never a signature, a secret, a token or a body.
+fn logged(env: &impl Env, at: u32, what: &str, reason: &str, access_key_id: Option<&str>) {
+    let mut line = Wide::new();
+    let _ = write!(
+        line,
+        "sigv4 inbound request rejected: {what} (reason={reason}"
+    );
+    if let Some(id) = access_key_id {
+        let _ = write!(line, " access_key_id={}", shown_id(id));
+    }
+    line.push(')');
+    env.note(at, line.as_str());
+}
+
+/// A REJECT, its reason logged at `info` in the plugin's own log: an end-user decline. The client
+/// still gets the one opaque 401.
+fn reject(env: &impl Env, reason: &'static str) -> Judgement<'static> {
+    logged(env, level::INFO, "declined", reason, None);
     Judgement::Reject
 }
 
 /// Judge one request: the kernel's SigV4 pre-step and `verify_sigv4_ingress_credential`, in its
-/// order, the secret read through `source`. Every REJECT names its reason in the plugin's log.
-pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgement<'r> {
+/// order. The secret is core's issued credential for the AccessKeyId: the first call (`issued` is
+/// [`Issued::Asked`]) runs every gate that needs none and answers [`Judgement::Wanted`]; the second
+/// carries it. Every REJECT names its reason in the plugin's log.
+pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>) -> Judgement<'r> {
     if !carries_sigv4(req) {
         return Judgement::Pass;
     }
     let Some(auth_value) = sigv4_authorization(req) else {
-        return reject("unparseable SigV4 authorization");
+        return reject(env, "unparseable SigV4 authorization");
     };
 
     let Ok(parsed) = parse_authorization_header(auth_value) else {
-        return reject("unparseable SigV4 authorization");
+        return reject(env, "unparseable SigV4 authorization");
     };
     if !req.has(X_AMZ_CONTENT_SHA256) || !req.has(X_AMZ_DATE) {
-        return reject("no x-amz-content-sha256 or x-amz-date line");
+        return reject(env, "no x-amz-content-sha256 or x-amz-date line");
     }
 
     let Some(body) = req.body else {
-        tracing::warn!(
-            module = "sigv4",
-            reason = "the host lent no body",
-            "sigv4 inbound request rejected: the signed payload hash cannot be checked"
+        logged(
+            env,
+            level::WARN,
+            "the signed payload hash cannot be checked",
+            "the host lent no body",
+            None,
         );
         return Judgement::Reject;
     };
@@ -645,7 +630,7 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
         // A line of a signed name must enter the verified set: leaving one out would verify the
         // signature over fewer lines than the request carries (and such a value cannot verify).
         let Some(value) = header_str(value) else {
-            return reject("a signed header value is not visible ASCII");
+            return reject(env, "a signed header value is not visible ASCII");
         };
         headers.push((name, value));
     }
@@ -664,39 +649,40 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
     };
 
     let Some(payload_hash) = signed_value(X_AMZ_CONTENT_SHA256) else {
-        return reject("x-amz-content-sha256 is not signed");
+        return reject(env, "x-amz-content-sha256 is not signed");
     };
 
     if payload_hash.eq_ignore_ascii_case(UNSIGNED_PAYLOAD) {
-        return reject("unsigned payload refused");
+        return reject(env, "unsigned payload refused");
     }
 
-    let mut actual = [0_u8; 64];
+    let Ok(digest) = env.sha256(body) else {
+        return crypto_unavailable(env, parsed.access_key_id);
+    };
+    let actual = Hex64::of(&digest);
     let mut declared = [0_u8; 64];
-    let digest = busbar_contract::crypto::sha256(body);
-    let declared_len_ok =
-        hex::encode_to_slice(digest, &mut actual).is_ok() && payload_hash.len() == declared.len();
+    let declared_len_ok = payload_hash.len() == declared.len();
     if declared_len_ok {
         declared.copy_from_slice(payload_hash.as_bytes());
         declared.make_ascii_lowercase();
     }
-    if !(declared_len_ok && constant_time_eq(&actual, &declared)) {
-        return reject("payload hash mismatch");
+    if !(declared_len_ok && ct_eq(actual.as_str().as_bytes(), &declared)) {
+        return reject(env, "payload hash mismatch");
     }
     let Some(amzdate) = signed_value(X_AMZ_DATE) else {
-        return reject("x-amz-date is not signed");
+        return reject(env, "x-amz-date is not signed");
     };
 
     let (Ok(method), Ok(path)) = (
         std::str::from_utf8(req.method),
         std::str::from_utf8(req.path),
     ) else {
-        return reject("the method or path is not UTF-8");
+        return reject(env, "the method or path is not UTF-8");
     };
     let query = match req.query.map(std::str::from_utf8) {
         None => None,
         Some(Ok(q)) => Some(q),
-        Some(Err(_)) => return reject("the query is not UTF-8"),
+        Some(Err(_)) => return reject(env, "the query is not UTF-8"),
     };
 
     let path = if path.is_empty() { "/" } else { path };
@@ -714,35 +700,29 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
         amzdate,
     };
 
-    // THE SECRET, from the host. An UNKNOWN AccessKeyId does NOT short-circuit: the host answers an
-    // empty secret (not live) in equal time, and the full constant-time verification runs over the
-    // plugin's own dummy for it (`verification_text`).
-    let (secret, live) = match source.read(CREDENTIAL_KIND, parsed.access_key_id) {
-        Read::Secret { secret, live } => (secret, live),
-        Read::Pending => return Judgement::Pending,
-        Read::Unavailable(service_error) => {
-            tracing::warn!(
-                module = "sigv4",
-                reason = "credential-unavailable",
-                service_error,
-                access_key_id = %shown_id(parsed.access_key_id),
-                "sigv4 inbound request rejected: the host's records.secret did not answer"
-            );
-            return Judgement::Reject;
-        }
+    // THE SECRET, from core's issued credentials. An UNKNOWN AccessKeyId does NOT short-circuit:
+    // core answers an empty secret in equal time, and the full constant-time verification runs over
+    // the plugin's own dummy for it (`verification_text`).
+    let secret = match issued {
+        Issued::Asked => return Judgement::Wanted(parsed.access_key_id),
+        Issued::Looked(secret) => secret,
     };
-    let (text, utf8) = verification_text(secret.bytes(), live);
-    let checked = verify_inbound_sigv4(&parsed, &inbound, text, req.now);
+    let live = !secret.is_empty();
+    let (text, utf8) = verification_text(secret, live);
+    let checked = verify_inbound_sigv4(env, &parsed, &inbound, text, req.now);
     let verified = checked.is_ok();
 
     if std::hint::black_box(u8::from(verified) & u8::from(live) & u8::from(utf8)) == 1 {
         Judgement::Identity(Cow::Borrowed(parsed.access_key_id))
+    } else if checked == Err(VerifyError::Crypto) {
+        crypto_unavailable(env, parsed.access_key_id)
     } else if !utf8 {
-        tracing::warn!(
-            module = "sigv4",
-            reason = "secret-not-utf8",
-            access_key_id = %shown_id(parsed.access_key_id),
-            "sigv4 inbound request rejected: the stored secret is not UTF-8"
+        logged(
+            env,
+            level::WARN,
+            "the stored secret is not UTF-8",
+            "secret-not-utf8",
+            Some(parsed.access_key_id),
         );
         Judgement::Reject
     } else {
@@ -750,14 +730,27 @@ pub fn judge<'r>(req: &'r Request<'_>, source: &mut impl SecretSource) -> Judgem
             Err(e) => e.word(),
             Ok(()) => VerifyError::SignatureMismatch.word(),
         };
-        tracing::info!(
-            module = "sigv4",
+        logged(
+            env,
+            level::INFO,
+            "declined",
             reason,
-            access_key_id = %shown_id(parsed.access_key_id),
-            "sigv4 inbound request rejected"
+            Some(parsed.access_key_id),
         );
         Judgement::Reject
     }
+}
+
+/// A REJECT because the host's crypto answered no verdict: the host's failure, logged at `warn`.
+fn crypto_unavailable(env: &impl Env, access_key_id: &str) -> Judgement<'static> {
+    logged(
+        env,
+        level::WARN,
+        "the host's crypto did not answer",
+        "crypto",
+        Some(access_key_id),
+    );
+    Judgement::Reject
 }
 
 #[cfg(test)]

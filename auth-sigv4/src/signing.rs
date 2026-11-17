@@ -19,11 +19,13 @@ use std::fmt::Write as _;
 use busbar_plugin_abi::host::CryptoErr;
 use smallvec::SmallVec;
 
-use crate::crypto::{Env, Wiped};
+use crate::crypto::Env;
 use crate::inbound::{AUTHORIZATION, X_AMZ_CONTENT_SHA256, X_AMZ_DATE, X_AMZ_SECURITY_TOKEN};
 use crate::recipe::{self, Aws4Request};
 use crate::sigv4;
 use crate::text::{Page, Wide};
+#[cfg(test)]
+use busbar_plugin_abi::secure::SecureVec;
 
 /// A `sigv4` binding's settings: the service and region the signature is scoped to. Core
 /// resolves them (the region from the provider's host through the plane's declared function). The
@@ -44,7 +46,7 @@ pub struct SigV4Params {
 /// The request facts a signature covers: the walked request's own. No `Debug`: `amz_headers` can carry
 /// a forwarded `x-amz-security-token` value.
 #[derive(Clone, Copy)]
-pub struct SignFacts<'a> {
+pub struct SignFacts<'a, H = std::iter::Copied<std::slice::Iter<'a, (&'a str, &'a str)>>> {
     /// The method.
     pub method: &'a str,
     /// The host the request is sent to (the `host` field the signature covers).
@@ -60,7 +62,7 @@ pub struct SignFacts<'a> {
     /// (AWS signs every `x-amz-*` header sent), but for the date, the payload hash and (when the
     /// credential carries one) the session token, which the signer SETS over any sent. Also
     /// carries any additional `content-type` values, in their original order.
-    pub amz_headers: &'a [(&'a str, &'a str)],
+    pub amz_headers: H,
     /// Lowercase hex SHA-256 of the body.
     pub payload_hash: &'a str,
     /// Seconds since the epoch (1970-01-01 UTC).
@@ -102,7 +104,8 @@ pub(crate) fn is_legal_header_value(value: &str) -> bool {
 
 /// One field the signer sets: its name and its value, wiped on drop (a session token rides in
 /// one).
-pub type Field = (&'static str, Wiped);
+#[cfg(test)]
+pub type Field = (&'static str, SecureVec);
 
 /// Why nothing is signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,12 +192,16 @@ impl<'a> CredentialView<'a> {
 ///
 /// [`SignError::Unsendable`] when the `Authorization` value would be no legal header value, and
 /// the host's crypto error: nothing is signed, so the request is refused, never sent unsigned.
-pub(crate) fn sign(
+pub(crate) fn with_fields<'a, 'h, T, H>(
     env: &impl Env,
     params: &SigV4Params,
     credential: CredentialView<'_>,
-    facts: &SignFacts<'_>,
-) -> Result<Vec<Field>, SignError> {
+    facts: &SignFacts<'a, H>,
+    emit: impl FnOnce(&[(&'static str, &[u8])]) -> T,
+) -> Result<T, SignError>
+where
+    H: Clone + Iterator<Item = (&'h str, &'h str)>,
+{
     let region = params.region.as_str();
     let service = params.service.as_str();
     let token = credential.session_token;
@@ -205,7 +212,7 @@ pub(crate) fn sign(
         headers.push(("content-type", content_type));
     }
     headers.push(("host", facts.host));
-    for &(name, value) in facts.amz_headers {
+    for (name, value) in facts.amz_headers.clone() {
         let set_here = name.eq_ignore_ascii_case(X_AMZ_DATE)
             || name.eq_ignore_ascii_case(X_AMZ_CONTENT_SHA256)
             || (token.is_some() && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN));
@@ -254,20 +261,37 @@ pub(crate) fn sign(
     if !is_legal_header_value(authorization.as_str()) {
         return Err(SignError::Unsendable);
     }
-    let mut fields: Vec<Field> = vec![
-        (AUTHORIZATION, Wiped(authorization.as_bytes().into())),
-        (X_AMZ_DATE, Wiped(amzdate.as_bytes().into())),
-        (
-            X_AMZ_CONTENT_SHA256,
-            Wiped(facts.payload_hash.as_bytes().into()),
-        ),
+    let mut fields = [
+        (AUTHORIZATION, authorization.as_bytes()),
+        (X_AMZ_DATE, amzdate.as_bytes()),
+        (X_AMZ_CONTENT_SHA256, facts.payload_hash.as_bytes()),
+        (X_AMZ_SECURITY_TOKEN, b"".as_slice()),
     ];
-    if let Some(token) = token {
-        fields.push((X_AMZ_SECURITY_TOKEN, Wiped(token.as_bytes().into())));
-    }
-    Ok(fields)
+    let count = if let Some(token) = token {
+        fields[3].1 = token.as_bytes();
+        4
+    } else {
+        3
+    };
+    Ok(emit(&fields[..count]))
 }
 
 #[cfg(test)]
 #[path = "tests/signing_tests.rs"]
 mod tests;
+
+/// The test oracle retains owned fields; production writes them directly into its terminal reply.
+#[cfg(test)]
+pub(crate) fn sign(
+    env: &impl Env,
+    params: &SigV4Params,
+    credential: CredentialView<'_>,
+    facts: &SignFacts<'_>,
+) -> Result<Vec<Field>, SignError> {
+    with_fields(env, params, credential, facts, |fields| {
+        fields
+            .iter()
+            .map(|(name, value)| (*name, SecureVec::from(*value)))
+            .collect()
+    })
+}

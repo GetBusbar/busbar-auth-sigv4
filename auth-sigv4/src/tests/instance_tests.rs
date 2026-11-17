@@ -478,3 +478,29 @@ fn a_defaulted_region_warns_on_every_signature() {
         assert!(!line.contains(SECRET), "the secret leaked: {line}");
     }
 }
+
+/// Request facts remain borrowed from the host's record buffer until terminal output.
+#[test]
+fn request_method_and_caller_credential_are_borrowed() {
+    let mut r = request();
+    r.caller = Some(("authorization", b"Bearer CALLERID:secret"));
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded).expect("parses");
+    let source = Records::new(&encoded)
+        .map(|record| record.expect("record"))
+        .find(|record| record.tag == auth::tag::O_METHOD)
+        .expect("method");
+    assert_eq!(head.method.as_ptr(), source.body.as_ptr());
+}
+
+#[test]
+fn a_bad_credential_is_refused_before_an_absent_body_hash() {
+    let mut r = request();
+    r.body_sha256 = None;
+    let error = run(&r, "missing-colon", Who::Own).expect_err("refused");
+    assert_eq!(error.code(), refused::R_CONFIG);
+    assert_eq!(
+        error.text(),
+        "credential: expected ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]"
+    );
+}

@@ -98,7 +98,7 @@ pub(crate) fn plain(fields: impl IntoIterator<Item = Field>) -> Vec<(String, Str
         .map(|(name, value)| {
             (
                 name.to_string(),
-                String::from_utf8(value.0.clone()).expect("a signed field is text"),
+                String::from_utf8(value.as_slice().to_vec()).expect("a signed field is text"),
             )
         })
         .collect()

@@ -7,7 +7,7 @@
 //! reference implementation (`ring`) with no host.
 //!
 //! Key material is held in values that wipe themselves on drop: a stack array ([`Key32`]) or a
-//! heap buffer ([`Wiped`]).
+//! heap buffer ([`busbar_plugin_abi::secure::SecureVec`]).
 
 use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
 
@@ -26,18 +26,6 @@ impl Drop for Key32 {
         // `black_box` keeps the stores from being elided as dead.
         self.0.fill(0);
         std::hint::black_box(&mut self.0);
-    }
-}
-
-/// Bytes that may be credential material (a derivation seed, a copied credential, a field that
-/// carries a session token), wiped on drop.
-pub(crate) struct Wiped(pub(crate) Vec<u8>);
-
-impl Drop for Wiped {
-    fn drop(&mut self) {
-        let bytes = self.0.as_mut_slice();
-        bytes.fill(0);
-        std::hint::black_box(bytes);
     }
 }
 

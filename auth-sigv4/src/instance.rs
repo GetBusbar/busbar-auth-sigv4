@@ -23,12 +23,13 @@ use busbar_plugin_abi::records::{settled, tag, Full, Out, Records, Reply, Writer
 use busbar_plugin_abi::{auth, Auth};
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{Env, Wiped};
+use crate::crypto::Env;
 use crate::inbound::{self, Issued, Judgement};
 use crate::settings_style::{self, Bag, Refusal};
 use crate::signing::{self, CredentialView, SigV4Params, SignError, SignFacts};
 use crate::sigv4::Hex64;
 use crate::{cold, migrate};
+use busbar_plugin_abi::secure::SecureVec;
 
 /// The config's `credential`: `{"$secret": n}`, the position core wrote (IF §6.3, §12.7).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -183,7 +184,7 @@ struct Head {
     signed: Vec<(String, String)>,
     body_sha256: Option<[u8; 32]>,
     /// The caller's credential, when core lent one (`O_CALLER_CRED`'s value), wiped on drop.
-    caller: Option<Wiped>,
+    caller: Option<SecureVec>,
 }
 
 /// The authority, path and query of `url` (`scheme://authority/path?query#fragment`): an empty
@@ -244,7 +245,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, Fail> {
             }
             auth::tag::O_CALLER_CRED => {
                 let (header, value) = rec.pair().map_err(Fail::from)?;
-                caller = Some(Wiped(Vec::from(caller_token(header, value))));
+                caller = Some(SecureVec::from(caller_token(header, value)));
             }
             _ => {}
         }
@@ -353,16 +354,19 @@ fn answer(
         // Warn on every signature scoped to the default region, naming the host the request goes to.
         env.note(level::WARN, &cold::unread_line(&head.authority, unread));
     }
-    let fields = signing::sign(env, &binding.params, credential, &facts).map_err(|e| match e {
+    let mut reply = Reply::new();
+    signing::with_fields(env, &binding.params, credential, &facts, |fields| {
+        for (name, value) in fields {
+            reply.put_pair(auth::tag::SET_HEADER, name, value)?;
+        }
+        Ok::<(), Full>(())
+    })
+    .map_err(|e| match e {
         SignError::Unsendable => {
             Fail::refused_because(refused::R_CONFIG, signing::AUTHORIZATION_UNSENDABLE)
         }
         SignError::Crypto(e) => Fail::from(e),
-    })?;
-    let mut reply = Reply::new();
-    for (name, value) in &fields {
-        reply.put_pair(auth::tag::SET_HEADER, name, &value.0)?;
-    }
+    })??;
     // A per-request credential is never cached (`STYLE_PER_REQUEST`): core ignores the fact.
     reply.put_fact(auth::F_CACHE_S, 0)?;
     Ok(reply)
@@ -492,7 +496,7 @@ impl Auth for SigV4 {
         };
         let head = req.with(parse_head)?;
         if let Some(caller) = &head.caller {
-            return answer(h, h.now_s(), binding, &head, &caller.0, Who::Caller);
+            return answer(h, h.now_s(), binding, &head, caller.as_slice(), Who::Caller);
         }
         let Some(handle) = binding.secret else {
             return Err(Fail::refused_because(

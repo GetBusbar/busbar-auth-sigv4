@@ -9,17 +9,18 @@
 //! of it may be credential material: a session token, a query (a presigned URL carries its
 //! signature and token there), or the value of a signed `x-amz-*` line (an SSE-C key, a forwarded
 //! token). The day key and the signature's raw bytes live in [`Key32`] (wiped on drop), and the
-//! derivation seed in [`Wiped`].
+//! derivation seed in [`SecureVec`].
 
 use std::fmt::Write as _;
 
 use busbar_plugin_abi::host::{ct_eq, CryptoErr};
 use smallvec::SmallVec;
 
-use crate::crypto::{Env, Key32, Wiped};
+use crate::crypto::{Env, Key32};
 use crate::inbound::X_AMZ_SECURITY_TOKEN;
 use crate::sigv4::{Hex64, SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
 use crate::text::{Canon, Page, Wide};
+use busbar_plugin_abi::secure::SecureVec;
 
 /// The request a signature covers. `headers` are (name, value) pairs in any order; names are
 /// case-insensitive and values are normalized here, so a caller lends what it was sent.
@@ -54,10 +55,10 @@ pub(crate) fn derive_day_key(
     region: &str,
     service: &str,
 ) -> Result<Key32, CryptoErr> {
-    let mut seed = Wiped(Vec::with_capacity(4 + secret.len()));
-    seed.0.extend_from_slice(b"AWS4");
-    seed.0.extend_from_slice(secret);
-    let mut key = env.hmac_sha256(&seed.0, date.as_bytes())?;
+    let mut seed = SecureVec::with_capacity(4 + secret.len()).map_err(|_| CryptoErr::Rng)?;
+    seed.extend_from_slice(b"AWS4");
+    seed.extend_from_slice(secret);
+    let mut key = env.hmac_sha256(&seed, date.as_bytes())?;
     for component in [region, service, SIGNATURE_TERMINATION] {
         key = env.hmac_sha256(key.as_bytes(), component.as_bytes())?;
     }

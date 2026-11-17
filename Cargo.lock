@@ -257,7 +257,7 @@ dependencies = [
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -294,7 +294,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -307,7 +307,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto-backend"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "aws-lc-rs",
  "curve25519-dalek",
@@ -322,7 +322,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "libloading",
  "loom",
@@ -333,7 +333,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-abi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -351,7 +351,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "arc-swap",
  "busbar-contract",
@@ -379,7 +379,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-test"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "busbar-contract",
  "busbar-plugin-abi",
@@ -393,7 +393,7 @@ dependencies = [
 [[package]]
 name = "busbar-ports"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "busbar-contract",
  "busbar-plugin-abi",
@@ -403,7 +403,7 @@ dependencies = [
 [[package]]
 name = "busbar-secure"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=61be2437d099a8aefed86c0c27ffcbf4f77a6afc#61be2437d099a8aefed86c0c27ffcbf4f77a6afc"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=4a2975d0c741589f5e7264315e59a458826c07e7#4a2975d0c741589f5e7264315e59a458826c07e7"
 dependencies = [
  "zeroize",
 ]

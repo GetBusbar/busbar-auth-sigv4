@@ -66,8 +66,6 @@ fn sigv4_plugin_is_admitted_by_core() {
             "busbar",
             "--description",
             "sigv4 plugin-side admission test",
-            "--license",
-            "Apache-2.0",
             "--out",
         ])
         .arg(plugins_dir.join("busbar-auth-sigv4.tar.gz"))
@@ -82,7 +80,7 @@ fn sigv4_plugin_is_admitted_by_core() {
     std::fs::write(
         &config,
         format!(
-            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_unsigned: true\n",
+            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: true\n",
             plugins_dir.display()
         ),
     )

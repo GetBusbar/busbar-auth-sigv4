@@ -27,7 +27,7 @@ fn facts<'a>(hash: &'a str) -> SignFacts<'a> {
         content_type: Some("application/json"),
         payload_hash: hash,
         timestamp_epoch: 1_440_938_160,
-        amz_headers: &[],
+        amz_headers: [].iter().copied(),
     }
 }
 
@@ -111,7 +111,7 @@ fn sent_amz_headers_are_signed_and_never_override_the_signers_own() {
         ("x-amz-security-token", "CALLER"),
     ];
     let mut f = facts(&hash);
-    f.amz_headers = &amz;
+    f.amz_headers = amz.iter().copied();
     let sent = signed(&format!("AKIDEXAMPLE:{SECRET}:SESSIONTOKEN"), &f).expect("signs");
     assert_eq!(field(&sent, "x-amz-date"), "20150830T123600Z");
     assert_eq!(field(&sent, "x-amz-security-token"), "SESSIONTOKEN");
@@ -249,4 +249,18 @@ fn each_request_is_scoped_to_its_own_day() {
     let sent = signed(&raw, &later).expect("signs");
     assert_eq!(field(&sent, "x-amz-date"), "20150901T123600Z");
     assert!(field(&sent, "authorization").contains("Credential=AKIDEXAMPLE/20150901/"));
+}
+
+/// A session token is emitted in the SDK's shared wiping owner, at arbitrary valid length.
+#[test]
+fn a_long_session_token_keeps_shared_secure_custody() {
+    let token = "t".repeat(4097);
+    let raw = format!("AKIDEXAMPLE:{SECRET}:{token}");
+    let credential = CredentialView::parse(&raw).expect("credential");
+    let hash = sigv4::sha256_hex(b"body");
+    let fields: Vec<(&str, busbar_plugin_abi::secure::SecureVec)> =
+        sign(&Reference, &params(), credential, &facts(&hash)).expect("signs");
+    assert_eq!(fields.len(), 4);
+    assert_eq!(fields[3].0, X_AMZ_SECURITY_TOKEN);
+    assert_eq!(fields[3].1.as_slice(), token.as_bytes());
 }

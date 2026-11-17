@@ -259,7 +259,8 @@ fn fields(reply: &Reply) -> (Vec<(String, String)>, Vec<(u32, u64)>) {
 }
 
 fn run(r: &Request<'_>, raw: &str, who: Who) -> Result<Reply, Fail> {
-    let head = parse_head(&bytes(r))?;
+    let encoded = bytes(r);
+    let head = parse_head(&encoded)?;
     answer(&Reference, NOW, &binding(), &head, raw.as_bytes(), who)
 }
 
@@ -310,10 +311,11 @@ fn the_own_credential_signs_the_head_core_built() {
 fn a_caller_credential_signs_the_same_way() {
     let mut r = request();
     r.caller = Some(("authorization", b"Bearer CALLERID:calleR/secret"));
-    let head = parse_head(&bytes(&r)).expect("parses");
-    let lent = head.caller.as_ref().expect("a caller credential");
-    assert_eq!(lent.0, b"CALLERID:calleR/secret");
-    let reply = answer(&Reference, NOW, &binding(), &head, &lent.0, Who::Caller).expect("signs");
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded).expect("parses");
+    let lent = head.caller.expect("a caller credential");
+    assert_eq!(lent, b"CALLERID:calleR/secret");
+    let reply = answer(&Reference, NOW, &binding(), &head, lent, Who::Caller).expect("signs");
     let (set, _) = fields(&reply);
     assert_eq!(set[0].1, authorization_for("CALLERID", "calleR/secret", &r));
 }
@@ -329,7 +331,8 @@ fn the_head_is_parsed_for_what_a_signature_covers() {
         ("content-type", b"text/plain"),
     ];
     r.url = "https://svc.example/p/q?b=2&a=1";
-    let head = parse_head(&bytes(&r)).expect("parses");
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded).expect("parses");
     assert_eq!(head.method, "POST");
     assert_eq!(head.authority, "svc.example");
     assert_eq!(head.path, "/p/q");
@@ -337,11 +340,8 @@ fn the_head_is_parsed_for_what_a_signature_covers() {
     assert_eq!(head.content_type.as_deref(), Some("application/json"));
     // Every x-amz-* line and each further content-type line; never grpc-timeout or content-length.
     assert_eq!(
-        head.signed,
-        [
-            ("X-Amz-Meta-A".to_string(), "v".to_string()),
-            ("content-type".to_string(), "text/plain".to_string()),
-        ]
+        head.signed.collect::<Vec<_>>(),
+        [("X-Amz-Meta-A", "v"), ("content-type", "text/plain"),]
     );
     assert_eq!(head.body_sha256, Some(sha256(b"{}")));
 }
@@ -425,7 +425,8 @@ fn a_credential_that_cannot_sign_refuses_the_call() {
     );
     let mut bad = binding();
     bad.params.service = "svc\u{7f}".into();
-    let head = parse_head(&bytes(&r)).expect("parses");
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded).expect("parses");
     let e = answer(
         &Reference,
         NOW,
@@ -445,7 +446,8 @@ fn a_defaulted_region_warns_on_every_signature() {
     let r = request();
     let mut b = binding();
     b.params.region_unread = Some("could not derive the signing region".into());
-    let head = parse_head(&bytes(&r)).expect("parses");
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded).expect("parses");
     let _ = take_lines();
     for _ in 0..2 {
         answer(
@@ -469,4 +471,38 @@ fn a_defaulted_region_warns_on_every_signature() {
         );
         assert!(!line.contains(SECRET), "the secret leaked: {line}");
     }
+}
+
+/// Request facts remain borrowed from the host's record buffer until terminal output.
+#[test]
+fn request_method_and_caller_credential_are_borrowed() {
+    let mut r = request();
+    r.caller = Some(("authorization", b"Bearer CALLERID:secret"));
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded).expect("parses");
+    let source = Records::new(&encoded)
+        .map(|record| record.expect("record"))
+        .find(|record| record.tag == auth::tag::O_METHOD)
+        .expect("method");
+    assert_eq!(head.method.as_ptr(), source.body.as_ptr());
+    let caller = Records::new(&encoded)
+        .map(|record| record.expect("record"))
+        .find(|record| record.tag == auth::tag::O_CALLER_CRED)
+        .expect("caller");
+    let (_, value) = caller.pair().expect("caller pair");
+    assert_eq!(head.caller.expect("caller").as_ptr(), value[7..].as_ptr());
+}
+
+#[test]
+fn a_bad_credential_is_refused_before_an_absent_body_hash() {
+    let mut r = request();
+    r.body_sha256 = None;
+    let error = run(&r, "missing-colon", Who::Own)
+        .map(|_| ())
+        .expect_err("refused");
+    assert_eq!(error.code(), refused::R_CONFIG);
+    assert_eq!(
+        error.text(),
+        "credential: expected ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]"
+    );
 }

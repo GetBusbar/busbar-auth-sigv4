@@ -434,7 +434,6 @@ fn issued_prefix() -> auth::IssuedShapeRec {
     auth::IssuedShapeRec {
         id_len: ISSUED_ID_LEN,
         secret_len: ISSUED_SECRET_LEN,
-        ..auth::IssuedShapeRec::ZERO
     }
 }
 

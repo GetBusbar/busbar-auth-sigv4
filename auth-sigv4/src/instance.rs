@@ -74,16 +74,18 @@ const NO_STYLE: &str = "config: credential and settings need a style (an inbound
 /// The refusal of an `outbound` call on an instance that is not a binding.
 const NOT_A_BINDING: &str = "sigv4: this instance is an inbound verifier, not an outbound binding";
 
-/// The refusals' lines, one per line, as the REFUSED R_CONFIG text names the fields.
-fn lines(refusals: &[Refusal]) -> String {
-    let mut out = String::new();
-    for (i, refusal) in refusals.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
+/// Formats findings directly into the final diagnostic owner, without per-line/join staging.
+struct Lines<'a>(&'a [Refusal]);
+impl fmt::Display for Lines<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (at, refusal) in self.0.iter().enumerate() {
+            if at > 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "{refusal}")?;
         }
-        out.push_str(&refusal.line());
+        Ok(())
     }
-    out
 }
 
 /// One outbound binding: the style's params and the credential's handle.
@@ -119,15 +121,16 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<Read,
         });
     };
     if style != settings_style::SIGV4 {
-        return Err(Fail::refused_because(
+        return Err(Fail::refused_format(
             refused::R_CONFIG,
-            lines(&[settings_style::unserved_style(&style)]),
+            format_args!("{}", Lines(&[settings_style::unserved_style(&style)])),
         ));
     }
     let mut bag = parsed.settings.unwrap_or_default();
     let converted = migrate::drop_forwarded(env, &mut bag, opening);
-    let params = settings_style::params(&bag)
-        .map_err(|refusals| Fail::refused_because(refused::R_CONFIG, lines(&refusals)))?;
+    let params = settings_style::params(&bag).map_err(|refusals| {
+        Fail::refused_format(refused::R_CONFIG, format_args!("{}", Lines(&refusals)))
+    })?;
     let canonical = if converted {
         let canonical = Canonical {
             style: settings_style::SIGV4,
@@ -395,13 +398,23 @@ fn answer(
     Ok(reply)
 }
 
-/// The body of the `D_STYLE_FLAGS` item for `sigv4`: `MaskRec { mask }` (little-endian `u64`), then
-/// the style word. The credential is bound to one request, so core never caches or shares it.
-pub(crate) fn style_flags() -> Vec<u8> {
-    let mut body = Vec::with_capacity(8 + settings_style::SIGV4.len());
-    body.extend_from_slice(&auth::STYLE_PER_REQUEST.to_le_bytes());
-    body.extend_from_slice(settings_style::SIGV4.as_bytes());
-    body
+/// Borrowed STYLE_PER_REQUEST prefix and style word for the terminal description record.
+fn style_parts() -> [&'static [u8]; 2] {
+    const MASK: [u8; 8] = auth::STYLE_PER_REQUEST.to_le_bytes();
+    [&MASK, settings_style::SIGV4.as_bytes()]
+}
+
+#[cfg(test)]
+fn style_flags() -> Vec<u8> {
+    let mut out = Reply::new();
+    out.put_parts(auth::tag::D_STYLE_FLAGS, &style_parts())
+        .expect("style fits");
+    Records::new(out.as_bytes())
+        .next()
+        .unwrap()
+        .unwrap()
+        .body
+        .to_vec()
 }
 
 /// The id prefix of a credential this plugin's `D_ISSUED_KIND` issues (the AWS long-term key shape).
@@ -416,20 +429,32 @@ pub(crate) const ISSUED_SECRET_LEN: u32 = 40;
 pub(crate) const ISSUED_SECRET_ALPHABET: &str =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// The body of the `D_ISSUED_SHAPE` item: `IssuedShapeRec { id_len, secret_len }` (little-endian
-/// `u32`s), then exactly three nested TEXT records: the id prefix, the id alphabet, the secret
-/// alphabet. Core draws every symbol from `busbar_crypto` randomness and names no format of its own.
-pub(crate) fn issued_shape() -> Vec<u8> {
-    let mut tail = Reply::new();
-    for text in [ISSUED_ID_PREFIX, ISSUED_ID_ALPHABET, ISSUED_SECRET_ALPHABET] {
-        // A few dozen bytes into an empty reply: it never fills.
-        let _ = tail.put_text(tag::TEXT, text);
+/// The existing fixed prefix, followed directly by its three nested TEXT records.
+fn issued_prefix() -> auth::IssuedShapeRec {
+    auth::IssuedShapeRec {
+        id_len: ISSUED_ID_LEN,
+        secret_len: ISSUED_SECRET_LEN,
     }
-    let mut body = Vec::with_capacity(8 + tail.as_bytes().len());
-    body.extend_from_slice(&ISSUED_ID_LEN.to_le_bytes());
-    body.extend_from_slice(&ISSUED_SECRET_LEN.to_le_bytes());
-    body.extend_from_slice(tail.as_bytes());
-    body
+}
+
+fn issued_texts(w: &mut busbar_plugin_abi::records::Nested<'_>) -> Result<(), Full> {
+    for text in [ISSUED_ID_PREFIX, ISSUED_ID_ALPHABET, ISSUED_SECRET_ALPHABET] {
+        w.put_text(tag::TEXT, text)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn issued_shape() -> Vec<u8> {
+    let mut out = Reply::new();
+    out.put_pod_nested(auth::tag::D_ISSUED_SHAPE, &issued_prefix(), issued_texts)
+        .expect("shape fits");
+    Records::new(out.as_bytes())
+        .next()
+        .unwrap()
+        .unwrap()
+        .body
+        .to_vec()
 }
 
 impl Open for SigV4 {
@@ -463,10 +488,10 @@ impl Open for SigV4 {
         d.item_text(auth::tag::D_CRED_HEADER, inbound::X_AMZ_SECURITY_TOKEN);
         // The credential core issues for this plugin, and its shape.
         d.item_text(auth::tag::D_ISSUED_KIND, inbound::CREDENTIAL_KIND);
-        d.item(auth::tag::D_ISSUED_SHAPE, &issued_shape());
+        d.item_pod_nested(auth::tag::D_ISSUED_SHAPE, &issued_prefix(), issued_texts);
         // The one outbound style, and what it consumes.
         d.item_text(auth::tag::D_OUTBOUND_STYLE, settings_style::SIGV4);
-        d.item(auth::tag::D_STYLE_FLAGS, &style_flags());
+        d.item_parts(auth::tag::D_STYLE_FLAGS, &style_parts());
     }
 }
 

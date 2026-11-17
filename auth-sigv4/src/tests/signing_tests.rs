@@ -250,3 +250,17 @@ fn each_request_is_scoped_to_its_own_day() {
     assert_eq!(field(&sent, "x-amz-date"), "20150901T123600Z");
     assert!(field(&sent, "authorization").contains("Credential=AKIDEXAMPLE/20150901/"));
 }
+
+/// A session token is emitted in the SDK's shared wiping owner, at arbitrary valid length.
+#[test]
+fn a_long_session_token_keeps_shared_secure_custody() {
+    let token = "t".repeat(4097);
+    let raw = format!("AKIDEXAMPLE:{SECRET}:{token}");
+    let credential = CredentialView::parse(&raw).expect("credential");
+    let hash = sigv4::sha256_hex(b"body");
+    let fields: Vec<(&str, busbar_plugin_abi::secure::SecureVec)> =
+        sign(&Reference, &params(), credential, &facts(&hash)).expect("signs");
+    assert_eq!(fields.len(), 4);
+    assert_eq!(fields[3].0, X_AMZ_SECURITY_TOKEN);
+    assert_eq!(fields[3].1.as_slice(), token.as_bytes());
+}

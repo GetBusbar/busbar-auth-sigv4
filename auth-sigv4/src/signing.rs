@@ -46,7 +46,7 @@ pub struct SigV4Params {
 /// The request facts a signature covers: the walked request's own. No `Debug`: `amz_headers` can carry
 /// a forwarded `x-amz-security-token` value.
 #[derive(Clone, Copy)]
-pub struct SignFacts<'a> {
+pub struct SignFacts<'a, H = std::iter::Copied<std::slice::Iter<'a, (&'a str, &'a str)>>> {
     /// The method.
     pub method: &'a str,
     /// The host the request is sent to (the `host` field the signature covers).
@@ -62,7 +62,7 @@ pub struct SignFacts<'a> {
     /// (AWS signs every `x-amz-*` header sent), but for the date, the payload hash and (when the
     /// credential carries one) the session token, which the signer SETS over any sent. Also
     /// carries any additional `content-type` values, in their original order.
-    pub amz_headers: &'a [(&'a str, &'a str)],
+    pub amz_headers: H,
     /// Lowercase hex SHA-256 of the body.
     pub payload_hash: &'a str,
     /// Seconds since the epoch (1970-01-01 UTC).
@@ -192,13 +192,16 @@ impl<'a> CredentialView<'a> {
 ///
 /// [`SignError::Unsendable`] when the `Authorization` value would be no legal header value, and
 /// the host's crypto error: nothing is signed, so the request is refused, never sent unsigned.
-pub(crate) fn with_fields<T>(
+pub(crate) fn with_fields<'a, 'h, T, H>(
     env: &impl Env,
     params: &SigV4Params,
     credential: CredentialView<'_>,
-    facts: &SignFacts<'_>,
+    facts: &SignFacts<'a, H>,
     emit: impl FnOnce(&[(&'static str, &[u8])]) -> T,
-) -> Result<T, SignError> {
+) -> Result<T, SignError>
+where
+    H: Clone + Iterator<Item = (&'h str, &'h str)>,
+{
     let region = params.region.as_str();
     let service = params.service.as_str();
     let token = credential.session_token;
@@ -209,7 +212,7 @@ pub(crate) fn with_fields<T>(
         headers.push(("content-type", content_type));
     }
     headers.push(("host", facts.host));
-    for &(name, value) in facts.amz_headers {
+    for (name, value) in facts.amz_headers.clone() {
         let set_here = name.eq_ignore_ascii_case(X_AMZ_DATE)
             || name.eq_ignore_ascii_case(X_AMZ_CONTENT_SHA256)
             || (token.is_some() && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN));

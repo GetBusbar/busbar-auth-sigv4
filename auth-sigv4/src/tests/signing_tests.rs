@@ -27,7 +27,7 @@ fn facts<'a>(hash: &'a str) -> SignFacts<'a> {
         content_type: Some("application/json"),
         payload_hash: hash,
         timestamp_epoch: 1_440_938_160,
-        amz_headers: &[],
+        amz_headers: [].iter().copied(),
     }
 }
 
@@ -111,7 +111,7 @@ fn sent_amz_headers_are_signed_and_never_override_the_signers_own() {
         ("x-amz-security-token", "CALLER"),
     ];
     let mut f = facts(&hash);
-    f.amz_headers = &amz;
+    f.amz_headers = amz.iter().copied();
     let sent = signed(&format!("AKIDEXAMPLE:{SECRET}:SESSIONTOKEN"), &f).expect("signs");
     assert_eq!(field(&sent, "x-amz-date"), "20150830T123600Z");
     assert_eq!(field(&sent, "x-amz-security-token"), "SESSIONTOKEN");

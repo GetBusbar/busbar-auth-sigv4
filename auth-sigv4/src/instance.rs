@@ -29,7 +29,6 @@ use crate::settings_style::{self, Bag, Refusal};
 use crate::signing::{self, CredentialView, SigV4Params, SignError, SignFacts};
 use crate::sigv4::Hex64;
 use crate::{cold, migrate};
-use busbar_plugin_abi::secure::SecureVec;
 
 /// The config's `credential`: `{"$secret": n}`, the position core wrote (IF §6.3, §12.7).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -172,19 +171,47 @@ const CONTENT_TYPE_NOT_UTF8: &str = "sigv4 cannot sign: the content-type value i
 const AMZ_NOT_UTF8: &str = "sigv4 cannot sign: an x-amz-* line's value is not UTF-8";
 const NO_BODY_HASH: &str = "sigv4 cannot sign: the host lent no body hash";
 
-/// The head of one upstream request, as `outbound` signs it: copies of the few facts a signature
-/// covers (the call awaits custody between reading them and signing).
-struct Head {
-    method: String,
-    authority: String,
-    path: String,
-    query: Option<String>,
-    content_type: Option<String>,
-    /// Every `x-amz-*` line and each further `content-type` line, in order.
-    signed: Vec<(String, String)>,
+/// Request facts lent only during the synchronous ChainBytes closure that signs them.
+struct Head<'a> {
+    method: &'a str,
+    authority: &'a str,
+    path: &'a str,
+    query: Option<&'a str>,
+    content_type: Option<&'a str>,
+    signed: Signed<'a>,
     body_sha256: Option<[u8; 32]>,
-    /// The caller's credential, when core lent one (`O_CALLER_CRED`'s value), wiped on drop.
-    caller: Option<SecureVec>,
+    caller: Option<&'a [u8]>,
+}
+
+/// Validated signed header lines in their original order, without copying names or values.
+#[derive(Clone, Copy)]
+struct Signed<'a> {
+    records: Records<'a>,
+    content_type_seen: bool,
+}
+
+impl<'a> Iterator for Signed<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for record in self.records.by_ref() {
+            let record = record.ok()?;
+            if record.tag != tag::PAIR {
+                continue;
+            }
+            let (name, value) = record.pair().ok()?;
+            if name.eq_ignore_ascii_case("content-type") {
+                if !std::mem::replace(&mut self.content_type_seen, true) {
+                    continue;
+                }
+                return Some(("content-type", std::str::from_utf8(value).ok()?));
+            }
+            if is_amz(name) {
+                return Some((name, std::str::from_utf8(value).ok()?));
+            }
+        }
+        None
+    }
 }
 
 /// The authority, path and query of `url` (`scheme://authority/path?query#fragment`): an empty
@@ -214,30 +241,27 @@ fn invalid(text: &'static str) -> Fail {
 
 /// The head `outbound` was called with: `O_METHOD`, `O_URL`, `PAIR*`, `O_BODY_SHA256?`,
 /// `O_CALLER_CRED*`; every other record (the facts, a scope, a grant) is not this style's.
-fn parse_head(bytes: &[u8]) -> Result<Head, Fail> {
-    let mut method = String::new();
-    let mut url = String::new();
-    let mut content_type: Option<String> = None;
-    let mut signed: Vec<(String, String)> = Vec::new();
+fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
+    let mut method = "";
+    let mut url = "";
+    let mut content_type = None;
     let mut body_sha256 = None;
     let mut caller = None;
     for next in Records::new(bytes) {
         let rec = next.map_err(Fail::from)?;
         match rec.tag {
-            auth::tag::O_METHOD => method = String::from(rec.text().map_err(Fail::from)?),
-            auth::tag::O_URL => url = String::from(rec.text().map_err(Fail::from)?),
+            auth::tag::O_METHOD => method = rec.text().map_err(Fail::from)?,
+            auth::tag::O_URL => url = rec.text().map_err(Fail::from)?,
             tag::PAIR => {
                 let (name, value) = rec.pair().map_err(Fail::from)?;
                 if name.eq_ignore_ascii_case("content-type") {
                     let value =
                         std::str::from_utf8(value).map_err(|_| invalid(CONTENT_TYPE_NOT_UTF8))?;
-                    match content_type {
-                        None => content_type = Some(String::from(value)),
-                        Some(_) => signed.push((String::from("content-type"), String::from(value))),
+                    if content_type.is_none() {
+                        content_type = Some(value);
                     }
                 } else if is_amz(name) {
-                    let value = std::str::from_utf8(value).map_err(|_| invalid(AMZ_NOT_UTF8))?;
-                    signed.push((String::from(name), String::from(value)));
+                    std::str::from_utf8(value).map_err(|_| invalid(AMZ_NOT_UTF8))?;
                 }
             }
             auth::tag::O_BODY_SHA256 => {
@@ -245,7 +269,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, Fail> {
             }
             auth::tag::O_CALLER_CRED => {
                 let (header, value) = rec.pair().map_err(Fail::from)?;
-                caller = Some(SecureVec::from(caller_token(header, value)));
+                caller = Some(caller_token(header, value));
             }
             _ => {}
         }
@@ -253,16 +277,19 @@ fn parse_head(bytes: &[u8]) -> Result<Head, Fail> {
     if method.is_empty() {
         return Err(invalid(NO_METHOD));
     }
-    let Some((authority, path, query)) = split_url(&url) else {
+    let Some((authority, path, query)) = split_url(url) else {
         return Err(invalid(NO_AUTHORITY));
     };
     Ok(Head {
         method,
-        authority: String::from(authority),
-        path: String::from(path),
-        query: query.map(String::from),
+        authority,
+        path,
+        query,
         content_type,
-        signed,
+        signed: Signed {
+            records: Records::new(bytes),
+            content_type_seen: false,
+        },
         body_sha256,
         caller,
     })
@@ -318,7 +345,7 @@ fn answer(
     env: &impl Env,
     now: u64,
     binding: &Binding,
-    head: &Head,
+    head: &Head<'_>,
     raw: &[u8],
     who: Who,
 ) -> Result<Reply, Fail> {
@@ -336,23 +363,19 @@ fn answer(
         return Err(invalid(NO_BODY_HASH));
     };
     let payload_hash = Hex64::of(&body_sha256);
-    let mut amz: Vec<(&str, &str)> = Vec::with_capacity(head.signed.len());
-    for (name, value) in &head.signed {
-        amz.push((name.as_str(), value.as_str()));
-    }
     let facts = SignFacts {
-        method: &head.method,
-        host: &head.authority,
-        path: &head.path,
-        query: head.query.as_deref(),
-        content_type: head.content_type.as_deref(),
-        amz_headers: &amz,
+        method: head.method,
+        host: head.authority,
+        path: head.path,
+        query: head.query,
+        content_type: head.content_type,
+        amz_headers: head.signed,
         payload_hash: payload_hash.as_str(),
         timestamp_epoch: now,
     };
     if let Some(unread) = &binding.params.region_unread {
         // Warn on every signature scoped to the default region, naming the host the request goes to.
-        env.note(level::WARN, &cold::unread_line(&head.authority, unread));
+        env.note(level::WARN, &cold::unread_line(head.authority, unread));
     }
     let mut reply = Reply::new();
     signing::with_fields(env, &binding.params, credential, &facts, |fields| {
@@ -494,9 +517,14 @@ impl Auth for SigV4 {
         let Some(binding) = &self.binding else {
             return Err(Fail::refused_because(refused::R_CONFIG, NOT_A_BINDING));
         };
-        let head = req.with(parse_head)?;
-        if let Some(caller) = &head.caller {
-            return answer(h, h.now_s(), binding, &head, caller.as_slice(), Who::Caller);
+        let caller_answer = req.with(|bytes| {
+            let head = parse_head(bytes)?;
+            head.caller
+                .map(|caller| answer(h, h.now_s(), binding, &head, caller, Who::Caller))
+                .transpose()
+        })?;
+        if let Some(reply) = caller_answer {
+            return Ok(reply);
         }
         let Some(handle) = binding.secret else {
             return Err(Fail::refused_because(
@@ -506,7 +534,10 @@ impl Auth for SigV4 {
         };
         let secret = needs::secret(handle).await.map_err(Fail::from)?;
         let raw: &[u8] = &secret;
-        answer(h, h.now_s(), binding, &head, raw, Who::Own)
+        req.with(|bytes| {
+            let head = parse_head(bytes)?;
+            answer(h, h.now_s(), binding, &head, raw, Who::Own)
+        })
     }
 }
 

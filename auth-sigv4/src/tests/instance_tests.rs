@@ -312,8 +312,16 @@ fn a_caller_credential_signs_the_same_way() {
     r.caller = Some(("authorization", b"Bearer CALLERID:calleR/secret"));
     let head = parse_head(&bytes(&r)).expect("parses");
     let lent = head.caller.as_ref().expect("a caller credential");
-    assert_eq!(lent.0, b"CALLERID:calleR/secret");
-    let reply = answer(&Reference, NOW, &binding(), &head, &lent.0, Who::Caller).expect("signs");
+    assert_eq!(lent.as_slice(), b"CALLERID:calleR/secret");
+    let reply = answer(
+        &Reference,
+        NOW,
+        &binding(),
+        &head,
+        lent.as_slice(),
+        Who::Caller,
+    )
+    .expect("signs");
     let (set, _) = fields(&reply);
     assert_eq!(set[0].1, authorization_for("CALLERID", "calleR/secret", &r));
 }

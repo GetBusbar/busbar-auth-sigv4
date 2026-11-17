@@ -17,6 +17,7 @@
 //! each `settings: <text>` or `settings.<key>: <reason>`. No line ever carries a credential's bytes.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use sonic_rs::{JsonValueTrait, Value};
 
@@ -42,13 +43,19 @@ pub enum Refusal {
     },
 }
 
-impl Refusal {
-    /// The line a refused config answers.
-    pub fn line(&self) -> String {
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refusal::Settings(t) => format!("settings: {t}"),
-            Refusal::Setting { key, reason } => format!("settings.{key}: {reason}"),
+            Self::Settings(text) => write!(f, "settings: {text}"),
+            Self::Setting { key, reason } => write!(f, "settings.{key}: {reason}"),
         }
+    }
+}
+
+#[cfg(test)]
+impl Refusal {
+    fn line(&self) -> String {
+        self.to_string()
     }
 }
 

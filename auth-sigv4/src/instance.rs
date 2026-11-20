@@ -421,10 +421,7 @@ impl Open for SigV4 {
             .facts(auth::FB_NEEDS_BODY | auth::FB_NEEDS_BODY_HASH | auth::FB_PASSTHROUGH)
             .schema(crate::CONFIG_SCHEMA)
             .secret_path("/credential");
-        // The credential lines `verify` reads: core strips them upstream whatever the verdict. Both names until
-        // E01 phase 2: the cohort engine reads only D_CRED_HEADER.
-        d.item_text(auth::tag::D_CRED_HEADER, inbound::AUTHORIZATION);
-        d.item_text(auth::tag::D_CRED_HEADER, inbound::X_AMZ_SECURITY_TOKEN);
+        // The credential lines `verify` reads (D_CARRIER): core strips them upstream whatever the verdict.
         d.item_pod_nested(auth::tag::D_CARRIER, &header_carrier(), |carrier| {
             carrier.put_text(auth::tag::DC_FIELD, inbound::AUTHORIZATION)?;
             carrier.put_text(auth::tag::DC_SCHEME, crate::sigv4::SIGV4_ALGORITHM)

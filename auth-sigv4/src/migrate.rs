@@ -14,9 +14,11 @@
 //! a fixed point.
 
 use busbar_plugin_abi::host::level;
+use serde::Serialize;
 
 use crate::crypto::Env;
-use crate::settings_style::Bag;
+use crate::instance::SecretRef;
+use crate::settings_style::{Bag, SIGV4};
 
 /// The 1.5.5 settings keys the current style does not hold.
 const LEGACY_KEYS: [&str; 1] = ["region_unread"];
@@ -38,4 +40,35 @@ pub(crate) fn drop_legacy(env: &impl Env, settings: &mut Bag, report: bool) -> b
         }
     }
     dropped
+}
+
+/// The canonical config `settled` hands back.
+#[derive(Serialize)]
+struct Canonical<'a> {
+    style: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential: Option<SecretRef>,
+    settings: &'a Bag,
+}
+
+/// The canonical config text when `converted` (something was dropped), else none. Once per open,
+/// never per request, so it lives here with the conversion and outside the request-path marker.
+///
+/// # Errors
+///
+/// The serializer's error, when the bag cannot be written.
+pub(crate) fn canonical_config(
+    converted: bool,
+    credential: Option<SecretRef>,
+    settings: &Bag,
+) -> Option<Result<String, sonic_rs::Error>> {
+    if !converted {
+        return None;
+    }
+    let canonical = Canonical {
+        style: SIGV4,
+        credential,
+        settings,
+    };
+    Some(sonic_rs::to_string(&canonical))
 }

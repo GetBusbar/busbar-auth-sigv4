@@ -34,9 +34,9 @@ use crate::{cold, migrate};
 /// The config's `credential`: `{"$secret": n}`, the position core wrote (IF §6.3, §12.7).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SecretRef {
+pub(crate) struct SecretRef {
     #[serde(rename = "$secret")]
-    n: u32,
+    pub(crate) n: u32,
 }
 
 /// The instance's config as core bound it. Unknown keys are refused.
@@ -52,15 +52,6 @@ struct Config {
     /// The style's settings.
     #[serde(default)]
     settings: Option<Bag>,
-}
-
-/// The canonical config `settled` hands back.
-#[derive(Serialize)]
-struct Canonical<'a> {
-    style: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    credential: Option<SecretRef>,
-    settings: &'a Bag,
 }
 
 /// The text of a config that is not the `{style, credential, settings}` shape. It never echoes
@@ -138,19 +129,9 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
     let params = settings_style::params(&bag).map_err(|refusals| {
         Fail::refused_format(refused::R_CONFIG, format_args!("{}", Lines(&refusals)))
     })?;
-    let canonical = if converted {
-        let canonical = Canonical {
-            style: settings_style::SIGV4,
-            credential: parsed.credential,
-            settings: &bag,
-        };
-        Some(
-            sonic_rs::to_string(&canonical)
-                .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?,
-        )
-    } else {
-        None
-    };
+    let canonical = migrate::canonical_config(converted, parsed.credential, &bag)
+        .transpose()
+        .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
     Ok(SigV4 {
         binding: Some(Binding {
             params,

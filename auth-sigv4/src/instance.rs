@@ -125,13 +125,12 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
         ));
     }
     let mut bag = parsed.settings.unwrap_or_default();
-    let converted = migrate::drop_legacy(env, &mut bag, opening);
+    let canonical = migrate::settle(env, &mut bag, parsed.credential, opening)
+        .transpose()
+        .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
     let params = settings_style::params(&bag).map_err(|refusals| {
         Fail::refused_format(refused::R_CONFIG, format_args!("{}", Lines(&refusals)))
     })?;
-    let canonical = migrate::canonical_config(converted, parsed.credential, &bag)
-        .transpose()
-        .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
     Ok(SigV4 {
         binding: Some(Binding {
             params,

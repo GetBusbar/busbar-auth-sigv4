@@ -5,12 +5,13 @@
 //! ([`Env`]): the day key is an HMAC chain, the canonical request is hashed with the host's
 //! SHA-256 and the signature is the host's HMAC over the string to sign.
 //!
-//! THE CANONICAL REQUEST'S CUSTODY: it is composed in a [`Canon`] (wiped on drop) because any byte
+//! THE CANONICAL REQUEST'S CUSTODY: it is composed once, in a [`Canon`] (wiped), because any byte
 //! of it may be credential material: a session token, a query (a presigned URL carries its
 //! signature and token there), or the value of a signed `x-amz-*` line (an SSE-C key, a forwarded
 //! token). The day key and the signature's raw bytes live in [`Key32`] (wiped on drop), and the
-//! derivation seed in [`SecureVec`].
+//! derivation seed in a [`Page`] (wiped).
 
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 use busbar_plugin_abi::host::{ct_eq, CryptoErr};
@@ -20,7 +21,6 @@ use crate::crypto::{Env, Key32};
 use crate::inbound::X_AMZ_SECURITY_TOKEN;
 use crate::sigv4::{Hex64, SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
 use crate::text::{Canon, Page, Wide};
-use busbar_plugin_abi::secure::SecureVec;
 
 /// The request a signature covers. `headers` are (name, value) pairs in any order; names are
 /// case-insensitive and values are normalized here, so a caller lends what it was sent.
@@ -50,36 +50,35 @@ pub(crate) struct Signature {
 /// The host's crypto error.
 pub(crate) fn derive_day_key(
     env: &impl Env,
-    secret: &[u8],
+    secret: &str,
     date: &str,
     region: &str,
     service: &str,
 ) -> Result<Key32, CryptoErr> {
-    let mut seed = SecureVec::with_capacity(4 + secret.len()).map_err(|_| CryptoErr::Rng)?;
-    seed.extend_from_slice(b"AWS4");
-    seed.extend_from_slice(secret);
-    let mut key = env.hmac_sha256(&seed, date.as_bytes())?;
+    // The seed is built on the stack and wiped when this returns: no heap for a secret under 252 bytes.
+    let mut seed = Page::new();
+    seed.push_str("AWS4");
+    seed.push_str(secret);
+    let mut key = env.hmac_sha256(seed.as_bytes(), date.as_bytes())?;
     for component in [region, service, SIGNATURE_TERMINATION] {
         key = env.hmac_sha256(key.as_bytes(), component.as_bytes())?;
     }
     Ok(key)
 }
 
-/// One header line of the canonical request: where its lowercased name and its value sit in the
-/// buffers the lines were written to. A duplicate name keeps its values in request order, which
-/// [`insert_line`] keeps.
-struct Line {
-    name: (usize, usize),
-    value: (usize, usize),
+/// `name` lowercased, a character at a time: the order and the identity of a canonical header
+/// name, with no lowercased copy of it (the order of the characters is the order of their UTF-8).
+fn lower(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.chars().flat_map(char::to_lowercase)
 }
 
-/// Insert `line` after every line of an equal or lesser name, so `lines` stays ordered by name as
-/// it is built and a duplicate name keeps its values in request order.
-fn insert_line(lines: &mut SmallVec<[Line; 24]>, names: &Wide, line: Line) {
-    let bytes = names.as_bytes();
-    let key = &bytes[line.name.0..line.name.1];
-    let at = lines.partition_point(|l| bytes[l.name.0..l.name.1] <= *key);
-    lines.insert(at, line);
+/// Insert the line `name: value` after every line of an equal or lesser name, so `lines` stays
+/// ordered by lowercased name as it is built and a duplicate name keeps its values in request
+/// order. The lines are borrowed from the request: nothing is copied until the canonical request
+/// is written.
+fn insert_line<'a>(lines: &mut SmallVec<[(&'a str, &'a str); 24]>, name: &'a str, value: &'a str) {
+    let at = lines.partition_point(|line| lower(line.0).cmp(lower(name)) != Ordering::Greater);
+    lines.insert(at, (name, value));
 }
 
 /// The string to sign for `r`; the `SignedHeaders` list is written to `signed_headers`. `token`
@@ -90,61 +89,18 @@ fn string_to_sign<H: AsRef<str>>(
     token: Option<&str>,
     signed_headers: &mut Page,
 ) -> Result<Wide, CryptoErr> {
-    let mut names = Wide::new();
-    let mut values = Wide::new();
-    let mut lines: SmallVec<[Line; 24]> = SmallVec::new();
+    let mut lines: SmallVec<[(&str, &str); 24]> = SmallVec::new();
     for (name, value) in r.headers {
         let name = name.as_ref();
-        if token.is_some() && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
-            continue;
+        if token.is_none() || !name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
+            insert_line(&mut lines, name, value.as_ref());
         }
-        let (name_from, value_from) = (names.len(), values.len());
-        names.push_lower(name);
-        values.push_spaced(value.as_ref());
-        insert_line(
-            &mut lines,
-            &names,
-            Line {
-                name: (name_from, names.len()),
-                value: (value_from, values.len()),
-            },
-        );
     }
     if let Some(text) = token {
-        let (name_from, value_from) = (names.len(), values.len());
-        names.push_str(X_AMZ_SECURITY_TOKEN);
-        values.push_spaced(text);
-        insert_line(
-            &mut lines,
-            &names,
-            Line {
-                name: (name_from, names.len()),
-                value: (value_from, values.len()),
-            },
-        );
+        insert_line(&mut lines, X_AMZ_SECURITY_TOKEN, text);
     }
-    let mut canonical_headers = Canon::new();
-    let mut previous: Option<(usize, usize)> = None;
-    for line in &lines {
-        let name = &names[line.name.0..line.name.1];
-        let same = previous.is_some_and(|(from, to)| &names[from..to] == name);
-        if same {
-            canonical_headers.push(',');
-        } else {
-            if previous.is_some() {
-                canonical_headers.push('\n');
-                signed_headers.push(';');
-            }
-            canonical_headers.push_str(name);
-            canonical_headers.push(':');
-            signed_headers.push_str(name);
-        }
-        canonical_headers.push_str(&values[line.value.0..line.value.1]);
-        previous = Some(line.name);
-    }
-    if previous.is_some() {
-        canonical_headers.push('\n');
-    }
+    // The canonical request, written once: each header line straight into it, each name into the
+    // `SignedHeaders` list beside it.
     let mut request = Canon::new();
     for part in [
         r.method,
@@ -153,12 +109,29 @@ fn string_to_sign<H: AsRef<str>>(
         "\n",
         r.canonical_query,
         "\n",
-        canonical_headers.as_str(),
-        "\n",
-        signed_headers.as_str(),
-        "\n",
-        r.payload_hash,
     ] {
+        request.push_str(part);
+    }
+    let mut previous: Option<&str> = None;
+    for &(name, value) in &lines {
+        if previous.is_some_and(|before| lower(before).eq(lower(name))) {
+            request.push(',');
+        } else {
+            if previous.is_some() {
+                request.push('\n');
+                signed_headers.push(';');
+            }
+            request.push_lower(name);
+            request.push(':');
+            signed_headers.push_lower(name);
+        }
+        request.push_spaced(value);
+        previous = Some(name);
+    }
+    if previous.is_some() {
+        request.push('\n');
+    }
+    for part in ["\n", signed_headers.as_str(), "\n", r.payload_hash] {
         request.push_str(part);
     }
     let hash = Hex64::of(&env.sha256(request.as_bytes())?);
@@ -217,7 +190,7 @@ pub(crate) fn sign<H: AsRef<str>>(
 /// The host's crypto error: no verdict.
 pub(crate) fn verify<H: AsRef<str>>(
     env: &impl Env,
-    secret: &[u8],
+    secret: &str,
     request: &Aws4Request<'_, H>,
     presented: &str,
 ) -> Result<bool, CryptoErr> {

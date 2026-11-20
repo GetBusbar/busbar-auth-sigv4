@@ -20,7 +20,7 @@ fn check(cases: &[(Value, bool, bool)]) {
             "schema: {config}"
         );
         assert_eq!(
-            instance::read(&Reference::default(), &bytes, false).is_ok(),
+            instance::read(&Reference, &bytes, false).is_ok(),
             *read_accepts,
             "read: {config}"
         );
@@ -44,11 +44,28 @@ fn the_config_schema_matches_the_config_judgement() {
             true,
             true,
         ),
-        // The provider keys core forwards are accepted (and dropped on open).
+        // The region is optional: with none, the request's host names it.
         (
-            json!({"style": "sigv4", "settings": {"service": "s3", "region": "r1", "token_url": false, "scope": {}, "subject": 1}}),
+            json!({"style": "sigv4", "settings": {"service": "s3"}}),
             true,
             true,
+        ),
+        // The 1.5.5 key is accepted (and dropped on open).
+        (
+            json!({"style": "sigv4", "settings": {"service": "s3", "region": "r1", "region_unread": "w"}}),
+            true,
+            true,
+        ),
+        // A key another configuration once forwarded is no setting of this style.
+        (
+            json!({"style": "sigv4", "settings": {"service": "s3", "region": "r1", "token_url": false}}),
+            false,
+            false,
+        ),
+        (
+            json!({"style": "sigv4", "settings": {"region": "r1"}}),
+            true,
+            false,
         ),
         (
             json!({"style": "sigv4", "settings": {"service": "S3", "region": "us-east-1"}}),

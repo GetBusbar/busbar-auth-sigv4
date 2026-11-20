@@ -18,21 +18,21 @@ fn open(settings: &str) -> Result<SigV4Params, Vec<Refusal>> {
 fn lines(r: Result<SigV4Params, Vec<Refusal>>) -> Vec<String> {
     r.expect_err("the settings are refused")
         .iter()
-        .map(Refusal::line)
+        .map(Refusal::to_string)
         .collect()
 }
 
-/// The two scope params are needed.
+/// The service is needed; the region is optional (with none, the request's host names it).
 #[test]
-fn sigv4_needs_its_two_params() {
+fn sigv4_needs_its_service_and_may_leave_the_region_out() {
     assert_eq!(
         lines(open(r#"{"region":"us-east-1"}"#)),
         ["settings.service: required for sigv4 signing"]
     );
-    assert_eq!(
-        lines(open(r#"{"service":"svc"}"#)),
-        ["settings.region: required for sigv4 signing"]
-    );
+    let params = open(r#"{"service":"svc"}"#).expect("no region opens");
+    assert_eq!(params.region, None);
+    let params = open(r#"{"service":"svc","region":null}"#).expect("a null region opens");
+    assert_eq!(params.region, None);
     assert!(open(r#"{"service":"svc","region":"us-east-1"}"#).is_ok());
 }
 
@@ -42,22 +42,19 @@ fn sigv4_needs_its_two_params() {
 fn every_refusing_finding_is_answered_together() {
     assert_eq!(
         lines(open("{}")),
-        [
-            "settings.service: required for sigv4 signing",
-            "settings.region: required for sigv4 signing",
-        ]
+        ["settings.service: required for sigv4 signing"]
     );
     assert_eq!(
         lines(open(r#"{"service":"S!","bogus":1}"#)),
         [
             "settings: unknown key `bogus`",
-            "settings.region: required for sigv4 signing",
             "settings.service: not an AWS service name (1 to 64 of a-z, 0-9 and -)",
         ]
     );
 }
 
-/// A blank (empty or whitespace) `service` or `region` is no value: the same refusal as one absent.
+/// A blank (empty or whitespace) `service` is no value: the same refusal as one absent. A blank
+/// `region` is refused too: a region is set with a value or left out.
 #[test]
 fn a_blank_service_or_region_is_refused_as_missing() {
     assert_eq!(
@@ -66,7 +63,7 @@ fn a_blank_service_or_region_is_refused_as_missing() {
     );
     assert_eq!(
         lines(open(r#"{"service":"svc","region":"  \t"}"#)),
-        ["settings.region: required for sigv4 signing"]
+        ["settings.region: must not be blank (leave it out to sign in the region the host names)"]
     );
 }
 
@@ -112,25 +109,33 @@ fn an_unknown_settings_key_is_refused_by_name() {
     }
 }
 
-/// `region_unread` is read; every other key this plugin does not read is still refused by name.
+/// The settings hold only the style's own keys: a 1.5.5 key (`region_unread`, which `migrate`
+/// drops before the settings are judged) or a key another configuration once forwarded is refused
+/// by name here.
 #[test]
-fn region_unread_is_read_and_other_keys_are_still_refused() {
-    assert_eq!(
-        lines(open(
-            r#"{"service":"s3","region":"x","region_unread":"w","regoin":"y"}"#
-        )),
-        ["settings: unknown key `regoin`"]
-    );
-    let params = open(r#"{"service":"s3","region":"x","region_unread":"w"}"#).expect("opens");
-    assert_eq!(params.region_unread.as_deref(), Some("w"));
+fn only_the_styles_own_keys_are_read() {
+    for key in [
+        "region_unread",
+        "token_url",
+        "token_uri",
+        "scope",
+        "subject",
+    ] {
+        assert_eq!(
+            lines(open(&format!(
+                r#"{{"service":"s3","region":"x","{key}":"w"}}"#
+            ))),
+            [format!("settings: unknown key `{key}`")]
+        );
+    }
 }
 
 #[test]
 fn the_service_and_region_are_trimmed_and_checked() {
-    let trimmed = open(r#"{"service":" bedrock ","region":"us-east-1 "}"#)
+    let trimmed = open(r#"{"service":" svc ","region":"us-east-1 "}"#)
         .expect("a padded service and region open, trimmed");
-    assert_eq!(trimmed.service, "bedrock");
-    assert_eq!(trimmed.region, "us-east-1");
+    assert_eq!(trimmed.service, "svc");
+    assert_eq!(trimmed.region.as_deref(), Some("us-east-1"));
     const SERVICE: &str = "settings.service: not an AWS service name (1 to 64 of a-z, 0-9 and -)";
     const REGION: &str = "settings.region: not an AWS region (1 to 64 of a-z, 0-9 and -)";
     let max = "a".repeat(64);
@@ -143,7 +148,7 @@ fn the_service_and_region_are_trimmed_and_checked() {
             vec![SERVICE],
         ),
         (
-            r#"{"service":"bedrock","region":"us east 1"}"#.to_string(),
+            r#"{"service":"svc","region":"us east 1"}"#.to_string(),
             vec![REGION],
         ),
         (

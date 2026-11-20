@@ -257,13 +257,13 @@ fn sigv4_claims_the_whole_scheme_before_decoding_its_parameters() {
         (&b"AWS4-HMAC-SHA256-OTHER token"[..], Judgement::Pass),
     ] {
         let req = Request {
-            lines: vec![(b"authorization", authorization)],
+            lines: smallvec::smallvec![(&b"authorization"[..], authorization)],
             ..Request::default()
         };
         let mut source = Fake::default();
         assert_eq!(judge_with(&req, &mut source), expected);
         assert!(source.reads.is_empty());
-        assert_eq!(carries_sigv4(&req), expected == Judgement::Reject);
+        assert_eq!(sigv4_line(&req).is_some(), expected == Judgement::Reject);
     }
 }
 
@@ -895,7 +895,7 @@ fn a_query_sent_with_reserved_bytes_raw_is_judged_over_its_canonical_form() {
     let s = sign(SECRET, AKID, Some("p=a%2Fb%3Ac"), b"", None);
     assert_eq!(
         run(&s.lines, Some("p=a/b:c"), Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 }
 
@@ -940,10 +940,20 @@ impl Fake {
 fn judge_with(req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
     let id = match judge(&Reference, req, Issued::Asked) {
         Judgement::Wanted(id) => id,
-        other => return other.into_static(),
+        other => return kept(other),
     };
     let secret = fake.issued(id);
-    judge(&Reference, req, Issued::Looked(&secret)).into_static()
+    kept(judge(&Reference, req, Issued::Looked(&secret)))
+}
+
+/// The answer with its subject kept, for a test that outlives the request it judged.
+fn kept(judged: Judgement<'_>) -> Judgement<'static> {
+    match judged {
+        Judgement::Pass => Judgement::Pass,
+        Judgement::Reject => Judgement::Reject,
+        Judgement::Identity(subject) => Judgement::Identity(String::leak(subject.to_owned())),
+        Judgement::Wanted(_) => unreachable!("a test drives the lookup before it keeps an answer"),
+    }
 }
 
 /// A client's signed POST: the `Authorization` value and the header lines it sends, signed with
@@ -1039,7 +1049,7 @@ fn run_with_authority(
         now: NOW,
         authority,
     };
-    judge_with(&req, fake).into_static()
+    judge_with(&req, fake)
 }
 
 #[test]
@@ -1048,7 +1058,7 @@ fn a_signed_request_over_a_live_credential_is_its_access_key_id() {
     let mut fake = Fake::default();
     assert_eq!(
         run(&s.lines, None, Some(b""), &mut fake),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
     assert_eq!(
         fake.reads,
@@ -1063,7 +1073,7 @@ fn a_signed_body_that_matches_its_hash_is_admitted() {
     let s = sign(SECRET, AKID, None, body, None);
     assert_eq!(
         run(&s.lines, None, Some(body), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 }
 
@@ -1072,7 +1082,7 @@ fn an_already_canonical_escaped_query_param_is_judged_unchanged() {
     let s = sign(SECRET, AKID, Some("p=a%2Fb"), b"", None);
     assert_eq!(
         run(&s.lines, Some("p=a%2Fb"), Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 }
 
@@ -1086,7 +1096,7 @@ fn header_names_match_case_insensitively() {
         .collect();
     assert_eq!(
         run(&upper, None, Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 }
 
@@ -1097,7 +1107,7 @@ fn an_uppercase_declared_hash_binds_the_body_case_insensitively() {
     let s = sign(SECRET, AKID, None, body, Some(&upper));
     assert_eq!(
         run(&s.lines, None, Some(body), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 }
 
@@ -1119,7 +1129,7 @@ fn a_signed_header_line_that_is_not_visible_ascii_rejects() {
     let mut fake = Fake::default();
     assert_eq!(
         run(&s.lines, None, Some(b""), &mut fake),
-        Judgement::Identity(AKID.into()),
+        Judgement::Identity(AKID),
         "control: the captured request is admitted"
     );
     let mut replay = s.lines.clone();
@@ -1133,7 +1143,7 @@ fn a_signed_header_line_that_is_not_visible_ascii_rejects() {
     other.push(("x-other".to_string(), "\u{e9}vil".to_string()));
     assert_eq!(
         run(&other, None, Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 }
 
@@ -1252,7 +1262,7 @@ fn a_leading_space_before_the_algorithm_is_still_sigv4() {
     lines[0].1 = format!("  {}", s.auth);
     assert_eq!(
         run(&lines, None, Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 }
 
@@ -1345,7 +1355,7 @@ fn a_signed_host_with_no_host_line_is_judged_over_the_http2_authority() {
             host.as_bytes(),
             &mut Fake::default()
         ),
-        Judgement::Identity(AKID.into()),
+        Judgement::Identity(AKID),
         "the authority stands in for the missing host line"
     );
     assert_eq!(
@@ -1373,7 +1383,7 @@ fn a_signed_host_with_no_host_line_is_judged_over_the_http2_authority() {
             b"other.example",
             &mut Fake::default()
         ),
-        Judgement::Identity(AKID.into()),
+        Judgement::Identity(AKID),
         "the host line wins"
     );
 }
@@ -1393,7 +1403,7 @@ fn a_secret_that_is_not_utf8_never_admits() {
     };
     assert_eq!(
         run(&s.lines, None, Some(b""), &mut utf8),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 }
 
@@ -1445,7 +1455,7 @@ fn a_path_with_a_reserved_byte_is_judged_over_its_double_encoded_canonical_uri()
     };
     assert_eq!(
         judge_with(&req(wire), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 
     assert_eq!(
@@ -1494,12 +1504,12 @@ fn judge_path(service: &str, canonical_uri: &str, wire: &str) -> Judgement<'stat
         now: NOW,
         authority: b"",
     };
-    judge_with(&req, &mut Fake::default()).into_static()
+    judge_with(&req, &mut Fake::default())
 }
 
 #[test]
 fn an_s3_scoped_request_is_judged_over_its_path_encoded_once() {
-    let admitted = Judgement::Identity(AKID.into());
+    let admitted = Judgement::Identity(AKID);
     assert_eq!(
         judge_path("s3", "/bucket/key%3A1", "/bucket/key%3A1"),
         admitted
@@ -1565,7 +1575,7 @@ fn a_repeated_signed_header_is_judged_over_all_its_values() {
 
     assert_eq!(
         run(&lines_for("a,b"), None, Some(b""), &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
 
     assert_eq!(
@@ -1609,14 +1619,14 @@ fn an_unreadable_duplicate_of_a_signed_name_is_never_dropped_from_verification()
     let request = Request {
         method: b"POST",
         path: PATH.as_bytes(),
-        lines,
+        lines: lines.into(),
         body: Some(b""),
         now: NOW,
         ..Request::default()
     };
     assert_eq!(
         judge_with(&request, &mut Fake::default()),
-        Judgement::Identity(AKID.into())
+        Judgement::Identity(AKID)
     );
     for value in [b"\x80".as_slice(), "é".as_bytes(), b"bad\x7f"] {
         for first in [false, true] {
@@ -1637,7 +1647,7 @@ fn an_unreadable_duplicate_of_a_signed_name_is_never_dropped_from_verification()
         unsigned.lines.push((b"x-unsigned", value));
         assert_eq!(
             judge_with(&unsigned, &mut Fake::default()),
-            Judgement::Identity(AKID.into()),
+            Judgement::Identity(AKID),
             "unsigned header policy stays the same"
         );
     }
@@ -1806,7 +1816,7 @@ fn a_requests_debug_names_its_lines_but_prints_no_value() {
         method: b"POST",
         path: PATH.as_bytes(),
         query: Some(b"X-Amz-Credential=AKID&X-Amz-Signature=QUERYSECRET"),
-        lines: vec![
+        lines: smallvec::smallvec![
             (
                 &b"authorization"[..],
                 &b"AWS4-HMAC-SHA256 Signature=SIGSECRET"[..],
@@ -1840,7 +1850,7 @@ fn logged_judging(lines: &[(String, String)], now: u64) -> (Judgement<'static>, 
         authority: b"",
     };
     let cap = crate::diagnostics::Log::new(crate::diagnostics::DEBUG);
-    let judged = cap.capture(|| judge_with(&req, &mut Fake::default()).into_static());
+    let judged = cap.capture(|| judge_with(&req, &mut Fake::default()));
     (judged, cap.messages().join("\n"))
 }
 
@@ -2035,7 +2045,7 @@ fn a_parsed_authorization_debug_withholds_the_signature() {
 
 #[test]
 fn a_logged_access_key_id_is_escaped_and_capped() {
-    assert_eq!(shown_id(&"A".repeat(129)).to_string(), "A".repeat(128));
+    assert_eq!(ShownId(&"A".repeat(129)).to_string(), "A".repeat(128));
     let akid = format!("AKID\t\"x\"{}", "A".repeat(300));
     let s = sign(SECRET, &akid, None, b"", None);
     let (judged, logged) = logged_judging(&s.lines, NOW);
@@ -2056,7 +2066,7 @@ fn a_logged_access_key_id_is_escaped_and_capped() {
 
 #[test]
 fn a_non_s3_request_is_judged_over_its_normalized_path() {
-    let admitted = Judgement::Identity(AKID.into());
+    let admitted = Judgement::Identity(AKID);
     for (wire, canonical) in [
         ("//example//", "/example/"),
         ("/example/..", "/"),
@@ -2221,7 +2231,7 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
 /// name merely opening with `s3` over its path encoded twice.
 #[test]
 fn every_s3_signing_name_is_judged_over_its_path_encoded_once() {
-    let admitted = Judgement::Identity(AKID.into());
+    let admitted = Judgement::Identity(AKID);
     for service in ["s3", "s3-outposts", "s3-object-lambda", "s3express"] {
         assert_eq!(
             judge_path(service, "/bucket//./key%3A1", "/bucket//./key%3A1"),

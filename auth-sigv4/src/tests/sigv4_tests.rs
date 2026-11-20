@@ -4,6 +4,41 @@
 use super::*;
 use crate::fixtures::{sign_v4, sign_v4_with_key, signing_key};
 
+/// [`push_normalized_encoded_path`] over a fresh buffer, as text: the one-pass form the signer runs.
+fn normalize_and_encode(path: &str) -> String {
+    let mut out = Page::new();
+    push_normalized_encoded_path(&mut out, path);
+    out.to_string()
+}
+
+/// `path` normalized as AWS normalizes a non-S3 canonical URI (the oracle [`normalize_and_encode`]
+/// is pinned against): empty and `.` segments dropped (so `//` collapses), each `..` removing the
+/// segment before it (never above the root), the result rooted at `/` and keeping a trailing `/`
+/// when the path ends in one (or in `.` / `..`). An empty path is `/`.
+fn normalize_path(path: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                kept.pop();
+            }
+            s => kept.push(s),
+        }
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    let trailing = path.contains('/') && matches!(last, "" | "." | "..");
+    let mut out = String::with_capacity(path.len() + 1);
+    for s in &kept {
+        out.push('/');
+        out.push_str(s);
+    }
+    if out.is_empty() || trailing {
+        out.push('/');
+    }
+    out
+}
+
 #[test]
 fn format_amz_time_known_epoch() {
     let (amz, date) = format_amz_time(1_440_938_160);

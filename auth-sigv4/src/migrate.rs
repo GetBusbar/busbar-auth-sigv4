@@ -6,29 +6,33 @@
 //! method and no `migrate` entry.
 //!
 //! This plugin keeps no data and no store, so it has no marker to read or write and nothing
-//! newer to refuse. Its one conversion is of the settings core forwards from its shared provider
-//! schema (IF §12.10 item 1e): `token_url`, `token_uri`, `scope` and `subject` mean nothing to
-//! the `sigv4` style, and each is dropped with one report line. What remains is the canonical
-//! config; `open` hands it back through `Open::settled` only when something was dropped, so a
-//! canonical config is a fixed point.
+//! newer to refuse. Its one conversion is of a 1.5.5 settings bag: `region_unread` (a warning text
+//! the settings once carried beside a defaulted region) is not a setting of this style, and is
+//! dropped with one report line. The region is the settings' own `region`, else the one the
+//! request's host names (`signing::region_of_host`). What remains is the canonical config; `open`
+//! hands it back through `Open::settled` only when something was dropped, so a canonical config is
+//! a fixed point.
 
 use busbar_plugin_abi::host::level;
 
 use crate::crypto::Env;
-use crate::settings_style::{Bag, FORWARDED_KEYS};
+use crate::settings_style::Bag;
 
-/// Drop every forwarded key from `settings`. `report` is `open` (one INFO line per dropped key,
-/// naming the key and never the value) as against `check` (a dry run: no report). True when
-/// anything was dropped, so the canonical config differs from the one read.
-pub(crate) fn drop_forwarded(env: &impl Env, settings: &mut Bag, report: bool) -> bool {
+/// The 1.5.5 settings keys the current style does not hold.
+const LEGACY_KEYS: [&str; 1] = ["region_unread"];
+
+/// Drop every 1.5.5 key from `settings`. `report` is `open` (one INFO line per dropped key, naming
+/// the key and never the value) as against `check` (a dry run: no report). True when anything was
+/// dropped, so the canonical config differs from the one read.
+pub(crate) fn drop_legacy(env: &impl Env, settings: &mut Bag, report: bool) -> bool {
     let mut dropped = false;
-    for key in FORWARDED_KEYS {
+    for key in LEGACY_KEYS {
         if settings.remove(key).is_some() {
             dropped = true;
             if report {
                 env.note(
                     level::INFO,
-                    &format!("settings.{key}: not read by the sigv4 style; dropped"),
+                    &format!("settings.{key}: not a setting of the sigv4 style; dropped"),
                 );
             }
         }

@@ -51,18 +51,20 @@ struct Canonical<'a> {
     settings: &'a Bag,
 }
 
-/// The canonical config text when `converted` (something was dropped), else none. Once per open,
-/// never per request, so it lives here with the conversion and outside the request-path marker.
+/// Convert `settings` (see [`drop_legacy`]) and, when anything was dropped, return the canonical
+/// config `settled` hands back; none when the config was already canonical. Once per open or
+/// check, never per request, so it lives here with the conversion, outside the request-path marker.
 ///
 /// # Errors
 ///
-/// The serializer's error, when the bag cannot be written.
-pub(crate) fn canonical_config(
-    converted: bool,
+/// The serializer's error, when the converted bag cannot be written.
+pub(crate) fn settle(
+    env: &impl Env,
+    settings: &mut Bag,
     credential: Option<SecretRef>,
-    settings: &Bag,
+    report: bool,
 ) -> Option<Result<String, sonic_rs::Error>> {
-    if !converted {
+    if !drop_legacy(env, settings, report) {
         return None;
     }
     let canonical = Canonical {
@@ -70,5 +72,6 @@ pub(crate) fn canonical_config(
         credential,
         settings,
     };
-    Some(sonic_rs::to_string(&canonical))
+    let text = sonic_rs::to_string(&canonical);
+    Some(text)
 }

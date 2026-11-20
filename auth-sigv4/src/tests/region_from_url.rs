@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE REGION IS THE PLUGIN'S OWN: a binding signs in the region its settings name, else in the
+//! region the request's own URL (`O_URL`) names, and with neither the call is refused, never signed
+//! in a guessed region. No core-written `region_unread` and no other kind's declaration is read; a
+//! 1.5.5 settings bag that still carries `region_unread` is converted (dropped with one report
+//! line), and the provider keys core once forwarded are refused like any other unknown key.
+
+use super::*;
+use crate::crypto::reference::{take_lines, Reference};
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::host::level;
+
+const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+const NOW: u64 = 1_440_938_160;
+
+/// The binding a config opens to.
+fn binding_of(config: &str) -> Binding {
+    match read(&Reference, config.as_bytes(), true) {
+        Ok(SigV4 {
+            binding: Some(binding),
+            ..
+        }) => binding,
+        Ok(_) => panic!("{config}: no binding"),
+        Err(e) => panic!("{config}: refused: {}", e.text()),
+    }
+}
+
+/// One `outbound` head to `url`, as core writes it.
+fn head_bytes(url: &str) -> Vec<u8> {
+    use crate::crypto::Env;
+    let mut w = Reply::new();
+    w.put_text(auth::tag::O_METHOD, "POST").expect("room");
+    w.put_text(auth::tag::O_URL, url).expect("room");
+    w.put_pair(tag::PAIR, "content-type", b"application/json")
+        .expect("room");
+    let sha = Reference.sha256(b"{}").expect("digests");
+    w.put(auth::tag::O_BODY_SHA256, &sha).expect("room");
+    w.as_bytes().to_vec()
+}
+
+/// Sign one request to `url` under `config` with the own credential.
+fn sign_to(config: &str, url: &str) -> Result<Reply, Fail> {
+    let binding = binding_of(config);
+    let encoded = head_bytes(url);
+    let head = parse_head(&encoded)?;
+    answer(
+        &Reference,
+        NOW,
+        &binding,
+        &head,
+        format!("AKIDEXAMPLE:{SECRET}").as_bytes(),
+        Who::Own,
+    )
+}
+
+/// The credential scope of the `authorization` field an answer sets.
+fn scope_of(reply: &Reply) -> String {
+    for rec in Records::new(reply.as_bytes()) {
+        let rec = rec.expect("a record");
+        if rec.tag == auth::tag::SET_HEADER {
+            let (name, value) = rec.pair().expect("a pair");
+            if name == "authorization" {
+                let value = std::str::from_utf8(value).expect("text");
+                let credential = value
+                    .split("Credential=")
+                    .nth(1)
+                    .and_then(|rest| rest.split(',').next())
+                    .expect("a credential scope");
+                return credential.to_string();
+            }
+        }
+    }
+    panic!("no authorization field")
+}
+
+const NO_REGION: &str =
+    r#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"svc"}}"#;
+
+#[test]
+fn a_binding_with_no_region_signs_in_the_region_its_url_names() {
+    for (url, region) in [
+        ("https://svc.us-west-2.amazonaws.com/p", "us-west-2"),
+        (
+            "https://svc-fips.us-gov-west-1.amazonaws.com/p",
+            "us-gov-west-1",
+        ),
+        (
+            "https://svc.dualstack.eu-central-1.amazonaws.com/p?x=1",
+            "eu-central-1",
+        ),
+        (
+            "https://bucket.svc.ap-southeast-2.amazonaws.com:443/k",
+            "ap-southeast-2",
+        ),
+        ("https://svc.cn-north-1.amazonaws.com.cn/p", "cn-north-1"),
+        (
+            "https://vpce-0abc-de12.svc.eu-west-3.vpce.amazonaws.com/p",
+            "eu-west-3",
+        ),
+    ] {
+        let reply = sign_to(NO_REGION, url).unwrap_or_else(|e| panic!("{url}: {}", e.text()));
+        assert_eq!(
+            scope_of(&reply),
+            format!("AKIDEXAMPLE/20150830/{region}/svc/aws4_request"),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn the_region_the_settings_name_wins_over_the_url() {
+    let config = r#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"svc","region":"eu-west-1"}}"#;
+    let reply = sign_to(config, "https://svc.us-west-2.amazonaws.com/p").expect("signs");
+    assert_eq!(
+        scope_of(&reply),
+        "AKIDEXAMPLE/20150830/eu-west-1/svc/aws4_request"
+    );
+    // A host that names no region signs in the set one.
+    let reply = sign_to(config, "https://gateway.internal.example/p").expect("signs");
+    assert_eq!(
+        scope_of(&reply),
+        "AKIDEXAMPLE/20150830/eu-west-1/svc/aws4_request"
+    );
+}
+
+/// No region set and none in the URL: the call is refused with the reason, never signed in a
+/// default region and never sent unsigned.
+#[test]
+fn no_region_anywhere_refuses_the_call() {
+    for url in [
+        "https://gateway.internal.example/p",
+        "https://svc.amazonaws.com/p",
+        "https://svc.us-west-2.amazonaws.example/p",
+        "https://notaregion.amazonaws.com/p",
+        "https://[2001:db8::1]:8443/p",
+    ] {
+        let e = sign_to(NO_REGION, url)
+            .map(|_| ())
+            .expect_err("no region: refused");
+        assert_eq!(e.code(), refused::R_CONFIG, "{url}");
+        assert!(e.text().contains("settings.region"), "{url}: {}", e.text());
+        assert!(!e.text().contains(SECRET), "the secret leaked");
+    }
+}
+
+/// A 1.5.5 bag's `region_unread` is converted: dropped with one report line on `open`, none on a
+/// dry run, and the canonical config handed back holds no trace of it.
+#[test]
+fn a_legacy_region_unread_is_dropped_by_migration() {
+    let config = r#"{"style":"sigv4","credential":{"$secret":2},"settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}"#;
+    let _ = take_lines();
+    let opened = read(&Reference, config.as_bytes(), true).expect("opens");
+    let lines = take_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, level::INFO);
+    assert!(
+        lines[0].1.starts_with("settings.region_unread:"),
+        "{}",
+        lines[0].1
+    );
+    let canonical = opened.canonical.expect("something was dropped");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&canonical).expect("JSON"),
+        serde_json::json!({
+            "style": "sigv4",
+            "credential": {"$secret": 2},
+            "settings": {"service": "svc", "region": "us-east-1"},
+        })
+    );
+    let dry = read(&Reference, config.as_bytes(), false).expect("checks");
+    assert!(dry.canonical.is_some());
+    assert!(take_lines().is_empty());
+}
+
+/// Settings carry only this style's own keys: a key another kind's configuration once forwarded is
+/// refused by name like any unknown key.
+#[test]
+fn a_forwarded_provider_key_is_an_unknown_key() {
+    for key in ["token_url", "token_uri", "scope", "subject"] {
+        let config = format!(
+            r#"{{"style":"sigv4","settings":{{"service":"svc","region":"us-east-1","{key}":"v"}}}}"#
+        );
+        let e = read(&Reference, config.as_bytes(), true)
+            .map(|_| ())
+            .expect_err("refused");
+        assert_eq!(e.code(), refused::R_CONFIG);
+        assert_eq!(e.text(), format!("settings: unknown key `{key}`"));
+    }
+}

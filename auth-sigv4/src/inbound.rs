@@ -27,7 +27,6 @@
 //! so the log does not tell an unknown AccessKeyId from a bad signature either. No secret, no
 //! signature, no token, no body is ever written anywhere.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 
@@ -40,10 +39,9 @@ use crate::recipe::{self, Aws4Request};
 use crate::text::{Page, Wide};
 
 use crate::sigv4::{
-    push_canonical_query, push_canonical_uri, Hex64, AMZ_DATE, SIGNATURE_TERMINATION,
-    SIGV4_ALGORITHM,
+    push_canonical_query, push_canonical_uri, Hex64, SECS_PER_DAY, SECS_PER_HOUR,
+    SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
 };
-use time::PrimitiveDateTime;
 
 /// The canonical lowercase name of the `x-amz-date` header.
 pub const X_AMZ_DATE: &str = "x-amz-date";
@@ -235,17 +233,42 @@ pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>,
 /// Parse an `x-amz-date` value (`YYYYMMDDTHHMMSSZ`, basic ISO-8601 UTC) into a Unix epoch (seconds).
 /// Returns `None` on an invalid shape or calendar date (a second of 60 included: no leap
 /// second is admitted), on a field that is not plain digits, and before the epoch. The inverse of
-/// `format_amz_time` ([`AMZ_DATE`]). Used to bound the signature's age (clock-skew check).
+/// `sigv4::amz_stamps` (days from a civil date, the same public-domain arithmetic). Used to bound
+/// the signature's age (clock-skew check).
 fn parse_amz_date(amzdate: &str) -> Option<u64> {
     let b = amzdate.as_bytes();
     if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
         return None;
     }
-    if !b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit) {
+    // A field of plain digits, as a number.
+    let field = |at: std::ops::Range<usize>| {
+        b[at].iter().try_fold(0_u64, |n, &d| {
+            d.is_ascii_digit().then(|| n * 10 + u64::from(d - b'0'))
+        })
+    };
+    let (year, month, day) = (field(0..4)?, field(4..6)?, field(6..8)?);
+    let (hour, minute, second) = (field(9..11)?, field(11..13)?, field(13..15)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u64::from(leap),
+        _ => return None,
+    };
+    if year < 1970 || day == 0 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    let at = PrimitiveDateTime::parse(amzdate, AMZ_DATE).ok()?;
-    u64::try_from(at.assume_utc().unix_timestamp()).ok()
+    // The year as March-based (January and February close the year before), in 400-year eras.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let year_of_era = year % 400;
+    let day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + (153 * month + 2) / 5 + day - 1;
+    let days = year / 400 * 146_097 + day_of_era - 719_468;
+    Some(days * SECS_PER_DAY + hour * SECS_PER_HOUR + minute * 60 + second)
 }
 
 /// The fully-assembled inputs for verifying ONE inbound SigV4 request. `canonical_uri` MUST already
@@ -302,19 +325,17 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
         return Err(VerifyError::Expired);
     }
 
-    if req.amzdate.len() < 8 || parsed.datestamp.as_ref() != &req.amzdate[0..8] {
+    // `parse_amz_date` passed, so `amzdate` is 16 ASCII bytes.
+    if parsed.datestamp.as_ref() != &req.amzdate[..8] {
         return Err(VerifyError::MalformedAuthorization);
     }
 
+    // The client's list, checked before any work is done for it: each name lowercase ASCII and
+    // above the one before it (so the list is exactly what the recomputation signs over), and
+    // `host` among them. Every failure is the same answer.
     let signed_headers = parsed.signed_headers.as_ref();
-    if !signed_headers
-        .split(';')
-        .any(|h| h.eq_ignore_ascii_case("host"))
-    {
-        return Err(VerifyError::SignedHeadersMismatch);
-    }
-
     let mut prev: Option<&str> = None;
+    let mut host_signed = false;
     for name in signed_headers.split(';') {
         if !name.is_ascii()
             || name.bytes().any(|b| b.is_ascii_uppercase())
@@ -323,6 +344,10 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
             return Err(VerifyError::SignedHeadersMismatch);
         }
         prev = Some(name);
+        host_signed |= name == "host";
+    }
+    if !host_signed {
+        return Err(VerifyError::SignedHeadersMismatch);
     }
 
     // The request's lines by lowercased name (ties in request order), so each signed name is a
@@ -367,7 +392,7 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
         datestamp: parsed.datestamp.as_ref(),
     };
 
-    match recipe::verify(env, secret.as_bytes(), &request, parsed.signature.as_ref()) {
+    match recipe::verify(env, secret, &request, parsed.signature.as_ref()) {
         Ok(true) => Ok(()),
         Ok(false) => Err(VerifyError::SignatureMismatch),
         Err(_) => Err(VerifyError::Crypto),
@@ -403,8 +428,9 @@ pub struct Request<'a> {
     pub path: &'a [u8],
     /// The query without `?`, raw as received; `None` = none.
     pub query: Option<&'a [u8]>,
-    /// Every field line, in the order presented: (name, value).
-    pub lines: Vec<(&'a [u8], &'a [u8])>,
+    /// Every field line, in the order presented: (name, value). Held inline for up to 32 lines, so
+    /// a `verify` call allocates nothing for them.
+    pub lines: SmallVec<[(&'a [u8], &'a [u8]); 32]>,
     /// The whole body; `None` = the host lent none.
     pub body: Option<&'a [u8]>,
     /// Wall-clock seconds, read once by the host for this call.
@@ -457,30 +483,17 @@ impl Request<'_> {
     }
 }
 
-/// Whether the request's credential is this plugin's: a SigV4 `authorization` line, which `verify`
-/// names for the transport to strip whatever its verdict.
-pub(crate) fn carries_sigv4(req: &Request<'_>) -> bool {
-    req.first(AUTHORIZATION).is_some_and(|value| {
-        let value = value.trim_ascii_start();
-        value
-            .strip_prefix(SIGV4_ALGORITHM.as_bytes())
-            .is_some_and(|rest| {
-                rest.is_empty()
-                    || rest
-                        .first()
-                        .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
-            })
-    })
-}
-
 /// The request's inbound AWS SigV4 `Authorization` value (`AWS4-HMAC-SHA256 ...`), the kernel's
-/// `has_sigv4_authorization`: the FIRST `authorization` line, read as visible ASCII, trimmed at the
-/// start, opens with the algorithm token. Everything else (bearer, no Authorization) is not this
-/// plugin's credential.
-fn sigv4_authorization<'r>(req: &'r Request<'_>) -> Option<&'r str> {
-    carries_sigv4(req)
-        .then(|| req.first(AUTHORIZATION).and_then(header_str))
-        .flatten()
+/// `has_sigv4_authorization`: the FIRST `authorization` line when, trimmed at the start, it opens
+/// with the algorithm token as a whole word. Everything else (bearer, no Authorization) is not
+/// this plugin's credential.
+fn sigv4_line<'r>(req: &'r Request<'_>) -> Option<&'r [u8]> {
+    req.first(AUTHORIZATION).filter(|value| {
+        value
+            .trim_ascii_start()
+            .strip_prefix(SIGV4_ALGORITHM.as_bytes())
+            .is_some_and(|rest| matches!(rest.first(), None | Some(b' ' | b'\t')))
+    })
 }
 
 /// What the issued-credential lookup has answered so far (IF §8.3 `ISSUED_WANTED`): core looks the
@@ -502,37 +515,17 @@ pub enum Judgement<'a> {
     /// A SigV4 credential that does not verify, for ANY reason: the one opaque 401.
     Reject,
     /// Verified, and the credential is live: the identity's subject is the AccessKeyId.
-    Identity(Cow<'a, str>),
+    Identity(&'a str),
     /// The request is well formed and names this AccessKeyId: look its secret up and ask again.
     Wanted(&'a str),
-}
-
-#[cfg(test)]
-impl Judgement<'_> {
-    /// The answer with its subject owned, for a test that outlives the request it judged.
-    pub(crate) fn into_static(self) -> Judgement<'static> {
-        match self {
-            Judgement::Pass => Judgement::Pass,
-            Judgement::Reject => Judgement::Reject,
-            Judgement::Identity(subject) => Judgement::Identity(Cow::Owned(subject.into_owned())),
-            Judgement::Wanted(_) => {
-                unreachable!("a test drives the lookup before it keeps an answer")
-            }
-        }
-    }
 }
 
 /// The longest AccessKeyId AWS issues: a logged id is capped here.
 const ACCESS_KEY_ID_LOG_CAP: usize = 128;
 
-/// The client's AccessKeyId as the log carries it: its first [`ACCESS_KEY_ID_LOG_CAP`] characters,
-/// escaped (`char::escape_debug`), so a tab, a quote or a megabyte of text in the header cannot
-/// forge a field or flood the log.
-fn shown_id(id: &str) -> ShownId<'_> {
-    ShownId(id)
-}
-
-/// [`shown_id`]'s text, written straight into the log line.
+/// The client's AccessKeyId as the log carries it, written straight into the log line: its first
+/// [`ACCESS_KEY_ID_LOG_CAP`] characters, escaped (`char::escape_debug`), so a tab, a quote or a
+/// megabyte of text in the header cannot forge a field or flood the log.
 struct ShownId<'a>(&'a str);
 
 impl fmt::Display for ShownId<'_> {
@@ -558,7 +551,7 @@ fn logged(env: &impl Env, at: u32, what: &str, reason: &str, access_key_id: Opti
         "sigv4 inbound request rejected: {what} (reason={reason}"
     );
     if let Some(id) = access_key_id {
-        let _ = write!(line, " access_key_id={}", shown_id(id));
+        let _ = write!(line, " access_key_id={}", ShownId(id));
     }
     line.push(')');
     env.note(at, line.as_str());
@@ -576,14 +569,11 @@ fn reject(env: &impl Env, reason: &'static str) -> Judgement<'static> {
 /// [`Issued::Asked`]) runs every gate that needs none and answers [`Judgement::Wanted`]; the second
 /// carries it. Every REJECT names its reason in the plugin's log.
 pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>) -> Judgement<'r> {
-    if !carries_sigv4(req) {
+    let Some(line) = sigv4_line(req) else {
         return Judgement::Pass;
-    }
-    let Some(auth_value) = sigv4_authorization(req) else {
-        return reject(env, "unparseable SigV4 authorization");
     };
-
-    let Ok(parsed) = parse_authorization_header(auth_value) else {
+    // Read as visible ASCII, then parsed: either failing is the same decline.
+    let Some(Ok(parsed)) = header_str(line).map(parse_authorization_header) else {
         return reject(env, "unparseable SigV4 authorization");
     };
     if !req.has(X_AMZ_CONTENT_SHA256) || !req.has(X_AMZ_DATE) {
@@ -685,8 +675,16 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         Some(Err(_)) => return reject(env, "the query is not UTF-8"),
     };
 
-    let path = if path.is_empty() { "/" } else { path };
+    // THE SECRET, from core's issued credentials: every gate that needs none has passed, so the
+    // first call asks for it here, before any canonical form is built. An UNKNOWN AccessKeyId does
+    // NOT short-circuit: core answers an empty secret in equal time, and the full constant-time
+    // verification runs over the plugin's own dummy for it (`verification_text`).
+    let secret = match issued {
+        Issued::Asked => return Judgement::Wanted(parsed.access_key_id),
+        Issued::Looked(secret) => secret,
+    };
 
+    let path = if path.is_empty() { "/" } else { path };
     let mut canonical_uri = Page::new();
     push_canonical_uri(&mut canonical_uri, path, parsed.service);
     let mut canonical_qs = Page::new();
@@ -699,21 +697,13 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         payload_hash,
         amzdate,
     };
-
-    // THE SECRET, from core's issued credentials. An UNKNOWN AccessKeyId does NOT short-circuit:
-    // core answers an empty secret in equal time, and the full constant-time verification runs over
-    // the plugin's own dummy for it (`verification_text`).
-    let secret = match issued {
-        Issued::Asked => return Judgement::Wanted(parsed.access_key_id),
-        Issued::Looked(secret) => secret,
-    };
     let live = !secret.is_empty();
     let (text, utf8) = verification_text(secret, live);
     let checked = verify_inbound_sigv4(env, &parsed, &inbound, text, req.now);
     let verified = checked.is_ok();
 
     if std::hint::black_box(u8::from(verified) & u8::from(live) & u8::from(utf8)) == 1 {
-        Judgement::Identity(Cow::Borrowed(parsed.access_key_id))
+        Judgement::Identity(parsed.access_key_id)
     } else if checked == Err(VerifyError::Crypto) {
         crypto_unavailable(env, parsed.access_key_id)
     } else if !utf8 {

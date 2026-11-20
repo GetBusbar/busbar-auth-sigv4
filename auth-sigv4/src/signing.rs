@@ -27,26 +27,22 @@ use crate::text::{Page, Wide};
 #[cfg(test)]
 use busbar_plugin_abi::secure::SecureVec;
 
-/// A `sigv4` binding's settings: the service and region the signature is scoped to. Core
-/// resolves them (the region from the provider's host through the plane's declared function). The
-/// content type the signature covers is the one the request is sent with
-/// ([`SignFacts::content_type`]), never a setting.
+/// A `sigv4` binding's settings: the service and, when the operator sets one, the region the
+/// signature is scoped to. With no region set, each signature is scoped to the region the request's
+/// own host names ([`region_of_host`]); with neither, nothing is signed. The content type the
+/// signature covers is the one the request is sent with, never a setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigV4Params {
     /// The AWS service name.
     pub service: String,
-    /// The AWS region.
-    pub region: String,
-    /// The warning to log with each signature, set when core resolved [`Self::region`] to the
-    /// dialect's default because the provider's host names none (its `region_unread`): core's
-    /// own words. `None`: the host named the region, and nothing is logged.
-    pub region_unread: Option<String>,
+    /// The AWS region the settings name; `None` = the region the request's host names.
+    pub region: Option<String>,
 }
 
-/// The request facts a signature covers: the walked request's own. No `Debug`: `amz_headers` can carry
+/// The request facts a signature covers: the walked request's own. No `Debug`: `headers` can carry
 /// a forwarded `x-amz-security-token` value.
 #[derive(Clone, Copy)]
-pub struct SignFacts<'a, H = std::iter::Copied<std::slice::Iter<'a, (&'a str, &'a str)>>> {
+pub struct SignFacts<'a> {
     /// The method.
     pub method: &'a str,
     /// The host the request is sent to (the `host` field the signature covers).
@@ -56,13 +52,11 @@ pub struct SignFacts<'a, H = std::iter::Copied<std::slice::Iter<'a, (&'a str, &'
     pub path: &'a str,
     /// The query as it is sent, without `?`; `None` = none.
     pub query: Option<&'a str>,
-    /// The first `content-type` the request is sent with; `None` = none is sent.
-    pub content_type: Option<&'a str>,
-    /// Every `x-amz-*` line the request is sent with (name, value), in order: each is signed
-    /// (AWS signs every `x-amz-*` header sent), but for the date, the payload hash and (when the
-    /// credential carries one) the session token, which the signer SETS over any sent. Also
-    /// carries any additional `content-type` values, in their original order.
-    pub amz_headers: H,
+    /// Every `content-type` and `x-amz-*` line the request is sent with (name, value), in order:
+    /// each is signed (AWS signs every `x-amz-*` header sent), but for the date, the payload hash
+    /// and (when the credential carries one) the session token, which the signer SETS over any
+    /// sent.
+    pub headers: &'a [(&'a str, &'a str)],
     /// Lowercase hex SHA-256 of the body.
     pub payload_hash: &'a str,
     /// Seconds since the epoch (1970-01-01 UTC).
@@ -95,6 +89,45 @@ pub(crate) const AUTHORIZATION_UNSENDABLE: &str = "sigv4: the signed Authorizati
      byte no header value may carry (check the service and region settings); the request is not \
      sent unsigned";
 
+/// What `outbound` refuses with when the settings name no region and the request's host names
+/// none: nothing is signed in a guessed region, and the request is not sent unsigned.
+pub(crate) const NO_REGION: &str = "sigv4: the request's host names no AWS region and the \
+     binding sets none (set settings.region); the request is not sent unsigned";
+
+/// Whether `label` has the shape of an AWS region code: three or more `-`-joined parts, each
+/// lowercase letters but the last, which is digits (`us-east-1`, `us-gov-west-1`, `cn-north-1`).
+fn is_region_code(label: &str) -> bool {
+    let mut parts = label.rsplit('-');
+    let number = parts.next().unwrap_or("");
+    let mut words = 0_usize;
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_lowercase()) {
+            return false;
+        }
+        words += 1;
+    }
+    words >= 2 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The region an AWS endpoint host names: in `<service>.<region>.amazonaws.com` (and its `.cn`
+/// partition), the label before `amazonaws`, or before `vpce` for an interface endpoint's
+/// `<id>.<service>.<region>.vpce.amazonaws.com`. `authority` may carry a port. `None` for any other
+/// host, and for a label that is no region code.
+pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
+    // An IP literal names no region.
+    if authority.starts_with('[') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let rest = host
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| host.strip_suffix(".amazonaws.com.cn"))?;
+    let rest = rest.strip_suffix(".vpce").unwrap_or(rest);
+    let label = rest.rsplit('.').next().unwrap_or(rest);
+    is_region_code(label).then_some(label)
+}
+
 /// Whether `value` may ride in a header line: no control character but a tab, and no DEL.
 pub(crate) fn is_legal_header_value(value: &str) -> bool {
     value
@@ -110,6 +143,8 @@ pub type Field = (&'static str, SecureVec);
 /// Why nothing is signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SignError {
+    /// The settings name no region and the request's host names none.
+    NoRegion,
     /// The signed `Authorization` value would be no legal header value.
     Unsendable,
     /// The host's crypto failed.
@@ -190,37 +225,35 @@ impl<'a> CredentialView<'a> {
 ///
 /// # Errors
 ///
+/// [`SignError::NoRegion`] when the settings name no region and the request's host names none,
 /// [`SignError::Unsendable`] when the `Authorization` value would be no legal header value, and
 /// the host's crypto error: nothing is signed, so the request is refused, never sent unsigned.
-pub(crate) fn with_fields<'a, 'h, T, H>(
+pub(crate) fn with_fields<T>(
     env: &impl Env,
     params: &SigV4Params,
     credential: CredentialView<'_>,
-    facts: &SignFacts<'a, H>,
+    facts: &SignFacts<'_>,
     emit: impl FnOnce(&[(&'static str, &[u8])]) -> T,
-) -> Result<T, SignError>
-where
-    H: Clone + Iterator<Item = (&'h str, &'h str)>,
-{
-    let region = params.region.as_str();
+) -> Result<T, SignError> {
+    let region = match params.region.as_deref() {
+        Some(region) => region,
+        None => region_of_host(facts.host).ok_or(SignError::NoRegion)?,
+    };
     let service = params.service.as_str();
     let token = credential.session_token;
     let (amzdate, datestamp) = sigv4::amz_stamps(facts.timestamp_epoch);
 
+    // The signer's own date and payload hash are signed in place of any sent (and `recipe` signs
+    // the credential's session token in place of any sent).
     let mut headers: SmallVec<[(&str, &str); 16]> = SmallVec::new();
-    if let Some(content_type) = facts.content_type {
-        headers.push(("content-type", content_type));
-    }
     headers.push(("host", facts.host));
-    for (name, value) in facts.amz_headers.clone() {
-        let set_here = name.eq_ignore_ascii_case(X_AMZ_DATE)
-            || name.eq_ignore_ascii_case(X_AMZ_CONTENT_SHA256)
-            || (token.is_some() && name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN));
-        if !set_here {
+    for &(name, value) in facts.headers {
+        if !name.eq_ignore_ascii_case(X_AMZ_DATE)
+            && !name.eq_ignore_ascii_case(X_AMZ_CONTENT_SHA256)
+        {
             headers.push((name, value));
         }
     }
-    // The sent date and payload hash lines were left out above: the signer's own are signed.
     headers.push((X_AMZ_DATE, amzdate.as_str()));
     headers.push((X_AMZ_CONTENT_SHA256, facts.payload_hash));
     let mut canonical_uri = Page::new();
@@ -238,13 +271,7 @@ where
         amzdate: &amzdate,
         datestamp: &datestamp,
     };
-    let key = recipe::derive_day_key(
-        env,
-        credential.secret.as_bytes(),
-        &datestamp,
-        region,
-        service,
-    )?;
+    let key = recipe::derive_day_key(env, credential.secret, &datestamp, region, service)?;
     let mut signed_headers = Page::new();
     let signature = recipe::sign_into(env, &key, &request, token, &mut signed_headers)?;
 

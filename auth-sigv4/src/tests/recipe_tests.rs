@@ -19,13 +19,13 @@ fn request(headers: &[(String, String)]) -> Aws4Request<'_> {
     }
 }
 
-fn day_key(secret: &[u8], date: &str, region: &str, service: &str) -> Key32 {
+fn day_key(secret: &str, date: &str, region: &str, service: &str) -> Key32 {
     derive_day_key(&Reference, secret, date, region, service).expect("derives")
 }
 
 #[test]
 fn published_get_vanilla_vector_and_verification() {
-    let secret = b"wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+    let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
     let headers = vec![
         ("Host".into(), "example.amazonaws.com".into()),
         ("X-Amz-Date".into(), "20150830T123600Z".into()),
@@ -42,7 +42,7 @@ fn published_get_vanilla_vector_and_verification() {
 
 #[test]
 fn the_session_token_replaces_sent_lines() {
-    let key = day_key(b"secret", "20150830", "us-east-1", "service");
+    let key = day_key("secret", "20150830", "us-east-1", "service");
     let token = "  token  with   spaces  ";
     let supplied = vec![
         ("HOST".into(), "example.amazonaws.com".into()),

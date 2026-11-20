@@ -4,12 +4,12 @@
 //! # busbar-auth-sigv4 — AWS SigV4, outbound and inbound, one auth-kind plugin
 //!
 //! AWS Signature Version 4 is its own mechanism — a per-request signature over the request, not a
-//! credential carried verbatim — and lives in its own plugin, loaded when some provider uses
-//! `auth: sigv4`. It is an `auth` plugin on the MIN-3 interface (IF §8.3): the SDK's `Auth` kind
+//! credential carried verbatim — and lives in its own plugin, loaded when some outbound auth binding names the style `sigv4`
+//! or an inbound chain names this plugin. It is an `auth` plugin on the MIN-3 interface (IF §8.3): the SDK's `Auth` kind
 //! trait, `Open`, and one `plugin!` line.
 //!
 //! * **Outbound** (`outbound`): one instance is one binding, `{style: sigv4, credential:
-//!   {"$secret": n}, settings: {service, region}}` (IF §12.18). Each call signs the upstream
+//!   {"$secret": n}, settings: {service, region?}}` (IF §12.18). Each call signs the upstream
 //!   request core built (`O_METHOD`, `O_URL`, `PAIR*`, `O_BODY_SHA256`) and answers the
 //!   `SET_HEADER` fields to set: `authorization`, `x-amz-date`, `x-amz-content-sha256` and, for a
 //!   credential carrying one, `x-amz-security-token`. It serves BOTH credential modes: the
@@ -29,7 +29,7 @@
 //!   signature over a LIVE credential admits: an `ID_SUBJECT` of the AccessKeyId, `F_CACHE_S` 0
 //!   (never cached), no replay claim. Every failure is `BAD_CREDENTIAL`; the plugin's own log names
 //!   the reason, never the signature, the secret or a token. The `authorization` and
-//!   `x-amz-security-token` lines are declared `D_CRED_HEADER`, so core strips them upstream
+//!   `x-amz-security-token` lines are declared `D_CRED_HEADER` and `D_CARRIER`, so core strips them upstream
 //!   whatever the verdict. The credential core issues has the AWS long-term key shape
 //!   (`D_ISSUED_SHAPE`: `AKIA` then 16 of `[A-Z0-9]`, 20 in all, and a 40-character secret over
 //!   the base64 alphabet).
@@ -39,8 +39,9 @@
 //! crate holds no process-global state.
 //!
 //! `open` is the migration (round 31): it judges the config on every load path and drops the
-//! provider keys the style does not read (`token_url`, `token_uri`, `scope`, `subject`) with one
-//! report line each, handing the canonical config back through `Open::settled`.
+//! 1.5.5 settings key the style does not hold (`region_unread`) with one report line, handing the
+//! canonical config back through `Open::settled`. With no `region` setting, each signature is
+//! scoped to the region the request's own host (`O_URL`) names; with neither, the call is refused.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -140,7 +141,7 @@ mod sigv4;
 mod text;
 
 /// JSON Schema of the instance config (`{style, credential, settings}`, or `{}` for an inbound
-/// verifier), declared in `describe`. It covers every shape `check` accepts, the provider keys
+/// verifier), declared in `describe`. It covers every shape `check` accepts, the 1.5.5 key
 /// `open` converts included.
 const CONFIG_SCHEMA: &str = include_str!("../settings.schema.json");
 

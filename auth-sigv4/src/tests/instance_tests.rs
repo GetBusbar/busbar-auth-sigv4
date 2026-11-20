@@ -7,15 +7,14 @@
 //! auth suite in the plugin crate's `tests/suite.rs`.
 
 use super::*;
-use crate::crypto::reference::{take_lines, Reference};
+use crate::crypto::reference::Reference;
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::host::level;
 
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 const NOW: u64 = 1_440_938_160;
 const SCOPE: &str = r#"{"service":"svc","region":"us-east-1"}"#;
 
-fn read_ok(config: &str, opening: bool) -> Read {
+fn read_ok(config: &str, opening: bool) -> SigV4 {
     match read(&Reference, config.as_bytes(), opening) {
         Ok(read) => read,
         Err(e) => panic!("{config}: refused: {}", e.text()),
@@ -46,7 +45,7 @@ fn a_binding_keeps_its_params_and_the_credentials_handle_only() {
     let read = read_ok(&config, true);
     let binding = read.binding.expect("a binding");
     assert_eq!(binding.params.service, "svc");
-    assert_eq!(binding.params.region, "us-east-1");
+    assert_eq!(binding.params.region.as_deref(), Some("us-east-1"));
     assert_eq!(binding.secret, Some(SecretHandle(7)));
     assert!(
         read.canonical.is_none(),
@@ -54,42 +53,6 @@ fn a_binding_keeps_its_params_and_the_credentials_handle_only() {
     );
     let keyless = read_ok(&format!(r#"{{"style":"sigv4","settings":{SCOPE}}}"#), true);
     assert_eq!(keyless.binding.expect("a binding").secret, None);
-}
-
-/// The provider keys core forwards are dropped with one report line each on `open`, and the
-/// canonical config handed back holds none of them; a dry run (`check`) reports nothing.
-#[test]
-fn forwarded_provider_keys_are_dropped_with_one_report_line_each() {
-    let config = r#"{"style":"sigv4","credential":{"$secret":2},"settings":{"service":"svc","region":"us-east-1","token_url":"https://x","scope":"s","subject":"u"}}"#;
-    let _ = take_lines();
-    let read = read_ok(config, true);
-    let lines = take_lines();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    for (key, (at, line)) in ["token_url", "scope", "subject"].iter().zip(
-        // dropped in FORWARDED_KEYS order: token_url, token_uri, scope, subject
-        lines.iter(),
-    ) {
-        assert_eq!(*at, level::INFO);
-        assert!(line.starts_with(&format!("settings.{key}:")), "{line}");
-        assert!(!line.contains("https://x"), "a value leaked: {line}");
-    }
-    let canonical = read.canonical.expect("something was dropped");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&canonical).expect("JSON"),
-        serde_json::json!({
-            "style": "sigv4",
-            "credential": {"$secret": 2},
-            "settings": {"service": "svc", "region": "us-east-1"},
-        })
-    );
-    // The canonical config is a fixed point: nothing is dropped or handed back again.
-    let again = read_ok(&canonical, true);
-    assert!(again.canonical.is_none());
-    assert!(take_lines().is_empty());
-    // A dry run converts the same and reports nothing.
-    let dry = read_ok(config, false);
-    assert!(dry.canonical.is_some());
-    assert!(take_lines().is_empty());
 }
 
 #[test]
@@ -113,17 +76,24 @@ fn a_config_in_no_known_shape_is_refused_without_echoing_it() {
         "settings: outbound auth style `kerberos` is not served by this plugin"
     );
     let (_, text) = refusal(r#"{"style":"sigv4","settings":{}}"#);
-    assert_eq!(
-        text,
-        "settings.service: required for sigv4 signing\nsettings.region: required for sigv4 signing"
-    );
+    assert_eq!(text, "settings.service: required for sigv4 signing");
+}
+
+/// The body of the one record `write` puts.
+fn body_of(write: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Vec<u8> {
+    let mut out = Reply::new();
+    write(&mut out).expect("the record fits");
+    let record = Records::new(out.as_bytes()).next().expect("a record");
+    record.expect("well formed").body.to_vec()
 }
 
 /// The `D_ISSUED_SHAPE` body: the two lengths, then exactly three nested TEXT records (the id
 /// prefix, the id alphabet, the secret alphabet), byte-equal to the 1.5.5 marks.
 #[test]
 fn the_issued_shape_is_the_1_5_5_marks() {
-    let body = issued_shape();
+    let body = body_of(|out| {
+        out.put_pod_nested(auth::tag::D_ISSUED_SHAPE, &issued_prefix(), issued_texts)
+    });
     assert_eq!(body[..4], 20_u32.to_le_bytes());
     assert_eq!(body[4..8], 40_u32.to_le_bytes());
     let texts: Vec<&str> = Records::new(&body[8..])
@@ -146,7 +116,7 @@ fn the_issued_shape_is_the_1_5_5_marks() {
 /// The `D_STYLE_FLAGS` body: `STYLE_PER_REQUEST`, then the style word.
 #[test]
 fn the_style_flags_say_per_request() {
-    let body = style_flags();
+    let body = body_of(|out| out.put_parts(auth::tag::D_STYLE_FLAGS, &style_parts()));
     assert_eq!(body[..8], auth::STYLE_PER_REQUEST.to_le_bytes());
     assert_eq!(&body[8..], b"sigv4");
 }
@@ -154,12 +124,8 @@ fn the_style_flags_say_per_request() {
 #[test]
 fn a_url_splits_into_authority_path_and_query() {
     assert_eq!(
-        split_url("https://bedrock-runtime.eu-west-1.amazonaws.com/model/m/converse?a=1#f"),
-        Some((
-            "bedrock-runtime.eu-west-1.amazonaws.com",
-            "/model/m/converse",
-            Some("a=1")
-        ))
+        split_url("https://svc.eu-west-1.amazonaws.com/p/q?a=1#f"),
+        Some(("svc.eu-west-1.amazonaws.com", "/p/q", Some("a=1")))
     );
     assert_eq!(
         split_url("http://svc.example:8080"),
@@ -197,7 +163,7 @@ struct Request<'a> {
 fn request<'a>() -> Request<'a> {
     Request {
         method: "POST",
-        url: "https://svc.us-east-1.amazonaws.com/model/m/converse",
+        url: "https://svc.us-east-1.amazonaws.com/p/q",
         headers: vec![("content-type", b"application/json")],
         body_sha256: Some(sha256(b"{}")),
         caller: None,
@@ -231,15 +197,17 @@ fn binding() -> Binding {
     Binding {
         params: SigV4Params {
             service: "svc".into(),
-            region: "us-east-1".into(),
-            region_unread: None,
+            region: Some("us-east-1".into()),
         },
         secret: Some(SecretHandle(1)),
     }
 }
 
+/// Header fields as (name, value) text.
+type Fields = Vec<(String, String)>;
+
 /// The `SET_HEADER` fields of an answer, and its facts.
-fn fields(reply: &Reply) -> (Vec<(String, String)>, Vec<(u32, u64)>) {
+fn fields(reply: &Reply) -> (Fields, Vec<(u32, u64)>) {
     let mut set = Vec::new();
     let mut facts = Vec::new();
     for rec in Records::new(reply.as_bytes()) {
@@ -278,7 +246,7 @@ fn authorization_for(access_key: &str, secret: &str, r: &Request<'_>) -> String 
         "us-east-1",
         "svc",
         r.method,
-        "/model/m/converse",
+        "/p/q",
         "",
         &signed_over,
         &hash,
@@ -336,12 +304,15 @@ fn the_head_is_parsed_for_what_a_signature_covers() {
     assert_eq!(head.method, "POST");
     assert_eq!(head.authority, "svc.example");
     assert_eq!(head.path, "/p/q");
-    assert_eq!(head.query.as_deref(), Some("b=2&a=1"));
-    assert_eq!(head.content_type.as_deref(), Some("application/json"));
-    // Every x-amz-* line and each further content-type line; never grpc-timeout or content-length.
+    assert_eq!(head.query, Some("b=2&a=1"));
+    // Every content-type and x-amz-* line, in the order sent; never grpc-timeout or content-length.
     assert_eq!(
-        head.signed.collect::<Vec<_>>(),
-        [("X-Amz-Meta-A", "v"), ("content-type", "text/plain"),]
+        head.signed.as_slice(),
+        [
+            ("content-type", "application/json"),
+            ("X-Amz-Meta-A", "v"),
+            ("content-type", "text/plain"),
+        ]
     );
     assert_eq!(head.body_sha256, Some(sha256(b"{}")));
 }
@@ -438,39 +409,6 @@ fn a_credential_that_cannot_sign_refuses_the_call() {
     .map(|_| ())
     .expect_err("refused");
     assert_eq!(e.text(), signing::AUTHORIZATION_UNSENDABLE);
-}
-
-/// Core's `region_unread` warning is logged with each signature, naming the host.
-#[test]
-fn a_defaulted_region_warns_on_every_signature() {
-    let r = request();
-    let mut b = binding();
-    b.params.region_unread = Some("could not derive the signing region".into());
-    let encoded = bytes(&r);
-    let head = parse_head(&encoded).expect("parses");
-    let _ = take_lines();
-    for _ in 0..2 {
-        answer(
-            &Reference,
-            NOW,
-            &b,
-            &head,
-            format!("AK:{SECRET}").as_bytes(),
-            Who::Own,
-        )
-        .expect("signs");
-    }
-    let lines = take_lines();
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    for (at, line) in &lines {
-        assert_eq!(*at, level::WARN);
-        assert!(line.contains("svc.us-east-1.amazonaws.com"), "{line}");
-        assert!(
-            line.contains("could not derive the signing region"),
-            "{line}"
-        );
-        assert!(!line.contains(SECRET), "the secret leaked: {line}");
-    }
 }
 
 /// Request facts remain borrowed from the host's record buffer until terminal output.

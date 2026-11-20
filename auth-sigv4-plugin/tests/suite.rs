@@ -7,11 +7,13 @@
 //! (`BUSBAR_PLUGIN_CDYLIB`). No `unsafe`, no raw door.
 //!
 //! These replace the old door tests (`verify_door`, `conformance`, `outbound_clock`). Core issues
-//! the credential a verify looks up (`FakeNeeds::issued`, kind `sigv4`): the plugin answers
-//! `ISSUED_WANTED` with the AccessKeyId and is called again with the secret, an empty one for an
-//! id core holds none for (an unknown id, a disabled or revoked key). The ticketed-read, short
-//! buffer and host-slot cases of the old door are gone with the mechanism they tested: core owns
-//! the lookup, the buffers and the strip (`D_CRED_HEADER`).
+//! the credential a verify looks up: the plugin answers `ISSUED_WANTED` with the AccessKeyId and
+//! core calls it again with the secret, an empty one for an id core holds none for (an unknown
+//! id, a disabled or revoked key). The suite observes each call's raw answer and makes no lookup
+//! of its own, so the cases here state the first call's answer; the second call's verdicts are the
+//! logic crate's unit tests. The ticketed-read, short buffer and host-slot cases of the old door
+//! are gone with the mechanism they tested: core owns the lookup, the buffers and the strip
+//! (`D_CRED_HEADER`).
 
 mod signature;
 
@@ -23,11 +25,9 @@ use busbar_plugin_test::FakeNeeds;
 use sha2::{Digest, Sha256};
 use signature::sign_v4;
 
-/// The one live credential core issued, and a dead one it holds no secret for.
+/// The one live credential core issued.
 const AKID: &str = "BBAKLIVE0000000000001";
 const SECRET: &str = "live/secret+KEY0000000000000000000000000";
-const DEAD_AKID: &str = "BBAKDEAD0000000000002";
-const DEAD_SECRET: &str = "dead/secret+KEY0000000000000000000000000";
 /// The request's clock, as SigV4 states it.
 const NOW: u64 = 1_440_938_160;
 const AMZDATE: &str = "20150830T123600Z";
@@ -139,25 +139,29 @@ fn needs() -> FakeNeeds {
     needs
 }
 
-/// A request signed with the live secret identifies its AccessKeyId, and nothing else admits: a
-/// wrong signature, a tampered body, an unknown or dead id, `UNSIGNED-PAYLOAD`, and a clock
-/// outside the 300 s window in either direction.
+/// What one `verify` call answers, which is what the SDK's auth suite observes (it reports the
+/// raw answer and makes no lookup: core's lookup and the second call are the kernel's to test). A
+/// well-formed signed request asks for the credential core issued under its AccessKeyId, known to
+/// core or not; a tampered body and `UNSIGNED-PAYLOAD` are refused before anything is asked for.
+/// What the second call decides with the credential in hand (a wrong secret, an unknown or dead
+/// id, the 300 s clock window, a query, method or authority that changed after signing) is judged
+/// in the logic crate's `inbound_tests.rs`, over the same recipe.
 #[test]
-fn the_live_credential_admits_and_nothing_else_does() {
+fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_first() {
     let live = Signed::live(b"{\"x\":1}");
     let live_pairs = live.pairs();
-    let wrong = Signed::new("wrong/secret", AKID, "POST", "", b"{}", None, true);
-    let wrong_pairs = wrong.pairs();
+    let unknown = Signed::new(SECRET, "BBAKUNKNOWN00000000", "POST", "", b"{}", None, true);
+    let unknown_pairs = unknown.pairs();
+    let get = Signed::new(SECRET, AKID, "GET", "a=1&b=2", b"", None, true);
+    let get_pairs = get.pairs();
+    let h2 = Signed::new(SECRET, AKID, "POST", "", b"{}", None, false);
+    let h2_pairs = h2.pairs();
     let tampered = {
         let mut t = Signed::live(b"{\"max_tokens\":16}");
         t.body = b"{\"max_tokens\":999999}".to_vec();
         t
     };
     let tampered_pairs = tampered.pairs();
-    let unknown = Signed::new(SECRET, "BBAKUNKNOWN00000000", "POST", "", b"{}", None, true);
-    let unknown_pairs = unknown.pairs();
-    let dead = Signed::new(DEAD_SECRET, DEAD_AKID, "POST", "", b"{}", None, true);
-    let dead_pairs = dead.pairs();
     let unsigned = Signed::new(
         SECRET,
         AKID,
@@ -168,57 +172,17 @@ fn the_live_credential_admits_and_nothing_else_does() {
         true,
     );
     let unsigned_pairs = unsigned.pairs();
-    let edge = |seconds: i64| {
-        let mut s = Signed::live(b"{}");
-        s.now_s = NOW.checked_add_signed(seconds).expect("in range");
-        s
-    };
-    let (late, early, edge_late, edge_early) = (edge(301), edge(-301), edge(300), edge(-300));
-    let (late_pairs, early_pairs) = (late.pairs(), early.pairs());
-    let (edge_late_pairs, edge_early_pairs) = (edge_late.pairs(), edge_early.pairs());
     let cases = [
-        case(&live, &live_pairs, Expect::Subject(AKID)),
-        case(&wrong, &wrong_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&tampered, &tampered_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&unknown, &unknown_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&dead, &dead_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&unsigned, &unsigned_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&late, &late_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&early, &early_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&edge_late, &edge_late_pairs, Expect::Subject(AKID)),
-        case(&edge_early, &edge_early_pairs, Expect::Subject(AKID)),
-    ];
-    suites::auth(&PLUGIN, b"{}", needs(), &cases);
-}
-
-/// The signed query and method are the request's own: a GET with a query is admitted, and a query
-/// or method that changed after signing is not. An HTTP/2 request has no `host` line: the signed
-/// host is its authority.
-#[test]
-fn the_signed_request_is_the_requests_own() {
-    let get = Signed::new(SECRET, AKID, "GET", "a=1&b=2", b"", None, true);
-    let get_pairs = get.pairs();
-    let mut requery = Signed::new(SECRET, AKID, "GET", "a=1&b=2", b"", None, true);
-    requery.query = "a=1&b=3";
-    let requery_pairs = requery.pairs();
-    let mut remethod = Signed::new(SECRET, AKID, "GET", "", b"", None, true);
-    remethod.method = "PUT";
-    let remethod_pairs = remethod.pairs();
-    let h2 = Signed::new(SECRET, AKID, "POST", "", b"{}", None, false);
-    let h2_pairs = h2.pairs();
-    let mut other_authority = Signed::new(SECRET, AKID, "POST", "", b"{}", None, false);
-    other_authority.authority = "other.example";
-    let other_pairs = other_authority.pairs();
-    let cases = [
-        case(&get, &get_pairs, Expect::Subject(AKID)),
-        case(&requery, &requery_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&remethod, &remethod_pairs, Expect::Rejected(BAD_CREDENTIAL)),
-        case(&h2, &h2_pairs, Expect::Subject(AKID)),
+        case(&live, &live_pairs, Expect::IssuedWanted(AKID)),
         case(
-            &other_authority,
-            &other_pairs,
-            Expect::Rejected(BAD_CREDENTIAL),
+            &unknown,
+            &unknown_pairs,
+            Expect::IssuedWanted("BBAKUNKNOWN00000000"),
         ),
+        case(&get, &get_pairs, Expect::IssuedWanted(AKID)),
+        case(&h2, &h2_pairs, Expect::IssuedWanted(AKID)),
+        case(&tampered, &tampered_pairs, Expect::Rejected(BAD_CREDENTIAL)),
+        case(&unsigned, &unsigned_pairs, Expect::Rejected(BAD_CREDENTIAL)),
     ];
     suites::auth(&PLUGIN, b"{}", needs(), &cases);
 }
@@ -256,21 +220,21 @@ fn an_outbound_binding_opens() {
     needs.secret("/credential", format!("AKIDEXAMPLE:{SECRET}").as_bytes());
     suites::auth(
         &PLUGIN,
-        br#"{"style":"sigv4","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"bedrock","region":"us-east-1"}}"#,
+        br#"{"style":"sigv4","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}"#,
         needs,
         &[],
     );
 }
 
-/// The provider keys core forwards are dropped on `open` and the canonical config is handed back;
+/// The 1.5.5 key `region_unread` is dropped on `open` and the canonical config is handed back;
 /// the canonical config is a fixed point.
 #[test]
-fn the_forwarded_provider_keys_are_dropped_on_open() {
+fn the_legacy_region_unread_is_dropped_on_open() {
     let canonical: &[u8] =
-        br#"{"style":"sigv4","settings":{"service":"bedrock","region":"us-east-1"}}"#;
+        br#"{"style":"sigv4","settings":{"service":"svc","region":"us-east-1"}}"#;
     suites::migrate(
         &PLUGIN,
-        br#"{"style":"sigv4","settings":{"service":"bedrock","region":"us-east-1","token_url":"https://idp.example/token","scope":"s","subject":"u"}}"#,
+        br#"{"style":"sigv4","settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}"#,
         FakeNeeds::new(),
         MigrateExpect::Settled {
             config: Some(canonical),
@@ -297,6 +261,7 @@ fn a_config_in_no_known_shape_is_refused() {
         b"{ not json",
         br#"{"regoin":"us-east-1"}"#,
         br#"{"style":"sigv4","settings":{"region":"us-east-1"}}"#,
+        br#"{"style":"sigv4","settings":{"service":"s3","token_url":"https://idp.example/token"}}"#,
         br#"{"style":"bearer","settings":{}}"#,
         br#"{"style":"sigv4","settings":{"service":"s3","region":"r","regoin":"x"}}"#,
     ] {
@@ -307,4 +272,52 @@ fn a_config_in_no_known_shape_is_refused() {
             MigrateExpect::Refused(busbar_plugin_abi::fail::refused::R_CONFIG),
         );
     }
+}
+
+/// E01 (1.6 names, phase 1): the image states its credential carriers by BOTH names until phase 2 retires
+/// D_CRED_HEADER (NEEDS AUTH-PLUGINS-SWITCH): `D_CARRIER`, which the loader reads as the instance's carriers, and
+/// `D_CRED_HEADER`, which an engine older than the cred_headers union still reads.
+#[test]
+fn the_image_states_its_carriers_as_d_carrier_and_d_cred_header() {
+    let harness = busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, needs())
+        .expect("the image is admitted");
+    let port = harness
+        .open_auth("sigv4", b"{}")
+        .unwrap_or_else(|e| panic!("open refused the settings: {e:?}"));
+    let stated: Vec<(String, String, Option<String>, bool)> = port
+        .carriers()
+        .iter()
+        .map(|c| {
+            (
+                format!("{:?}", c.place),
+                c.field.to_string(),
+                c.scheme.as_deref().map(str::to_owned),
+                c.proof,
+            )
+        })
+        .collect();
+    let expected: &[(&str, Option<&str>)] = &[
+        ("authorization", Some("AWS4-HMAC-SHA256")),
+        ("x-amz-security-token", None),
+    ];
+    assert_eq!(
+        stated,
+        expected
+            .iter()
+            .map(|(field, scheme)| (
+                "Header".to_owned(),
+                (*field).to_owned(),
+                scheme.map(str::to_owned),
+                false
+            ))
+            .collect::<Vec<_>>(),
+        "D_CARRIER: one header carrier per credential line, no proof flag"
+    );
+    // D_CRED_HEADER is still stated: every carrier field is among the cred headers (the loader joins both names).
+    let cred: Vec<&str> = port.cred_headers().iter().map(|h| &**h).collect();
+    assert_eq!(
+        cred,
+        expected.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
+        "the cred headers are exactly the carrier fields, once each"
+    );
 }

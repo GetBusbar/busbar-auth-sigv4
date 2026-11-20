@@ -2,62 +2,105 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Short text built on the stack. The canonical URI and query, the date stamps, the signed-header
-//! names and the `Authorization` prefix of one signature are each a few dozen to a few hundred
-//! bytes: [`Text`] holds them inline (no heap) and spills only for an unusually long one. Its
-//! bytes are wiped on drop (a query can carry a credential).
+//! names, the canonical request and the `Authorization` value of one signature are each a few
+//! dozen to a few hundred bytes: [`Text`] holds its first `N` bytes inline (no heap) and moves to
+//! the SDK's wiping buffer only for an unusually long one. Any of it can carry a credential (a
+//! query, a session token, the secret a day key is derived from), so every byte it held is wiped:
+//! when the text ends, when a tail is cut, and when it leaves the inline room for the heap.
 
 use std::fmt;
 use std::ops::Deref;
 
-use smallvec::{Array, SmallVec};
+use busbar_plugin_abi::secure::SecureVec;
 
-/// Text with `A`'s bytes held inline; always valid UTF-8.
-pub(crate) struct Text<A: Array<Item = u8>> {
-    bytes: SmallVec<A>,
+/// Text whose first `N` bytes are held inline; always valid UTF-8.
+pub(crate) struct Text<const N: usize> {
+    inline: [u8; N],
+    /// The bytes written inline; zero once the text has moved to `spill`.
+    used: usize,
+    /// The whole text once it outgrew `inline` (it grows by copy-and-wipe and wipes on drop);
+    /// allocates nothing before.
+    spill: SecureVec,
 }
 
 /// A date stamp (`YYYYMMDD`, `YYYYMMDDTHHMMSSZ`): never spills.
-pub(crate) type Stamp = Text<[u8; 32]>;
-/// A canonical URI or query, a signed-header list: spills past 256 bytes.
-pub(crate) type Page = Text<[u8; 256]>;
-/// Header names and values, an `Authorization` prefix: spills past 512 bytes.
-pub(crate) type Wide = Text<[u8; 512]>;
-/// A canonical request or its header block, which may carry credential material: spills past 1 KiB.
-pub(crate) type Canon = Text<[u8; 1024]>;
+pub(crate) type Stamp = Text<32>;
+/// A canonical URI or query, a signed-header list, a day key's seed: spills past 256 bytes.
+pub(crate) type Page = Text<256>;
+/// An `Authorization` value, a string to sign, a log line: spills past 512 bytes.
+pub(crate) type Wide = Text<512>;
+/// A canonical request: spills past 1 KiB.
+pub(crate) type Canon = Text<1024>;
 
-impl<A: Array<Item = u8>> Text<A> {
+/// Zero `bytes`; `black_box` keeps the stores from being elided as dead (the fleet bans
+/// `Zeroize::zeroize`, and core offers no public slice wipe yet).
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
+impl<const N: usize> Text<N> {
     /// Empty text.
     pub(crate) fn new() -> Self {
         Self {
-            bytes: SmallVec::new(),
+            inline: [0; N],
+            used: 0,
+            spill: SecureVec::new(),
+        }
+    }
+
+    /// The text's bytes, wherever they are held.
+    fn bytes(&self) -> &[u8] {
+        if self.spill.is_empty() {
+            &self.inline[..self.used]
+        } else {
+            self.spill.as_slice()
         }
     }
 
     /// The text.
     pub(crate) fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes).unwrap_or_default()
+        std::str::from_utf8(self.bytes()).unwrap_or_default()
+    }
+
+    /// Append `more`, the bytes of whole characters.
+    fn extend(&mut self, more: &[u8]) {
+        if self.spill.is_empty() {
+            let end = self.used + more.len();
+            if let Some(room) = self.inline.get_mut(self.used..end) {
+                room.copy_from_slice(more);
+                self.used = end;
+                return;
+            }
+            // Outgrown: the text moves to the heap, and no copy of it stays inline.
+            self.spill.extend_from_slice(&self.inline[..self.used]);
+            wipe(&mut self.inline[..self.used]);
+            self.used = 0;
+        }
+        self.spill.extend_from_slice(more);
     }
 
     /// Append `c`.
     pub(crate) fn push(&mut self, c: char) {
-        if c.is_ascii() {
-            self.bytes.push(c as u8);
-        } else {
-            let mut utf8 = [0_u8; 4];
-            self.bytes
-                .extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
-        }
+        self.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
     }
 
     /// Append `s`.
     pub(crate) fn push_str(&mut self, s: &str) {
-        self.bytes.extend_from_slice(s.as_bytes());
+        self.extend(s.as_bytes());
     }
 
-    /// Append `s` lowercased (a plain byte fold when `s` is ASCII).
+    /// Append `s` lowercased (a byte fold in place when `s` is ASCII).
     pub(crate) fn push_lower(&mut self, s: &str) {
         if s.is_ascii() {
-            self.bytes.extend(s.bytes().map(|b| b.to_ascii_lowercase()));
+            let from = self.bytes().len();
+            self.push_str(s);
+            let written = if self.spill.is_empty() {
+                &mut self.inline[from..self.used]
+            } else {
+                &mut self.spill[from..]
+            };
+            written.make_ascii_lowercase();
         } else {
             for lower in s.chars().flat_map(char::to_lowercase) {
                 self.push(lower);
@@ -67,34 +110,29 @@ impl<A: Array<Item = u8>> Text<A> {
 
     /// Append `s` with its ASCII spaces trimmed and every interior run of them collapsed to one.
     pub(crate) fn push_spaced(&mut self, s: &str) {
-        let start = self.bytes.len();
-        let mut pending = false;
-        for byte in s.bytes() {
-            if byte == b' ' {
-                pending = true;
-            } else {
-                if pending && self.bytes.len() > start {
-                    self.bytes.push(b' ');
-                }
-                pending = false;
-                self.bytes.push(byte);
-            }
+        let mut words = s.split(' ').filter(|word| !word.is_empty());
+        if let Some(first) = words.next() {
+            self.push_str(first);
+        }
+        for word in words {
+            self.push(' ');
+            self.push_str(word);
         }
     }
 
-    /// Keep the first `len` bytes.
+    /// Keep the first `len` bytes; the cut tail is wiped.
     pub(crate) fn truncate(&mut self, len: usize) {
-        self.bytes.truncate(len);
+        if self.spill.is_empty() {
+            let kept = self.used.min(len);
+            wipe(&mut self.inline[kept..self.used]);
+            self.used = kept;
+        } else {
+            self.spill.truncate(len);
+        }
     }
 }
 
-impl<A: Array<Item = u8>> Default for Text<A> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<A: Array<Item = u8>> Deref for Text<A> {
+impl<const N: usize> Deref for Text<N> {
     type Target = str;
 
     fn deref(&self) -> &str {
@@ -102,33 +140,25 @@ impl<A: Array<Item = u8>> Deref for Text<A> {
     }
 }
 
-impl<A: Array<Item = u8>> fmt::Write for Text<A> {
+impl<const N: usize> fmt::Write for Text<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.push_str(s);
         Ok(())
     }
 }
 
-impl<A: Array<Item = u8>> Clone for Text<A> {
-    fn clone(&self) -> Self {
-        let mut copy = Self::new();
-        copy.push_str(self);
-        copy
-    }
-}
-
-impl<A: Array<Item = u8>> Drop for Text<A> {
+impl<const N: usize> Drop for Text<N> {
     fn drop(&mut self) {
-        // Wipe the text before its storage is released; `black_box` keeps the stores from being
-        // elided as dead (the fleet bans `Zeroize::zeroize`; core offers no public slice wipe yet).
-        let bytes = self.bytes.as_mut_slice();
-        bytes.fill(0);
-        std::hint::black_box(bytes);
+        wipe(&mut self.inline[..self.used]);
     }
 }
 
-impl<A: Array<Item = u8>> fmt::Display for Text<A> {
+impl<const N: usize> fmt::Display for Text<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/text_tests.rs"]
+mod tests;

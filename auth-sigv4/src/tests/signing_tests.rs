@@ -13,8 +13,7 @@ const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 fn params() -> SigV4Params {
     SigV4Params {
         service: "iam".to_string(),
-        region: "us-east-1".to_string(),
-        region_unread: None,
+        region: Some("us-east-1".to_string()),
     }
 }
 
@@ -24,10 +23,9 @@ fn facts<'a>(hash: &'a str) -> SignFacts<'a> {
         host: "runtime.signer.example",
         path: "/model/m/converse",
         query: None,
-        content_type: Some("application/json"),
+        headers: &[("content-type", "application/json")],
         payload_hash: hash,
         timestamp_epoch: 1_440_938_160,
-        amz_headers: [].iter().copied(),
     }
 }
 
@@ -105,13 +103,14 @@ fn session_token_is_sent_and_signed_over_the_writer_header_set() {
 #[test]
 fn sent_amz_headers_are_signed_and_never_override_the_signers_own() {
     let hash = sigv4::sha256_hex(b"{}");
-    let amz = [
+    let sent_lines = [
+        ("content-type", "application/json"),
         ("x-amz-meta-a", "v"),
         ("X-Amz-Date", "bogus"),
         ("x-amz-security-token", "CALLER"),
     ];
     let mut f = facts(&hash);
-    f.amz_headers = amz.iter().copied();
+    f.headers = &sent_lines;
     let sent = signed(&format!("AKIDEXAMPLE:{SECRET}:SESSIONTOKEN"), &f).expect("signs");
     assert_eq!(field(&sent, "x-amz-date"), "20150830T123600Z");
     assert_eq!(field(&sent, "x-amz-security-token"), "SESSIONTOKEN");
@@ -218,8 +217,7 @@ fn an_authorization_the_wire_cannot_carry_is_refused() {
     let hash = sigv4::sha256_hex(b"{}");
     let params = SigV4Params {
         service: "iam\u{7f}".to_string(),
-        region: "us-east-1".to_string(),
-        region_unread: None,
+        region: Some("us-east-1".to_string()),
     };
     let raw = format!("AKIDEXAMPLE:{SECRET}");
     let credential = CredentialView::parse(&raw).expect("parses");

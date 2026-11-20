@@ -1,25 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Test-only fixture helpers: HMAC, the owner's day-key and signature recipes over the reference
-//! crypto (`ring`), and a reader of the fields a signature sets.
+//! Test-only fixture helpers: the owner's day-key and signature recipes over the reference crypto
+//! (`ring`), and a reader of the fields a signature sets.
 
 use crate::crypto::reference::Reference;
-use crate::crypto::{Env, Key32};
+use crate::crypto::Key32;
 use crate::recipe::{self, Aws4Request};
 use crate::signing::Field;
 
-/// HMAC-SHA256 of `data` under `key`.
-pub(crate) fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
-    *Reference
-        .hmac_sha256(key, data)
-        .expect("the reference signs")
-        .as_bytes()
-}
-
 /// The test fixture's day key, derived by the owner recipe over the reference crypto.
 pub(crate) fn signing_key(secret: &str, datestamp: &str, region: &str, service: &str) -> Key32 {
-    recipe::derive_day_key(&Reference, secret.as_bytes(), datestamp, region, service)
+    recipe::derive_day_key(&Reference, secret, datestamp, region, service)
         .expect("the reference derives")
 }
 

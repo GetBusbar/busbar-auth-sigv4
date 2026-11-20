@@ -9,19 +9,20 @@
 //! derived key and no cache. A config with no `style` is an inbound verifier (`verify` only).
 //!
 //! `open` is the migration (round 31): [`read`] judges the config on every load path, drops the
-//! provider keys the style does not read ([`crate::migrate`]) and `settled` hands the canonical
+//! 1.5.5 settings keys the style does not hold ([`crate::migrate`]) and `settled` hands the canonical
 //! config back when anything was dropped.
 
 use std::fmt;
 
 use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::need::need as needs;
 use busbar_plugin_abi::need::{ChainBytes, SecretHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{settled, tag, Full, Out, Records, Reply, Writer};
 use busbar_plugin_abi::{auth, Auth};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 use crate::crypto::Env;
 use crate::inbound::{self, Issued, Judgement};
@@ -66,7 +67,7 @@ struct Canonical<'a> {
 /// what it was given.
 const CONFIG_SHAPE: &str =
     "config: must be {\"style\": \"sigv4\", \"credential\": {\"$secret\": n}, \
-     \"settings\": {\"service\": .., \"region\": ..}}, or {} for an inbound verifier (the value is \
+     \"settings\": {\"service\": .., \"region\"?: ..}}, or {} for an inbound verifier (the value is \
      not echoed)";
 /// The refusal of a credential or settings with no style.
 const NO_STYLE: &str = "config: credential and settings need a style (an inbound verifier \
@@ -95,27 +96,33 @@ pub(crate) struct Binding {
     secret: Option<SecretHandle>,
 }
 
-/// What a config comes to: the binding (none for an inbound verifier) and, when `read` dropped
-/// anything, the canonical config.
-pub(crate) struct Read {
+/// One plugin instance: what its config comes to. The binding (none for an inbound verifier) and,
+/// when `read` dropped anything, the canonical config `settled` hands back.
+pub struct SigV4 {
     binding: Option<Binding>,
     canonical: Option<String>,
 }
 
-/// Judge a config and build what it names. The same judgement serves `check` (`opening` false: a
-/// dry run, no report) and `open`; there is no I/O in it.
+impl fmt::Debug for SigV4 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigV4").finish_non_exhaustive()
+    }
+}
+
+/// Judge a config and build the instance it names. The same judgement serves `check` (`opening`
+/// false: a dry run, no report) and `open`; there is no I/O in it.
 ///
 /// # Errors
 ///
 /// REFUSED R_CONFIG naming each finding, never a value.
-pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<Read, Fail> {
+pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4, Fail> {
     let parsed: Config = sonic_rs::from_slice(config)
         .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
     let Some(style) = parsed.style else {
         if parsed.credential.is_some() || parsed.settings.is_some() {
             return Err(Fail::refused_because(refused::R_CONFIG, NO_STYLE));
         }
-        return Ok(Read {
+        return Ok(SigV4 {
             binding: None,
             canonical: None,
         });
@@ -127,7 +134,7 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<Read,
         ));
     }
     let mut bag = parsed.settings.unwrap_or_default();
-    let converted = migrate::drop_forwarded(env, &mut bag, opening);
+    let converted = migrate::drop_legacy(env, &mut bag, opening);
     let params = settings_style::params(&bag).map_err(|refusals| {
         Fail::refused_format(refused::R_CONFIG, format_args!("{}", Lines(&refusals)))
     })?;
@@ -144,25 +151,13 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<Read,
     } else {
         None
     };
-    Ok(Read {
+    Ok(SigV4 {
         binding: Some(Binding {
             params,
             secret: parsed.credential.map(|c| SecretHandle(c.n)),
         }),
         canonical,
     })
-}
-
-/// One plugin instance.
-pub struct SigV4 {
-    binding: Option<Binding>,
-    canonical: Option<String>,
-}
-
-impl fmt::Debug for SigV4 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SigV4").finish_non_exhaustive()
-    }
 }
 
 /// The reasons `outbound` refuses with when a request fact the head lent cannot be signed, one
@@ -180,41 +175,11 @@ struct Head<'a> {
     authority: &'a str,
     path: &'a str,
     query: Option<&'a str>,
-    content_type: Option<&'a str>,
-    signed: Signed<'a>,
+    /// Every `content-type` and `x-amz-*` line, in the order sent: the lines a signature covers,
+    /// borrowed from the head.
+    signed: SmallVec<[(&'a str, &'a str); 16]>,
     body_sha256: Option<[u8; 32]>,
     caller: Option<&'a [u8]>,
-}
-
-/// Validated signed header lines in their original order, without copying names or values.
-#[derive(Clone, Copy)]
-struct Signed<'a> {
-    records: Records<'a>,
-    content_type_seen: bool,
-}
-
-impl<'a> Iterator for Signed<'a> {
-    type Item = (&'a str, &'a str);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        for record in self.records.by_ref() {
-            let record = record.ok()?;
-            if record.tag != tag::PAIR {
-                continue;
-            }
-            let (name, value) = record.pair().ok()?;
-            if name.eq_ignore_ascii_case("content-type") {
-                if !std::mem::replace(&mut self.content_type_seen, true) {
-                    continue;
-                }
-                return Some(("content-type", std::str::from_utf8(value).ok()?));
-            }
-            if is_amz(name) {
-                return Some((name, std::str::from_utf8(value).ok()?));
-            }
-        }
-        None
-    }
 }
 
 /// The authority, path and query of `url` (`scheme://authority/path?query#fragment`): an empty
@@ -242,12 +207,13 @@ fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
 }
 
-/// The head `outbound` was called with: `O_METHOD`, `O_URL`, `PAIR*`, `O_BODY_SHA256?`,
-/// `O_CALLER_CRED*`; every other record (the facts, a scope, a grant) is not this style's.
+/// The head `outbound` was called with, read in one pass: `O_METHOD`, `O_URL`, `PAIR*`,
+/// `O_BODY_SHA256?`, `O_CALLER_CRED*`; every other record (the facts, a scope, a grant) is not this
+/// style's.
 fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
     let mut method = "";
     let mut url = "";
-    let mut content_type = None;
+    let mut signed = SmallVec::new();
     let mut body_sha256 = None;
     let mut caller = None;
     for next in Records::new(bytes) {
@@ -257,15 +223,17 @@ fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
             auth::tag::O_URL => url = rec.text().map_err(Fail::from)?,
             tag::PAIR => {
                 let (name, value) = rec.pair().map_err(Fail::from)?;
-                if name.eq_ignore_ascii_case("content-type") {
-                    let value =
-                        std::str::from_utf8(value).map_err(|_| invalid(CONTENT_TYPE_NOT_UTF8))?;
-                    if content_type.is_none() {
-                        content_type = Some(value);
-                    }
+                let not_utf8 = if name.eq_ignore_ascii_case("content-type") {
+                    CONTENT_TYPE_NOT_UTF8
                 } else if is_amz(name) {
-                    std::str::from_utf8(value).map_err(|_| invalid(AMZ_NOT_UTF8))?;
-                }
+                    AMZ_NOT_UTF8
+                } else {
+                    continue;
+                };
+                signed.push((
+                    name,
+                    std::str::from_utf8(value).map_err(|_| invalid(not_utf8))?,
+                ));
             }
             auth::tag::O_BODY_SHA256 => {
                 body_sha256 = <[u8; 32]>::try_from(rec.body).ok();
@@ -288,11 +256,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
         authority,
         path,
         query,
-        content_type,
-        signed: Signed {
-            records: Records::new(bytes),
-            content_type_seen: false,
-        },
+        signed,
         body_sha256,
         caller,
     })
@@ -371,15 +335,10 @@ fn answer(
         host: head.authority,
         path: head.path,
         query: head.query,
-        content_type: head.content_type,
-        amz_headers: head.signed,
+        headers: &head.signed,
         payload_hash: payload_hash.as_str(),
         timestamp_epoch: now,
     };
-    if let Some(unread) = &binding.params.region_unread {
-        // Warn on every signature scoped to the default region, naming the host the request goes to.
-        env.note(level::WARN, &cold::unread_line(head.authority, unread));
-    }
     let mut reply = Reply::new();
     signing::with_fields(env, &binding.params, credential, &facts, |fields| {
         for (name, value) in fields {
@@ -388,6 +347,7 @@ fn answer(
         Ok::<(), Full>(())
     })
     .map_err(|e| match e {
+        SignError::NoRegion => Fail::refused_because(refused::R_CONFIG, signing::NO_REGION),
         SignError::Unsendable => {
             Fail::refused_because(refused::R_CONFIG, signing::AUTHORIZATION_UNSENDABLE)
         }
@@ -404,19 +364,6 @@ fn style_parts() -> [&'static [u8]; 2] {
     [&MASK, settings_style::SIGV4.as_bytes()]
 }
 
-#[cfg(test)]
-fn style_flags() -> Vec<u8> {
-    let mut out = Reply::new();
-    out.put_parts(auth::tag::D_STYLE_FLAGS, &style_parts())
-        .expect("style fits");
-    Records::new(out.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap()
-        .body
-        .to_vec()
-}
-
 /// The id prefix of a credential this plugin's `D_ISSUED_KIND` issues (the AWS long-term key shape).
 pub(crate) const ISSUED_ID_PREFIX: &str = "AKIA";
 /// The whole AccessKeyId's length, prefix included.
@@ -428,6 +375,14 @@ pub(crate) const ISSUED_SECRET_LEN: u32 = 40;
 /// The symbols of the secret access key (the base64 alphabet).
 pub(crate) const ISSUED_SECRET_ALPHABET: &str =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// The head of one D_CARRIER item: a request header that carries the credential itself (no proof flag).
+fn header_carrier() -> auth::CarrierRec {
+    auth::CarrierRec {
+        place: auth::CF_HEADER,
+        flags: 0,
+    }
+}
 
 /// The existing fixed prefix, followed directly by its three nested TEXT records.
 fn issued_prefix() -> auth::IssuedShapeRec {
@@ -444,26 +399,9 @@ fn issued_texts(w: &mut busbar_plugin_abi::records::Nested<'_>) -> Result<(), Fu
     Ok(())
 }
 
-#[cfg(test)]
-fn issued_shape() -> Vec<u8> {
-    let mut out = Reply::new();
-    out.put_pod_nested(auth::tag::D_ISSUED_SHAPE, &issued_prefix(), issued_texts)
-        .expect("shape fits");
-    Records::new(out.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap()
-        .body
-        .to_vec()
-}
-
 impl Open for SigV4 {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let read = config.with(|bytes| read(h, bytes, true))?;
-        Ok(Self {
-            binding: read.binding,
-            canonical: read.canonical,
-        })
+        config.with(|bytes| read(h, bytes, true))
     }
 
     fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
@@ -483,9 +421,17 @@ impl Open for SigV4 {
             .facts(auth::FB_NEEDS_BODY | auth::FB_NEEDS_BODY_HASH | auth::FB_PASSTHROUGH)
             .schema(crate::CONFIG_SCHEMA)
             .secret_path("/credential");
-        // The credential lines `verify` reads: core strips them upstream whatever the verdict.
+        // The credential lines `verify` reads: core strips them upstream whatever the verdict. Both names until
+        // E01 phase 2: the cohort engine reads only D_CRED_HEADER.
         d.item_text(auth::tag::D_CRED_HEADER, inbound::AUTHORIZATION);
         d.item_text(auth::tag::D_CRED_HEADER, inbound::X_AMZ_SECURITY_TOKEN);
+        d.item_pod_nested(auth::tag::D_CARRIER, &header_carrier(), |carrier| {
+            carrier.put_text(auth::tag::DC_FIELD, inbound::AUTHORIZATION)?;
+            carrier.put_text(auth::tag::DC_SCHEME, crate::sigv4::SIGV4_ALGORITHM)
+        });
+        d.item_pod_nested(auth::tag::D_CARRIER, &header_carrier(), |carrier| {
+            carrier.put_text(auth::tag::DC_FIELD, inbound::X_AMZ_SECURITY_TOKEN)
+        });
         // The credential core issues for this plugin, and its shape.
         d.item_text(auth::tag::D_ISSUED_KIND, inbound::CREDENTIAL_KIND);
         d.item_pod_nested(auth::tag::D_ISSUED_SHAPE, &issued_prefix(), issued_texts);
@@ -500,9 +446,9 @@ impl Auth for SigV4 {
     /// the plugin asks core for the credential it issued under the AccessKeyId (`ISSUED_WANTED`)
     /// and is called again with it; the verdict is never cached and carries no replay claim.
     fn verify(&self, h: &Host, req: &auth::AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
-        let headers = req.headers.get();
-        let mut lines: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.len());
-        for pair in headers {
+        // The lines as the check reads them, borrowed: on the stack for a request of up to 32.
+        let mut lines = SmallVec::new();
+        for pair in req.headers.get() {
             lines.push((pair.name.get().as_bytes(), pair.value.get()));
         }
         let query = req.query.get();
@@ -528,7 +474,7 @@ impl Auth for SigV4 {
                 Ok(())
             }
             Judgement::Identity(subject) => {
-                out.put_text(tag::ID_SUBJECT, &subject)?;
+                out.put_text(tag::ID_SUBJECT, subject)?;
                 out.put_fact(auth::F_CACHE_S, 0)?;
                 Ok(())
             }
@@ -542,26 +488,32 @@ impl Auth for SigV4 {
         let Some(binding) = &self.binding else {
             return Err(Fail::refused_because(refused::R_CONFIG, NOT_A_BINDING));
         };
-        let caller_answer = req.with(|bytes| {
-            let head = parse_head(bytes)?;
-            head.caller
-                .map(|caller| answer(h, h.now_s(), binding, &head, caller, Who::Caller))
-                .transpose()
-        })?;
-        if let Some(reply) = caller_answer {
-            return Ok(reply);
-        }
-        let Some(handle) = binding.secret else {
-            return Err(Fail::refused_because(
-                refused::R_CONFIG,
-                signing::NO_OWN_CREDENTIAL,
-            ));
+        // The head is lent only inside `with`, and the own credential is read across an await: so
+        // the first look only asks whether a caller's credential was lent, and the head is parsed
+        // once, by the call that signs it.
+        let lent = req.with(|bytes| {
+            Records::new(bytes).any(|rec| rec.is_ok_and(|r| r.tag == auth::tag::O_CALLER_CRED))
+        });
+        let own = match binding.secret {
+            _ if lent => None,
+            Some(handle) => Some(needs::secret(handle).await.map_err(Fail::from)?),
+            None => {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    signing::NO_OWN_CREDENTIAL,
+                ))
+            }
         };
-        let secret = needs::secret(handle).await.map_err(Fail::from)?;
-        let raw: &[u8] = &secret;
         req.with(|bytes| {
             let head = parse_head(bytes)?;
-            answer(h, h.now_s(), binding, &head, raw, Who::Own)
+            match (head.caller, &own) {
+                (Some(caller), _) => answer(h, h.now_s(), binding, &head, caller, Who::Caller),
+                (None, Some(secret)) => answer(h, h.now_s(), binding, &head, secret, Who::Own),
+                (None, None) => Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    signing::NO_OWN_CREDENTIAL,
+                )),
+            }
         })
     }
 }
@@ -569,3 +521,7 @@ impl Auth for SigV4 {
 #[cfg(test)]
 #[path = "tests/instance_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/region_from_url.rs"]
+mod region_from_url;

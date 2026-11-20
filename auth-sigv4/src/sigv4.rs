@@ -6,10 +6,7 @@
 
 use std::fmt::Write as _;
 
-use percent_encoding::percent_decode;
 use smallvec::SmallVec;
-use time::format_description::BorrowedFormatItem;
-use time::macros::format_description;
 
 use crate::text::{Page, Stamp};
 
@@ -26,7 +23,7 @@ pub const SIGNATURE_TERMINATION: &str = "aws4_request";
 /// Lowercase hex SHA-256 of `data`, through the reference crypto.
 #[cfg(test)]
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = crate::crypto::Env::sha256(&crate::crypto::reference::Reference::default(), data)
+    let digest = crate::crypto::Env::sha256(&crate::crypto::reference::Reference, data)
         .expect("the reference digests");
     Hex64::of(&digest).as_str().to_owned()
 }
@@ -39,9 +36,8 @@ impl Hex64 {
     pub(crate) fn of(bytes: &[u8; 32]) -> Self {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut out = [0_u8; 64];
-        for (pair, &b) in out.chunks_exact_mut(2).zip(bytes) {
-            pair[0] = DIGITS[usize::from(b >> 4)];
-            pair[1] = DIGITS[usize::from(b & 0x0f)];
+        for (pair, &b) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+            *pair = [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0x0f)]];
         }
         Hex64(out)
     }
@@ -51,10 +47,6 @@ impl Hex64 {
         std::str::from_utf8(&self.0).unwrap_or_default()
     }
 }
-
-/// `x-amz-date`'s basic ISO-8601 UTC form, `YYYYMMDDTHHMMSSZ`, as the inbound check parses it.
-pub(crate) const AMZ_DATE: &[BorrowedFormatItem<'static>] =
-    format_description!("[year][month][day]T[hour][minute][second]Z");
 
 /// A byte of the unreserved set (`A-Z a-z 0-9 - _ . ~`), which SigV4 keeps literal.
 fn unreserved(b: u8) -> bool {
@@ -88,9 +80,18 @@ fn push_encoded(out: &mut Page, b: u8, keep_slash: bool) {
 /// and `/` becomes `%XX` (uppercase hex). The inbound check derives the canonical URI with it
 /// over the received path.
 fn push_uri_encoded_path(out: &mut Page, path: &str) {
-    for &b in path.as_bytes() {
-        push_encoded(out, b, true);
+    // Each run of bytes that stay as they are is appended whole, not a byte at a time. A run
+    // starts and ends at ASCII bytes, so it is a whole `str` (and is empty inside a multi-byte
+    // character, where `get` answers none).
+    let mut kept = 0;
+    for (at, &b) in path.as_bytes().iter().enumerate() {
+        if !unreserved(b) && b != b'/' {
+            out.push_str(path.get(kept..at).unwrap_or_default());
+            push_encoded(out, b, true);
+            kept = at + 1;
+        }
     }
+    out.push_str(path.get(kept..).unwrap_or_default());
 }
 
 /// The S3 signing names whose canonical URI is the path encoded once, never normalized: the ones
@@ -167,12 +168,11 @@ fn push_path_once(out: &mut Page, path: &str) {
 /// The byte a `%XX` escape at `b[i]` stands for; `None` when `b[i]` opens no escape (a `%` not
 /// followed by two hex digits is a literal `%`).
 fn escaped_byte(b: &[u8], i: usize) -> Option<u8> {
-    let escape = b.get(i..i + 3).filter(|e| e[0] == b'%')?;
-    let mut decoded = percent_decode(escape);
-    match (decoded.next(), decoded.next()) {
-        (Some(byte), None) => Some(byte),
-        _ => None,
-    }
+    let &[b'%', high, low] = b.get(i..i + 3)? else {
+        return None;
+    };
+    let digit = |hex: u8| char::from(hex).to_digit(16);
+    u8::try_from(digit(high)? * 16 + digit(low)?).ok()
 }
 
 /// The bytes of one query name or value in SigV4's canonical form, one at a time: its `%XX` escapes
@@ -269,44 +269,6 @@ pub(crate) fn amz_stamps(epoch_secs: u64) -> (Stamp, Stamp) {
     let _ = write!(datestamp, "{year:04}{month:02}{day:02}");
     let _ = write!(amzdate, "{year:04}{month:02}{day:02}T{h:02}{mi:02}{s:02}Z");
     (amzdate, datestamp)
-}
-
-/// [`push_normalized_encoded_path`] over a fresh buffer, as text: the one-pass form the signer runs.
-#[cfg(test)]
-fn normalize_and_encode(path: &str) -> String {
-    let mut out = Page::new();
-    push_normalized_encoded_path(&mut out, path);
-    out.to_string()
-}
-
-/// `path` normalized as AWS normalizes a non-S3 canonical URI (the oracle [`normalize_and_encode`]
-/// is pinned against): empty and `.` segments dropped (so
-/// `//` collapses), each `..` removing the segment before it (never above the root), the result
-/// rooted at `/` and keeping a trailing `/` when the path ends in one (or in `.` / `..`). An empty
-/// path is `/`.
-#[cfg(test)]
-fn normalize_path(path: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                kept.pop();
-            }
-            s => kept.push(s),
-        }
-    }
-    let last = path.rsplit('/').next().unwrap_or("");
-    let trailing = path.contains('/') && matches!(last, "" | "." | "..");
-    let mut out = String::with_capacity(path.len() + 1);
-    for s in &kept {
-        out.push('/');
-        out.push_str(s);
-    }
-    if out.is_empty() || trailing {
-        out.push('/');
-    }
-    out
 }
 
 /// [`push_uri_encoded_path`] over a fresh buffer, as text.

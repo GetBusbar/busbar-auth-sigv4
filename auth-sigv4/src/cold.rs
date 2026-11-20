@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The one sanctioned cold module: text and lists built only for a credential that cannot sign.
-//! Every fn is out of line and holds no loop.
+//! The one sanctioned cold module: text built only for a credential that cannot sign. Every fn is
+//! out of line and holds no loop.
 
 use crate::signing::Findings;
 
@@ -30,12 +30,4 @@ fn push_finding(out: &mut String, prefix: &str, sep: &str, finding: Option<&str>
         out.push_str(": ");
         out.push_str(finding);
     }
-}
-
-/// The line logged with each signature scoped to the default region: core's own words, naming the
-/// host the request goes to.
-#[cold]
-#[inline(never)]
-pub(crate) fn unread_line(host: &str, unread: &str) -> String {
-    format!("sigv4: host={host}: {unread}")
 }

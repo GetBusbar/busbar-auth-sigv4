@@ -13,7 +13,8 @@ First-party signed kind:auth plugin cdylib: the sigv4 auth, packaged as a droppa
 
 `busbar-auth-sigv4` is a `kind: auth` busbar plugin for AWS Signature Version 4, both ways:
 
-- **outbound** (`auth: sigv4` on a provider): every request busbar sends is signed with SigV4
+- **outbound** (an outbound auth binding with `style: sigv4`): every request busbar sends through
+  the binding is signed with SigV4
   (`Authorization`, `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` for a
   temporary credential), with the operator's own credential or, in passthrough, the caller's;
 - **inbound**: a client request carrying an `AWS4-HMAC-SHA256` `Authorization` is verified against
@@ -25,20 +26,28 @@ Configured under the `sigv4` module name. One instance is one outbound binding, 
 
 | key | required | meaning |
 |---|---|---|
-| `service` | yes | the AWS service the signature is scoped to (e.g. `bedrock`, `s3`); trimmed, 1 to 64 of `a-z`, `0-9`, `-` |
-| `region` | yes | the AWS region (e.g. `us-east-1`); trimmed, 1 to 64 of `a-z`, `0-9`, `-` |
-| `region_unread` | no | set by busbar, not by hand: the warning logged with each signature when the region was defaulted |
+| `service` | yes | the AWS service the signature is scoped to (e.g. `s3`, `execute-api`); trimmed, 1 to 64 of `a-z`, `0-9`, `-` |
+| `region` | no | the AWS region (e.g. `us-east-1`); trimmed, 1 to 64 of `a-z`, `0-9`, `-`. Absent: each signature is scoped to the region the request's own host names |
 
-`token_url`, `token_uri`, `scope` and `subject` (keys busbar forwards from its shared provider
-schema) mean nothing to this style: `open` drops each with one report line (the canonical config is
-handed back to busbar). Any other key is refused by name. A `service` or `region` that is not of the
-shape above is refused at `check` and `open` alike (`settings.service: ...`, `settings.region: ...`).
+With no `region`, the region is read from the URL each request is sent to: the label before
+`amazonaws.com` (or `amazonaws.com.cn`) in `<service>.<region>.amazonaws.com`, or before `vpce` in an
+interface endpoint's `<id>.<service>.<region>.vpce.amazonaws.com`, when it is a region code
+(`us-east-1`, `us-gov-west-1`). A host that names no region (a custom domain, a global endpoint, an
+IP address) refuses the call: nothing is signed in a guessed region, and the request is not sent
+unsigned. Set `region` for such a host. A set `region` always wins over the host.
+
+Any other key is refused by name. A `service` or `region` that is not of the shape above is refused
+at `check` and `open` alike (`settings.service: ...`, `settings.region: ...`).
 
 ### Upgrading signing settings
 
+`region_unread` (a 1.5.5 warning text the settings carried beside a defaulted region) is not a
+setting in 1.6: `open` drops it with one report line and hands the canonical config back to busbar.
+A 1.5.5 binding that relied on the default region for a host that names none must set `region`.
+
 `content_type` is not a signing setting in 1.6 and is refused as an unknown key. The signer
-covers the actual `content-type` request header. The LLM plane must supply only the current
-signing settings; update its producer together with this plugin.
+covers the actual `content-type` request header; whatever writes a binding's settings must write
+only the current signing settings.
 
 If a stored SigV4 module or binding settings object actually contains `content_type`, remove
 that unused member during configuration migration before validation. Do not remove or change

@@ -276,6 +276,44 @@ fn the_own_credential_signs_the_head_core_built() {
 }
 
 #[test]
+fn outbound_authorization_signs_the_canonical_query_and_service_path() {
+    let mut r = request();
+    r.url = "https://svc.us-east-1.amazonaws.com/p//./q%2Fr?z=two+words&flag&a=%2f&a=%21";
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded).expect("parses");
+    let raw = format!("AKIDEXAMPLE:{SECRET}");
+
+    // Both fixture signatures cover the canonical query `a=%21&a=%2F&flag=&z=two%2Bwords`.
+    for (service, signature) in [
+        // S3 signs `/p//./q%2Fr`.
+        (
+            "s3",
+            "98db5289f8a3ad5ac583e6dd94d0712cd3f4402fc0db660fdb9fb961cae33c83",
+        ),
+        // Other services sign `/p/q%252Fr`.
+        (
+            "svc",
+            "69b897707302b74371d412770c152635655569af5301063b866f20803f6f1bd4",
+        ),
+    ] {
+        let mut binding = binding();
+        binding.params.service = service.into();
+        let reply =
+            answer(&Reference, NOW, &binding, &head, raw.as_bytes(), Who::Own).expect("signs");
+        let (set, _) = fields(&reply);
+        let (_, authorization) = set
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .expect("sets authorization");
+        let expected = format!(
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/{service}/aws4_request, \
+             SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature={signature}"
+        );
+        assert_eq!(authorization, &expected, "{service}");
+    }
+}
+
+#[test]
 fn a_caller_credential_signs_the_same_way() {
     let mut r = request();
     r.caller = Some(("authorization", b"Bearer CALLERID:calleR/secret"));

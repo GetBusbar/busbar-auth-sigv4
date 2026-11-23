@@ -3,6 +3,8 @@
 #[path = "support/admission_host.rs"]
 mod admission_host;
 
+const TARGET_REFUSAL_OBSERVED: &str = "wrong-architecture harness refusal observed";
+
 #[test]
 fn harness_architecture_is_checked() {
     let wrong_machine = match env!("BUSBAR_TEST_TARGET") {
@@ -24,6 +26,7 @@ fn harness_architecture_is_checked() {
         }) {
             std::panic::resume_unwind(panic);
         }
+        eprintln!("{TARGET_REFUSAL_OBSERVED}");
     } else {
         let work = std::env::temp_dir().join(format!("admission-target-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();
@@ -42,11 +45,11 @@ fn harness_architecture_is_checked() {
             .output()
             .unwrap();
         std::fs::remove_dir_all(work).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            output.status.success(),
-            "{}{}",
+            output.status.success() && stderr.lines().any(|line| line == TARGET_REFUSAL_OBSERVED),
+            "the child must run the wrong-architecture assertion and succeed\n{}{stderr}",
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

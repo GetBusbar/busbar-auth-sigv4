@@ -100,19 +100,39 @@ decoded and re-encoded (uppercase hex), sorted by name then value.
 
 ## Build
 
+Build the dropped-in library from the repository root on Linux. The `dropped-in` feature exports
+the `busbar_plugin` entry point that Busbar's loader looks up.
+
 ```bash
-cargo build --release -p busbar-auth-sigv4-plugin
+cargo build --release --locked -p busbar-auth-sigv4-plugin --lib --features dropped-in
 ```
+
+This writes `target/release/libbusbar_auth_sigv4_plugin.so` with Cargo's default target directory.
 
 ## Tests
 
+Use the GitLab CI `test` job for the full suite. It builds the dropped-in library and fetches the
+core packer and test harness at the revision in `.busbar-ref`.
+
+To reproduce the tests, build the library as above on native Linux. The harness accepts
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. Use the executable
+`busbar-plugin-pack-<arch>` and `busbar-testharness-<arch>` files from core's
+`busbar-dev-build/<revision>` package that match your architecture and the `.busbar-ref` revision.
+Supply their absolute paths.
+
 ```bash
-cargo build --release --locked -p busbar-auth-sigv4-plugin --lib
-BUSBAR_CHECKOUT=<busbar checkout at .busbar-ref> cargo test --release --workspace --locked
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_sigv4_plugin.so" \
+BUSBAR_PLUGIN_PACK_BIN=/absolute/path/to/busbar-plugin-pack \
+BUSBAR_TEST_HARNESS_BIN=/absolute/path/to/busbar-testharness \
+  cargo test --release --workspace --all-features --locked
 ```
 
-The SDK suites (`tests/suite.rs`) run the plugin on the safe test host; in CI they also run the built
-plugin image: `BUSBAR_PLUGIN_CDYLIB` (an absolute path) names it. No live backend is needed.
+The SDK suites exercise the linked plugin on the safe test host. The admission test packages the
+built library, signs it with a fixture key, and checks that the core harness admits it. No live
+backend is needed.
+
+The separate `testing/native/prepare.sh` helper uses `BUSBAR_BIN` to locate the pinned core's
+ordinary `busbar` executable by absolute path.
 
 ## License
 

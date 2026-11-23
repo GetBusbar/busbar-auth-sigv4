@@ -59,8 +59,9 @@ runtime fallback; it does not imply that 1.5.5 exposed this plugin setting.
 `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`. One that is not UTF-8, has no `:`, has an empty
 access key id or secret, an empty session token, or an access key id or session token no header
 value may carry, refuses the call. The access key id also cannot contain `/` or `,` or start with
-Unicode whitespace, so it can be read intact from the `Authorization` header. Each finding is
-reported on its own `credential: ...` line with the credential's bytes omitted.
+Unicode whitespace, so it can be read intact from the `Authorization` header. Each finding for the
+binding's own credential is reported on its own `credential: ...` line. Caller credential findings
+use `caller credential: ...` and are joined on one line. Both omit the credential's bytes.
 
 The credential is read through custody on every call, so a rotation applies at once and the plugin holds
 no secret and derives no key it keeps. No credential at all is a passthrough-only binding: it signs
@@ -79,8 +80,9 @@ decoded and re-encoded (uppercase hex), sorted by name then value.
 
 ## Inbound verification
 
-- No `authorization` line, or one that does not open with the whole `AWS4-HMAC-SHA256` scheme token: not this plugin's
-  credential (busbar tries its next path).
+- The verifier claims requests whose first `authorization` line opens with the whole
+  `AWS4-HMAC-SHA256` scheme token, matched without regard to ASCII case. Other requests fall
+  through to busbar's next auth path.
 - Otherwise every failure is the one opaque 401, and the plugin's own log names the reason
   (`malformed`, `missing-date`, `expired`, `signed-headers`, `signature`, `crypto`, ...), never the signature, the secret or a token.
 - Signed-header list errors, missing signed host or other ordinary signed headers, date validation

@@ -39,9 +39,9 @@ repository = "https://github.com/GetBusbar/busbar-auth-sigv4"
 [workspace.metadata.busbar]
 test-only-features = []
 
-# The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
-# spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
-# today trips as needless_update. Members take it with `[lints] workspace = true`.
+# The fleet clippy allowance (coordinator ruling (a), 2026-10-19) permits `..Type::ZERO` in ABI
+# literals for SDK records that expose `ZERO` (busbar #1207). Clippy reports needless_update when
+# the literal names every field. Members take the allowance with `[lints] workspace = true`.
 [workspace.lints.clippy]
 needless_update = "allow"
 # Fleet bad-pattern rules (clippy.toml block). The list is raised to deny only inside module trees that
@@ -164,14 +164,14 @@ time = { version = "0.3", default-features = false, features = ["std", "formatti
 ulid = "1"
 
 
-# busbar-contract's YAML options (null_scalars_as_text, lowercase_radix_prefixes_only,
-# bom_inside_document_as_content) exist only in core's serde-saphyr/granit-parser forks, and a
-# [patch] takes effect only at the consuming workspace root: these rows are core's
-# [patch.crates-io] rows at the pin in `.busbar-ref`.
 [patch.'https://github.com/GetBusbar/busbar']
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca", version = "=1.6.0" }
 
+# busbar-contract's YAML options (null_scalars_as_text, lowercase_radix_prefixes_only,
+# bom_inside_document_as_content) exist only in core's serde-saphyr/granit-parser forks. A
+# [patch] takes effect only at the consuming workspace root. The BEGIN RENDERED marker records
+# the core revision that supplied these third-party overrides.
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.

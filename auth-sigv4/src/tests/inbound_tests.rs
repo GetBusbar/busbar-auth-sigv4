@@ -1492,6 +1492,38 @@ fn a_short_declared_body_hash_rejects_before_hashing() {
     );
 }
 
+#[test]
+fn malformed_signatures_reject_before_hashing_or_looking_up_the_credential() {
+    let body = b"signed body";
+    let s = sign(SECRET, AKID, None, body, None);
+    let (prefix, _) = s.auth.rsplit_once("Signature=").expect("signature field");
+    for invalid in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ] {
+        let lines = with_line(
+            &s.lines,
+            "authorization",
+            &format!("{prefix}Signature={invalid}"),
+        );
+        let req = request_from_lines(&lines, None, Some(body), b"");
+        assert_prefilter_rejects(&req, "unparseable SigV4 authorization", None);
+    }
+
+    let auth = format!("{prefix}Signature=a");
+    let lines = with_line(&s.lines, "authorization", &auth);
+    let mut missing_date = lines.clone();
+    missing_date.retain(|(name, _)| name != X_AMZ_DATE);
+    let req = request_from_lines(&missing_date, None, Some(body), b"");
+    assert_prefilter_rejects(&req, "no x-amz-content-sha256 or x-amz-date line", None);
+
+    let unsigned_payload = with_line(&lines, X_AMZ_CONTENT_SHA256, "UNSIGNED-PAYLOAD");
+    let req = request_from_lines(&unsigned_payload, None, Some(body), b"");
+    assert_prefilter_rejects(&req, "unsigned payload refused", None);
+}
+
 /// r1-test1-1: an HTTP/2 request carries its host as `:authority`, never a `host` line. A signed
 /// `host` with no `host` line is judged over the authority the host lends.
 #[test]

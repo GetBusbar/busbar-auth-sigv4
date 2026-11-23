@@ -166,7 +166,9 @@ fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_
             Expect::IssuedWanted("BBAKUNKNOWN00000000"),
         ),
         case(&get, &get_pairs, Expect::IssuedWanted(AKID)),
+        case(&get, &get_pairs, Expect::Subject(AKID)),
         case(&h2, &h2_pairs, Expect::IssuedWanted(AKID)),
+        case(&h2, &h2_pairs, Expect::Subject(AKID)),
         case(&tampered, &tampered_pairs, Expect::Rejected(BAD_CREDENTIAL)),
         case(&unsigned, &unsigned_pairs, Expect::Rejected(BAD_CREDENTIAL)),
     ];

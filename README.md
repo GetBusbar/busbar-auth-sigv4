@@ -79,8 +79,9 @@ decoded and re-encoded (uppercase hex), sorted by name then value.
 
 ## Inbound verification
 
-- No `authorization` line, or one that does not open with the whole `AWS4-HMAC-SHA256` scheme token: not this plugin's
-  credential (busbar tries its next path).
+- The verifier claims requests whose first `authorization` line opens with the whole
+  `AWS4-HMAC-SHA256` scheme token, matched without regard to ASCII case. Other requests fall
+  through to busbar's next auth path.
 - Otherwise every failure is the one opaque 401, and the plugin's own log names the reason
   (`malformed`, `missing-date`, `expired`, `signed-headers`, `signature`, `crypto`, ...), never the signature, the secret or a token.
 - Header-list validation, date validation and credential verification failures log the escaped,

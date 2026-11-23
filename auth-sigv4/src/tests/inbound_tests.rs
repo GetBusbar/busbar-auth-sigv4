@@ -1468,28 +1468,13 @@ fn a_body_hash_crypto_failure_is_warned_without_an_access_key_id() {
 }
 
 #[test]
-fn a_short_declared_body_hash_rejects_before_hashing() {
+fn a_malformed_declared_body_hash_rejects_before_hashing_or_looking_up_the_credential() {
     let body = b"signed body";
-    let s = sign(SECRET, AKID, None, body, Some("ab12"));
-    let req = request_from_lines(&s.lines, None, Some(body), b"");
-    let crypto = TestCrypto {
-        fail_sha256: true,
-        ..TestCrypto::default()
-    };
-    let mut fake = Fake::default();
-    let _ = take_lines();
-    assert_eq!(judge_with_env(&crypto, &req, &mut fake), Judgement::Reject);
-    let logged = take_lines();
-
-    assert!(fake.reads.is_empty());
-    assert_eq!(crypto.sha_calls.get(), 0);
-    assert_eq!(logged.len(), 1, "{logged:?}");
-    let (at, message) = &logged[0];
-    assert_eq!(*at, level::INFO, "{message}");
-    assert!(
-        message.ends_with("(reason=payload hash mismatch)"),
-        "{message}"
-    );
+    for declared in ["ab12".to_string(), "g".repeat(64), "a".repeat(65)] {
+        let s = sign(SECRET, AKID, None, body, Some(&declared));
+        let req = request_from_lines(&s.lines, None, Some(body), b"");
+        assert_prefilter_rejects(&req, "payload hash mismatch", None);
+    }
 }
 
 #[test]

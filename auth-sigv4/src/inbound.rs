@@ -6,8 +6,9 @@
 //! the dummy-secret timing equivalence for an unknown AccessKeyId.
 //!
 //! Before hashing the body or asking for the credential, the verifier parses `Authorization`,
-//! checks the `x-amz-date` window and scope date, requires readable values for all signed headers,
-//! and requires a signature of 64 lowercase hex digits. It compares the body hash with the signed
+//! checks the `x-amz-date` window and scope date, and requires readable values for all signed
+//! headers. It also requires a signature of 64 lowercase hex digits and a declared payload hash
+//! of 64 hex digits in either case. It compares the body hash with the signed
 //! `x-amz-content-sha256` in constant time. [`recipe::verify`] then recomputes the signature with
 //! the host's crypto and the outbound signer's canonicalization.
 //!
@@ -665,7 +666,10 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         );
     }
 
-    let Ok(mut declared) = <[u8; 64]>::try_from(payload_hash.as_bytes()) else {
+    let Some(mut declared) = <[u8; 64]>::try_from(payload_hash.as_bytes())
+        .ok()
+        .filter(|bytes| bytes.iter().all(u8::is_ascii_hexdigit))
+    else {
         return reject(env, "payload hash mismatch");
     };
     // The verifier compares the signature to the lowercase output of `Hex64`.

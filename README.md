@@ -93,8 +93,8 @@ decoded and re-encoded (uppercase hex), sorted by name then value.
   `host` line, as on HTTP/2, the request's authority supplies the host. The verifier refuses
   `UNSIGNED-PAYLOAD` and checks that `x-amz-date` is within 5 minutes of busbar's clock and matches
   the credential scope's date. Before hashing the body, it checks that all signed headers are
-  present. Before asking for the credential, it checks that the body's SHA-256 equals the signed
-  `x-amz-content-sha256`.
+  present and the declared payload hash is 64 hex digits in either case. Before asking for the
+  credential, it checks that the body's SHA-256 equals the signed `x-amz-content-sha256`.
 - Repeated `Credential`, `SignedHeaders` or `Signature` parameters and impossible calendar dates
   are refused. SigV4 verdicts strip the caller's authorization and any session-token header.
 - Every occurrence of a signed header must be readable as visible ASCII or tabs; an unreadable

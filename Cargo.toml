@@ -164,14 +164,14 @@ time = { version = "0.3", default-features = false, features = ["std", "formatti
 ulid = "1"
 
 
-# busbar-contract's YAML options (null_scalars_as_text, lowercase_radix_prefixes_only,
-# bom_inside_document_as_content) exist only in core's serde-saphyr/granit-parser forks, and a
-# [patch] takes effect only at the consuming workspace root: these rows are core's
-# [patch.crates-io] rows at the pin in `.busbar-ref`.
 [patch.'https://github.com/GetBusbar/busbar']
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "fe6e5ecd8343b2c7f510146dc9573f8212d659f7", version = "=1.6.0" }
 
+# busbar-contract's YAML options (null_scalars_as_text, lowercase_radix_prefixes_only,
+# bom_inside_document_as_content) exist only in core's serde-saphyr/granit-parser forks. A
+# [patch] takes effect only at the consuming workspace root. The BEGIN RENDERED marker records
+# the core revision that supplied these third-party overrides.
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.

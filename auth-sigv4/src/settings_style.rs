@@ -54,8 +54,7 @@ impl fmt::Display for Refusal {
 const SERVICE_SHAPE: &str = "not an AWS service name (1 to 64 of a-z, 0-9 and -)";
 /// Why a `region` setting is refused.
 const REGION_SHAPE: &str = "not an AWS region (1 to 64 of a-z, 0-9 and -)";
-/// Why an absent (missing, null or blank) `service` is refused: one reason for both paths,
-/// [`scope_findings`] (blank) and [`params`] (missing or null).
+/// Why an absent (missing, null or blank) `service` is refused.
 const REQUIRED: &str = "required for sigv4 signing";
 /// Why a blank `region` is refused: a region is set with a value, or left out (the request's host
 /// then names it).
@@ -70,46 +69,25 @@ fn scope_shaped(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The scope settings, `service` and `region`, wherever they are present in `m`: each a string,
-/// trimmed, of [`scope_shaped`]'s shape. One refusal per setting that is not (a non-string one
-/// keeps its `expected a string` refusal).
-pub(crate) fn scope_findings(m: &Bag) -> Vec<Refusal> {
-    let mut findings = Vec::new();
-    for (key, shape, blank) in [
-        ("service", SERVICE_SHAPE, REQUIRED),
-        ("region", REGION_SHAPE, REGION_BLANK),
-    ] {
-        match text(m, key) {
-            Err(r) => findings.push(r),
-            Ok(Some(v)) if !scope_shaped(v.trim()) => {
-                findings.push(Refusal::Setting { key, reason: shape });
-            }
-            Ok(None) if is_string(m, key) => findings.push(Refusal::Setting { key, reason: blank }),
-            Ok(_) => {}
-        }
-    }
-    findings
-}
-
-/// Whether `m` holds `key` as a JSON string (blank or not).
-fn is_string(m: &Bag, key: &str) -> bool {
-    m.get(key).is_some_and(|v| v.as_str().is_some())
-}
-
-/// A non-blank string setting.
-fn text(m: &Bag, key: &'static str) -> Result<Option<String>, Refusal> {
-    match m.get(key) {
-        None => Ok(None),
-        Some(v) if v.is_null() => Ok(None),
-        Some(v) => match v.as_str() {
-            Some(s) if !s.trim().is_empty() => Ok(Some(s.to_string())),
-            Some(_) => Ok(None),
-            None => Err(Refusal::Setting {
-                key,
-                reason: "expected a string",
-            }),
+/// Borrow a trimmed scope setting, validating its shape before it is copied into the binding.
+fn text<'a>(
+    m: &'a Bag,
+    key: &'static str,
+    shape: &'static str,
+    blank: &'static str,
+    required: bool,
+) -> Result<Option<&'a str>, Refusal> {
+    let reason = match m.get(key).filter(|v| !v.is_null()) {
+        None if required => blank,
+        None => return Ok(None),
+        Some(v) => match v.as_str().map(str::trim) {
+            None => "expected a string",
+            Some("") => blank,
+            Some(s) if !scope_shaped(s) => shape,
+            Some(s) => return Ok(Some(s)),
         },
-    }
+    };
+    Err(Refusal::Setting { key, reason })
 }
 
 /// The style settings this plugin reads.
@@ -140,22 +118,22 @@ pub(crate) fn unserved_style(style: &str) -> Refusal {
 /// Every finding, in that order.
 pub(crate) fn params(m: &Bag) -> Result<SigV4Params, Vec<Refusal>> {
     let mut findings = unknown_keys(m);
-    let service = text(m, "service");
-    if matches!(&service, Ok(None)) && !is_string(m, "service") {
-        findings.push(Refusal::Setting {
-            key: "service",
-            reason: REQUIRED,
-        });
-    }
-    let service = service.ok().flatten().unwrap_or_default();
-    let region = text(m, "region").ok().flatten();
-    findings.extend(scope_findings(m));
+    let [service, region] = [
+        text(m, "service", SERVICE_SHAPE, REQUIRED, true),
+        text(m, "region", REGION_SHAPE, REGION_BLANK, false),
+    ]
+    .map(|result| {
+        result.unwrap_or_else(|refusal| {
+            findings.push(refusal);
+            None
+        })
+    });
     if !findings.is_empty() {
         return Err(findings);
     }
     Ok(SigV4Params {
-        service: service.trim().to_string(),
-        region: region.map(|region| region.trim().to_string()),
+        service: service.unwrap_or_default().to_owned(),
+        region: region.map(str::to_owned),
     })
 }
 

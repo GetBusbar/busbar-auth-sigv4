@@ -189,3 +189,11 @@ fn a_forwarded_provider_key_is_an_unknown_key() {
         assert_eq!(e.text(), format!("settings: unknown key `{key}`"));
     }
 }
+
+#[test]
+fn a_refused_config_does_not_report_a_completed_migration() {
+    let _ = take_lines();
+    let config = br#"{"style":"sigv4","settings":{"region_unread":"legacy"}}"#;
+    assert!(read(&Reference, config, true).is_err());
+    assert!(take_lines().is_empty());
+}

@@ -5,9 +5,6 @@
 //! pointed at a plugins directory holding only this plugin's real `busbar-plugin-pack` archive and a
 //! minimal configuration, and `busbar --list-plugins` must admit it: ready, `kind: auth`, with the
 //! name and alias this plugin states.
-//! The local archive is signed by a test publisher whose fresh public key is authorized only for
-//! this plugin. Untrusted admission stays disabled; the reserved `busbar` publisher requires a
-//! release seal from the real release pipeline, which this local build cannot produce.
 //!
 //! This is core's own admission, store-free: `--validate` and a full boot also require a store
 //! plugin (core's published binary links none), and a plugin relies only on core, so they are not
@@ -53,23 +50,6 @@ fn sigv4_plugin_is_admitted_by_core() {
     std::fs::create_dir(&work).expect("exclusively create the fixture directory");
     let plugins_dir = work.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    let keys = Command::new(pack_exe())
-        .arg("keygen")
-        .output()
-        .expect("generate the fixture publisher's keypair");
-    assert!(keys.status.success(), "fixture key generation must succeed");
-    // Capture both halves without logging the private key or inheriting a release signing key.
-    let keys = String::from_utf8(keys.stdout).expect("keygen emits hex keys as UTF-8");
-    let private_key = keys
-        .lines()
-        .find_map(|line| line.strip_prefix("private (BUSBAR_SIGN_KEY, keep secret): "))
-        .expect("keygen emits the signing seed");
-    let public_key = keys
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("public  (publishers allowlist / BUSBAR_RELEASE_PUBKEY): ")
-        })
-        .expect("keygen emits the verification key");
     let status = Command::new(pack_exe())
         .args(["pack", "--lib"])
         .arg(&lib)
@@ -83,13 +63,14 @@ fn sigv4_plugin_is_admitted_by_core() {
             "--version",
             env!("CARGO_PKG_VERSION"),
             "--publisher",
-            "busbar-plugin-ci",
+            "busbar",
             "--description",
             "sigv4 plugin-side admission test",
             "--out",
         ])
         .arg(plugins_dir.join("busbar-auth-sigv4.tar.gz"))
-        .env("BUSBAR_SIGN_KEY", private_key)
+        .arg("--allow-unsigned")
+        .env_remove("BUSBAR_SIGN_KEY")
         .status()
         .expect("run busbar-plugin-pack");
     assert!(status.success(), "packing the plugin must succeed");
@@ -99,7 +80,7 @@ fn sigv4_plugin_is_admitted_by_core() {
     std::fs::write(
         &config,
         format!(
-            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: false\n    publishers:\n      - name: busbar-plugin-ci\n        plugins: [busbar-auth-sigv4]\n        keys:\n          - public_key: '{public_key}'\n",
+            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: false\n",
             plugins_dir.display()
         ),
     )

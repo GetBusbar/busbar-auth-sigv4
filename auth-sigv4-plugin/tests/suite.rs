@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `sigv4` plugin through the SDK's auth suite and `migrate` suite (IF §14), on the safe test
-//! host: the generic cases (describe, open, close, the entry guard, zeroize) plus these inbound
-//! SigV4 cases, on the plugin's own `PLUGIN` and, in CI, its release cdylib through admit
-//! (`BUSBAR_PLUGIN_CDYLIB`). No `unsafe`, no raw door.
-//!
-//! These replace the old door tests (`verify_door`, `conformance`, `outbound_clock`). Core issues
-//! the credential a verify looks up: the plugin answers `ISSUED_WANTED` with the AccessKeyId and
-//! core calls it again with the secret, an empty one for an id core holds none for (an unknown
-//! id, a disabled or revoked key). The suite observes each call's raw answer and makes no lookup
-//! of its own, so the cases here state the first call's answer; the second call's verdicts are the
-//! logic crate's unit tests. The ticketed-read, short buffer and host-slot cases of the old door
-//! are gone with the mechanism they tested: core owns the lookup, the buffers and the strip
-//! (`D_CARRIER`).
+//! The linked `sigv4` plugin through the SDK's safe auth and migrate suites (IF §14).
+//! The auth suite can assert the first verify call's `ISSUED_WANTED` answer or follow it through
+//! a lookup in `FakeNeeds` to the plugin's final verdict. The fixture uses the AccessKeyId as
+//! the lookup key. `load_into_core.rs` separately covers admission of the release cdylib in CI.
 
 mod signature;
 
@@ -50,9 +41,9 @@ struct Signed {
 }
 
 impl Signed {
-    /// Sign a POST of `body` to [`PATH`] with `secret` as `akid`, declaring `declared` as its
-    /// payload hash (the body's own unless a case says otherwise); `host_line` puts the signed
-    /// host in a `host` line (HTTP/1.1) or leaves it to the authority (HTTP/2).
+    /// Sign a request with `method` and `body` to [`PATH`] with `secret` as `akid`, using
+    /// `declared` as the payload hash when given. `host_line` puts the signed host in a `host`
+    /// line (HTTP/1.1) or leaves it to the authority (HTTP/2).
     fn new(
         secret: &str,
         akid: &str,
@@ -73,7 +64,7 @@ impl Signed {
             "us-east-1",
             "svc",
             method,
-            "/model/vendor.model/converse",
+            PATH,
             query,
             &signed_over,
             &payload,
@@ -139,13 +130,8 @@ fn needs() -> FakeNeeds {
     needs
 }
 
-/// What one `verify` call answers, which is what the SDK's auth suite observes (it reports the
-/// raw answer and makes no lookup: core's lookup and the second call are the kernel's to test). A
-/// well-formed signed request asks for the credential core issued under its AccessKeyId, known to
-/// core or not; a tampered body and `UNSIGNED-PAYLOAD` are refused before anything is asked for.
-/// What the second call decides with the credential in hand (a wrong secret, an unknown or dead
-/// id, the 300 s clock window, a query, method or authority that changed after signing) is judged
-/// in the logic crate's `inbound_tests.rs`, over the same recipe.
+/// A well-formed request asks for its AccessKeyId on the first verify call. A tampered body
+/// and `UNSIGNED-PAYLOAD` are refused before a lookup.
 #[test]
 fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_first() {
     let live = Signed::live(b"{\"x\":1}");
@@ -183,6 +169,22 @@ fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_
         case(&h2, &h2_pairs, Expect::IssuedWanted(AKID)),
         case(&tampered, &tampered_pairs, Expect::Rejected(BAD_CREDENTIAL)),
         case(&unsigned, &unsigned_pairs, Expect::Rejected(BAD_CREDENTIAL)),
+    ];
+    suites::auth(&PLUGIN, b"{}", needs(), &cases);
+}
+
+#[test]
+fn signed_requests_are_verified_against_the_issued_credential() {
+    let body = br#"{"x":1}"#;
+    let live = Signed::live(body);
+    let live_pairs = live.pairs();
+    let wrong = Signed::new("different-fixture-key", AKID, "POST", "", body, None, true);
+    let wrong_pairs = wrong.pairs();
+
+    let cases = [
+        case(&live, &live_pairs, Expect::Subject(AKID)),
+        case(&wrong, &wrong_pairs, Expect::IssuedWanted(AKID)),
+        case(&wrong, &wrong_pairs, Expect::Rejected(BAD_CREDENTIAL)),
     ];
     suites::auth(&PLUGIN, b"{}", needs(), &cases);
 }

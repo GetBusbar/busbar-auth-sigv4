@@ -110,6 +110,25 @@ fn a_binding_with_no_region_signs_in_the_region_its_url_names() {
 }
 
 #[test]
+fn region_inference_accepts_dns_case_variations() {
+    for (url, region) in [
+        ("https://svc.US-WEST-2.AMAZONAWS.COM/p", "us-west-2"),
+        (
+            "https://vpce-0abc.svc.Us-West-2.VpCe.AmazonAWS.Com:443/p",
+            "us-west-2",
+        ),
+        ("https://svc.CN-NORTH-1.AMAZONAWS.COM.CN/p", "cn-north-1"),
+    ] {
+        let reply = sign_to(NO_REGION, url).unwrap_or_else(|e| panic!("{url}: {}", e.text()));
+        assert_eq!(
+            scope_of(&reply),
+            format!("AKIDEXAMPLE/20150830/{region}/svc/aws4_request"),
+            "{url}"
+        );
+    }
+}
+
+#[test]
 fn the_region_the_settings_name_wins_over_the_url() {
     let config = r#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"svc","region":"eu-west-1"}}"#;
     let reply = sign_to(config, "https://svc.us-west-2.amazonaws.com/p").expect("signs");

@@ -36,3 +36,5 @@ busbar-plugin-test = { workspace = true }
 # The independent fixture signer the suite cases are signed with.
 hex = { workspace = true }
 sha2 = { workspace = true }
+# Ephemeral release-fixture keys; never linked into the plugin image.
+ring = { workspace = true }

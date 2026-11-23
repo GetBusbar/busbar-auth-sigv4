@@ -444,3 +444,53 @@ fn a_bad_credential_is_refused_before_an_absent_body_hash() {
         "credential: expected ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]"
     );
 }
+
+#[test]
+fn eventstream_head_signs_the_streaming_marker_without_a_body_hash() {
+    // The AWS SDK's BaseEventStreamAsyncAws4Signer uses this payload marker for the head.
+    // https://docs.aws.amazon.com/java/api/latest/constant-values.html#software.amazon.awssdk.auth.signer.internal.BaseEventStreamAsyncAws4Signer
+    const MARKER: &str = "STREAMING-AWS4-HMAC-SHA256-EVENTS";
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/eventstream.json")).expect("vector");
+    let host = vector["host"].as_str().expect("host");
+    let url = format!("https://{host}/");
+    let req = bytes(&Request {
+        method: "POST",
+        url: &url,
+        headers: Vec::new(),
+        body_sha256: None,
+        caller: None,
+    });
+    let instant = vector["now"].as_u64().expect("head time");
+    let seed = vector["seed"].as_str().expect("independent head signature");
+    let expected = format!(
+        "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/19731129/us-east-1/testservice/aws4_request, \
+         SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={seed}"
+    );
+    for settings in [
+        r#"{"service":"testservice","region":"us-east-1"}"#,
+        r#"{"service":"testservice"}"#,
+    ] {
+        let config = format!(
+            r#"{{"style":"sigv4-eventstream","credential":{{"$secret":1}},"settings":{settings}}}"#
+        );
+        let binding = read_ok(&config, true).binding.expect("stream binding");
+        let head = parse_head(&req).expect("streaming head");
+        let reply = answer(
+            &Reference,
+            instant,
+            &binding,
+            &head,
+            format!("AKIDEXAMPLE:{SECRET}").as_bytes(),
+            Who::Own,
+        )
+        .expect("signed stream head");
+        let (headers, _) = fields(&reply);
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "x-amz-content-sha256" && value == MARKER));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "authorization" && value == &expected));
+    }
+}

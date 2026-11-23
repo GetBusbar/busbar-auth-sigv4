@@ -58,8 +58,11 @@ runtime fallback; it does not imply that 1.5.5 exposed this plugin setting.
 
 `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`. One that is not UTF-8, has no `:`, has an empty
 access key id or secret, an empty session token, or an access key id or session token no header
-value may carry, refuses the call (one `credential: ...` line per finding, never the credential's bytes). The
-credential is read through custody on every call, so a rotation applies at once and the plugin holds
+value may carry, refuses the call. The access key id also cannot contain `/` or `,` or start with
+Unicode whitespace, so it can be read intact from the `Authorization` header. Each finding is
+reported on its own `credential: ...` line with the credential's bytes omitted.
+
+The credential is read through custody on every call, so a rotation applies at once and the plugin holds
 no secret and derives no key it keeps. No credential at all is a passthrough-only binding: it signs
 only with a caller's credential, and a request asked to sign with the operator's own fails (it is
 never sent unsigned).

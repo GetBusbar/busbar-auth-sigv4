@@ -265,8 +265,23 @@ fn a_long_session_token_keeps_shared_secure_custody() {
 
 #[test]
 fn credential_ids_must_fit_in_the_authorization_scope() {
-    for raw in ["part/part:secret", "part,part:secret", " part:secret"] {
-        assert!(CredentialView::parse(raw).is_err());
+    for raw in [
+        "part/part:secret",
+        "part,part:secret",
+        " part:secret",
+        "\tpart:secret",
+        "\u{a0}part:secret",
+    ] {
+        let findings = CredentialView::parse(raw).map(|_| ()).expect_err("refused");
+        assert_eq!(findings.iter().collect::<Vec<_>>(), [ACCESS_KEY_ID_SCOPE]);
     }
-    assert!(CredentialView::parse("AKID:secret/with,delimiters").is_ok());
+
+    let raw = "Key = value\t:secret/with,delimiters:\ttoken/with,delimiters:and:colons ";
+    let credential = CredentialView::parse(raw).expect("parses");
+    assert_eq!(credential.access_key_id, "Key = value\t");
+    assert_eq!(credential.secret, "secret/with,delimiters");
+    assert_eq!(
+        credential.session_token,
+        Some("\ttoken/with,delimiters:and:colons ")
+    );
 }

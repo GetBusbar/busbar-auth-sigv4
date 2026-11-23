@@ -71,6 +71,9 @@ pub(crate) const ACCESS_KEY_ID_EMPTY: &str = "the access key id is empty";
 /// The access key id cannot ride in the `Authorization` value.
 pub(crate) const ACCESS_KEY_ID_UNSENDABLE: &str =
     "the access key id holds a byte no header value may carry";
+/// A delimiter or leading whitespace prevents the `Authorization` parser from recovering the id.
+pub(crate) const ACCESS_KEY_ID_SCOPE: &str =
+    "the access key id contains a scope delimiter or begins with whitespace";
 /// The secret access key is empty.
 pub(crate) const SECRET_EMPTY: &str = "the secret access key is empty";
 /// A session token is present but empty.
@@ -199,6 +202,8 @@ impl<'a> CredentialView<'a> {
             Some(ACCESS_KEY_ID_EMPTY)
         } else if !is_legal_header_value(access) {
             Some(ACCESS_KEY_ID_UNSENDABLE)
+        } else if access.contains(['/', ',']) || access.starts_with(char::is_whitespace) {
+            Some(ACCESS_KEY_ID_SCOPE)
         } else {
             None
         };

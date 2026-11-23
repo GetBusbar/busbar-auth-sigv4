@@ -262,3 +262,11 @@ fn a_long_session_token_keeps_shared_secure_custody() {
     assert_eq!(fields[3].0, X_AMZ_SECURITY_TOKEN);
     assert_eq!(fields[3].1.as_slice(), token.as_bytes());
 }
+
+#[test]
+fn credential_ids_must_fit_in_the_authorization_scope() {
+    for raw in ["part/part:secret", "part,part:secret", " part:secret"] {
+        assert!(CredentialView::parse(raw).is_err());
+    }
+    assert!(CredentialView::parse("AKID:secret/with,delimiters").is_ok());
+}

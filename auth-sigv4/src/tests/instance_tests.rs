@@ -356,6 +356,17 @@ fn the_head_is_parsed_for_what_a_signature_covers() {
 }
 
 #[test]
+fn the_bare_amz_header_prefix_is_signed() {
+    let mut r = request();
+    r.headers.push(("X-AmZ-", b"kept"));
+    let reply = run(&r, &format!("AKIDEXAMPLE:{SECRET}"), Who::Own).expect("signs");
+    let (set, _) = fields(&reply);
+    assert!(set[0]
+        .1
+        .contains("SignedHeaders=content-type;host;x-amz-;x-amz-content-sha256;x-amz-date,"));
+}
+
+#[test]
 fn signing_uses_only_the_header_values_it_will_send() {
     let raw = format!("AKID:{SECRET}:temporary");
     let expected = fields(&run(&request(), &raw, Who::Own).expect("baseline"));

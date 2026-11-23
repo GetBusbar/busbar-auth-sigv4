@@ -962,6 +962,27 @@ fn judge_with_env(env: &impl Env, req: &Request<'_>, fake: &mut Fake) -> Judgeme
     kept(judge(env, req, Issued::Looked(&secret)))
 }
 
+/// A request-only decline does no issued-credential or crypto work.
+fn assert_prefilter_rejects(req: &Request<'_>, reason: &str, logged_id: Option<&str>) {
+    let crypto = TestCrypto::default();
+    let mut fake = Fake::default();
+    let _ = take_lines();
+    assert_eq!(judge_with_env(&crypto, req, &mut fake), Judgement::Reject);
+    let logged = take_lines();
+
+    assert!(fake.reads.is_empty(), "{reason}: {:?}", fake.reads);
+    assert_eq!(crypto.sha_calls.get(), 0, "{reason}");
+    assert_eq!(crypto.hmac_calls.get(), 0, "{reason}");
+    let id_field = logged_id.map_or_else(String::new, |id| format!(" access_key_id=\"{id}\""));
+    assert_eq!(
+        logged,
+        [(
+            level::INFO,
+            format!("sigv4 inbound request rejected: declined (reason={reason}{id_field})"),
+        )]
+    );
+}
+
 /// The answer with its subject kept, for a test that outlives the request it judged.
 fn kept(judged: Judgement<'_>) -> Judgement<'static> {
     match judged {
@@ -1351,6 +1372,35 @@ fn the_structural_gate_rejects_before_any_read() {
 }
 
 #[test]
+fn a_missing_signed_header_rejects_before_hashing_or_looking_up_the_credential() {
+    let s = sign(SECRET, AKID, None, b"", None);
+    let auth = s.auth.replace("x-amz-date,", "x-amz-date;x-example,");
+    let lines = with_line(&s.lines, "authorization", &auth);
+    let req = request_from_lines(&lines, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "signed-headers", Some(AKID));
+}
+
+#[test]
+fn mandatory_signed_fields_and_date_validation_precede_missing_ordinary_headers() {
+    let s = sign(SECRET, AKID, None, b"", None);
+    let auth = s.auth.replace("x-amz-date,", "x-amz-date;x-example,");
+    let lines = with_line(&s.lines, "authorization", &auth);
+
+    let mut missing_date = lines.clone();
+    missing_date.retain(|(name, _)| name != X_AMZ_DATE);
+    let req = request_from_lines(&missing_date, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "no x-amz-content-sha256 or x-amz-date line", None);
+
+    let unsigned_date = with_line(&lines, "authorization", &auth.replace("x-amz-date;", ""));
+    let req = request_from_lines(&unsigned_date, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "x-amz-date is not signed", None);
+
+    let invalid_date = with_line(&lines, X_AMZ_DATE, "not-a-date");
+    let req = request_from_lines(&invalid_date, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "missing-date", Some(AKID));
+}
+
+#[test]
 fn a_tampered_path_query_or_method_rejects() {
     let s = sign(SECRET, AKID, Some("a=1"), b"", None);
     assert_eq!(
@@ -1465,11 +1515,10 @@ fn a_signed_host_with_no_host_line_is_judged_over_the_http2_authority() {
         Judgement::Identity(AKID),
         "the authority stands in for the missing host line"
     );
-    assert_eq!(
-        run_with_authority(&wire, None, Some(b""), b"", &mut Fake::default()),
-        Judgement::Reject,
-        "no host line and no authority: the signed host cannot be rebuilt"
-    );
+    for authority in [&b""[..], &b"\xff"[..]] {
+        let req = request_from_lines(&wire, None, Some(b""), authority);
+        assert_prefilter_rejects(&req, "signed-headers", Some(AKID));
+    }
     assert_eq!(
         run_with_authority(
             &wire,
@@ -2304,12 +2353,9 @@ fn test_verify_inbound_sigv4_authenticates_retained_request_framing_fields() {
     );
 }
 
-/// r1-prod0-1: the pre-auth prefilter must not rescan the whole client-supplied `SignedHeaders`
-/// once per request line. A huge list with many lines still judges as before (here: a REJECT, the
-/// signature cannot match) and in time proportional to lines + names, not their product. The
-/// sizes put the two orders far apart so the bound holds on a loaded debug runner: 10^5 lines x
-/// 10^5 names is 10^10 compares if scanned per line (minutes), about 2 x 10^6 if not (well under
-/// a second); the 10 s bound sits more than 10x away from both.
+/// The prefilter rejects a large list of absent signed names after selecting the wire lines.
+/// A binary search per line takes about two million comparisons at this size. A linear search
+/// per line would take about ten billion, so the 10 s bound leaves room for a loaded debug runner.
 #[test]
 fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan() {
     let (amzdate, datestamp) = format_amz_time(NOW);
@@ -2317,8 +2363,9 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
     let names: Vec<String> = (0..100_000).map(|i| format!("x-pad-{i:06}")).collect();
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
-         SignedHeaders=host;x-amz-content-sha256;x-amz-date;{}, Signature=00",
-        names.join(";")
+         SignedHeaders=host;x-amz-content-sha256;x-amz-date;{}, Signature={}",
+        names.join(";"),
+        "0".repeat(64)
     );
     let mut lines = vec![
         ("authorization".to_string(), auth),
@@ -2328,11 +2375,9 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
     ];
     // Lines the list does not name: each is a miss, the worst case for a linear scan.
     lines.extend((0..100_000).map(|i| (format!("x-other-{i}"), "v".to_string())));
+    let req = request_from_lines(&lines, None, Some(b""), b"");
     let started = clock_start();
-    assert_eq!(
-        run(&lines, None, Some(b""), &mut Fake::default()),
-        Judgement::Reject
-    );
+    assert_prefilter_rejects(&req, "signed-headers", Some(AKID));
     let took = clock_since(started);
     assert!(
         took < std::time::Duration::from_secs(10),

@@ -95,13 +95,13 @@ pub(crate) const NO_REGION: &str = "sigv4: the request's host names no AWS regio
      binding sets none (set settings.region); the request is not sent unsigned";
 
 /// Whether `label` has the shape of an AWS region code: three or more `-`-joined parts, each
-/// lowercase letters but the last, which is digits (`us-east-1`, `us-gov-west-1`, `cn-north-1`).
+/// ASCII letters but the last, which is digits (`us-east-1`, `us-gov-west-1`, `cn-north-1`).
 fn is_region_code(label: &str) -> bool {
     let mut parts = label.rsplit('-');
     let number = parts.next().unwrap_or("");
     let mut words = 0_usize;
     for part in parts {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_lowercase()) {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphabetic()) {
             return false;
         }
         words += 1;
@@ -109,10 +109,16 @@ fn is_region_code(label: &str) -> bool {
     words >= 2 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Strip a DNS suffix using ASCII case-insensitive matching.
+fn strip_dns_suffix<'a>(host: &'a str, suffix: &str) -> Option<&'a str> {
+    let (prefix, tail) = host.split_at_checked(host.len().checked_sub(suffix.len())?)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(prefix)
+}
+
 /// The region an AWS endpoint host names: in `<service>.<region>.amazonaws.com` (and its `.cn`
 /// partition), the label before `amazonaws`, or before `vpce` for an interface endpoint's
 /// `<id>.<service>.<region>.vpce.amazonaws.com`. `authority` may carry a port. `None` for any other
-/// host, and for a label that is no region code.
+/// host, and for a label that is no region code. The returned label retains its DNS spelling.
 pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
     // An IP literal names no region.
     if authority.starts_with('[') {
@@ -120,10 +126,9 @@ pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
     }
     let host = authority.split(':').next().unwrap_or(authority);
     let host = host.strip_suffix('.').unwrap_or(host);
-    let rest = host
-        .strip_suffix(".amazonaws.com")
-        .or_else(|| host.strip_suffix(".amazonaws.com.cn"))?;
-    let rest = rest.strip_suffix(".vpce").unwrap_or(rest);
+    let rest = strip_dns_suffix(host, ".amazonaws.com")
+        .or_else(|| strip_dns_suffix(host, ".amazonaws.com.cn"))?;
+    let rest = strip_dns_suffix(rest, ".vpce").unwrap_or(rest);
     let label = rest.rsplit('.').next().unwrap_or(rest);
     is_region_code(label).then_some(label)
 }
@@ -235,9 +240,19 @@ pub(crate) fn with_fields<T>(
     facts: &SignFacts<'_>,
     emit: impl FnOnce(&[(&'static str, &[u8])]) -> T,
 ) -> Result<T, SignError> {
+    let mut normalized_region;
     let region = match params.region.as_deref() {
         Some(region) => region,
-        None => region_of_host(facts.host).ok_or(SignError::NoRegion)?,
+        None => {
+            let region = region_of_host(facts.host).ok_or(SignError::NoRegion)?;
+            if region.bytes().any(|b| b.is_ascii_uppercase()) {
+                normalized_region = Page::new();
+                normalized_region.push_lower(region);
+                normalized_region.as_str()
+            } else {
+                region
+            }
+        }
     };
     let service = params.service.as_str();
     let token = credential.session_token;

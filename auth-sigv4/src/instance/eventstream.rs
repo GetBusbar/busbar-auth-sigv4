@@ -14,6 +14,7 @@ use busbar_plugin_abi::records::{record_size, tag, FactRec, Full, Records, Reply
 use super::invalid;
 use crate::crypto::Env;
 use crate::recipe::derive_day_key;
+use crate::settings_style::scope_shaped;
 use crate::signing::{is_region_code, CredentialView, SigV4Params};
 use crate::sigv4::{amz_stamps, Hex64, SIGNATURE_TERMINATION};
 use crate::text::Wide;
@@ -111,7 +112,13 @@ pub(super) fn frame(
     let suffix = std::str::from_utf8(suffix).map_err(|_| invalid(BAD_CHAIN))?;
     let region = match params.region.as_deref() {
         Some(region) if suffix.is_empty() => region,
-        None if suffix.len() <= 63 && is_region_code(suffix) => suffix,
+        None if suffix.len() <= 63
+            && (is_region_code(suffix)
+                || ((!params.region_after.is_empty() || params.region_default.is_some())
+                    && scope_shaped(suffix))) =>
+        {
+            suffix
+        }
         _ => return Err(invalid(BAD_CHAIN)),
     };
     let millis = i64::try_from(now)

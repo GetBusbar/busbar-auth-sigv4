@@ -60,7 +60,7 @@ struct Config {
 /// what it was given.
 const CONFIG_SHAPE: &str =
     "config: must be {\"style\": \"sigv4\", \"credential\": {\"$secret\": n}, \
-     \"settings\": {\"service\": .., \"region\"?: ..}}, or {} for an inbound verifier (the value is \
+     \"settings\": {\"service\": .., \"region\"?: .., \"region_after\"?: [..], \"region_default\"?: ..}}, or {} for an inbound verifier (the value is \
      not echoed)";
 /// The refusal of a credential or settings with no style.
 const NO_STYLE: &str = "config: credential and settings need a style (an inbound verifier \

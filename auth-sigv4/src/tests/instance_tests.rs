@@ -318,6 +318,24 @@ fn the_head_is_parsed_for_what_a_signature_covers() {
 }
 
 #[test]
+fn signing_uses_only_the_header_values_it_will_send() {
+    let raw = format!("AKID:{SECRET}:temporary");
+    let expected = fields(&run(&request(), &raw, Who::Own).expect("baseline"));
+    for name in ["X-Amz-Date", "x-amz-content-sha256", "X-Amz-Security-Token"] {
+        let mut req = request();
+        req.headers.push((name, &[0xa3]));
+        let result = run(&req, &raw, Who::Own).expect("signer replaces this header");
+        assert_eq!(fields(&result), expected, "{name}");
+    }
+    let mut req = request();
+    req.headers.push(("x-amz-security-token", &[0xa3]));
+    let err = run(&req, &format!("AKID:{SECRET}"), Who::Own)
+        .err()
+        .expect("a retained token must be readable");
+    assert_eq!(err.text(), AMZ_NOT_UTF8);
+}
+
+#[test]
 fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
     let mut r = request();
     r.method = "";

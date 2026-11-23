@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::crypto::reference::Reference;
+use crate::inbound::parse_authorization_header;
 use busbar_plugin_abi::fail::refused;
 
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
@@ -388,10 +389,23 @@ fn signing_keeps_forwarded_security_tokens_in_request_order() {
         ("x-amz-security-token", b"first,second".as_slice()),
     ]);
 
+    let repeated = fields(&run(&repeated, &raw, Who::Own).expect("signs repeated tokens"));
     assert_eq!(
-        fields(&run(&repeated, &raw, Who::Own).expect("signs repeated tokens")),
+        repeated,
         fields(&run(&folded, &raw, Who::Own).expect("signs combined tokens"))
     );
+    let (set, _) = repeated;
+    let auth = parse_authorization_header(&set[0].1).expect("sets SigV4 authorization");
+    assert!(auth
+        .signed_headers
+        .split(';')
+        .any(|header| header == "x-amz-security-token"));
+
+    folded.headers.last_mut().expect("the folded token").1 = b"first,changed";
+    let (changed_set, _) = fields(&run(&folded, &raw, Who::Own).expect("signs the changed token"));
+    let changed_auth =
+        parse_authorization_header(&changed_set[0].1).expect("sets SigV4 authorization");
+    assert_ne!(auth.signature, changed_auth.signature);
 }
 
 #[test]

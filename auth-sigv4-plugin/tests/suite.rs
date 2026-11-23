@@ -142,10 +142,10 @@ fn needs() -> FakeNeeds {
 /// What one `verify` call answers, which is what the SDK's auth suite observes (it reports the
 /// raw answer and makes no lookup: core's lookup and the second call are the kernel's to test). A
 /// well-formed signed request asks for the credential core issued under its AccessKeyId, known to
-/// core or not; a tampered body and `UNSIGNED-PAYLOAD` are refused before anything is asked for.
-/// What the second call decides with the credential in hand (a wrong secret, an unknown or dead
-/// id, the 300 s clock window, a query, method or authority that changed after signing) is judged
-/// in the logic crate's `inbound_tests.rs`, over the same recipe.
+/// core or not. Requests with a tampered body, `UNSIGNED-PAYLOAD`, or a date outside the 300 s
+/// window are refused before lookup. The logic crate's `inbound_tests.rs` covers the second call's
+/// decisions for a wrong secret, an unknown or dead id, or a signed query, method or authority
+/// that changed after signing.
 #[test]
 fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_first() {
     let live = Signed::live(b"{\"x\":1}");

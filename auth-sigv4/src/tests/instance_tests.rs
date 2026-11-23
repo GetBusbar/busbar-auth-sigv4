@@ -494,3 +494,24 @@ fn eventstream_head_signs_the_streaming_marker_without_a_body_hash() {
             .any(|(name, value)| name == "authorization" && value == &expected));
     }
 }
+
+#[test]
+fn independent_frame_vectors_match_the_smithy_string_to_sign() {
+    // aws-sigv4/src/event_stream.rs::tests::string_to_sign (Apache-2.0).
+    // https://github.com/smithy-lang/smithy-rs/blob/main/aws/rust-runtime/aws-sigv4/src/event_stream.rs
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/vectors/eventstream.json")).expect("vector");
+    assert_eq!(
+        vector["smithy_string_to_sign"]
+            .as_str()
+            .expect("Smithy input"),
+        concat!(
+            "AWS4-HMAC-SHA256-PAYLOAD\n",
+            "19731129T213309Z\n",
+            "19731129/us-east-1/testservice/aws4_request\n",
+            "be1f8c7d79ef8e1abc5254a2c70e4da3bfaf4f07328f527444e1fc6ea67273e2\n",
+            "0c0e3b3bf66b59b976181bd7d401927bbd624107303c713fd1e5f3d3c8dd1b1e\n",
+            "f2eba0f2e95967ee9fbc6db5e678d2fd599229c0d04b11e4fc8e0f2a02a806c6",
+        )
+    );
+}

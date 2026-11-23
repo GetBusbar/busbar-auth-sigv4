@@ -8,8 +8,13 @@
 //! place of the governance store, and the lookup rules (the dummy secret never admits, a credential
 //! core holds none for never admits).
 
+use std::cell::Cell;
+
+use busbar_plugin_abi::host::CryptoErr;
+
 use super::*;
-use crate::crypto::reference::Reference;
+use crate::crypto::reference::{take_lines, Reference};
+use crate::crypto::Key32;
 use crate::fixtures::sign_v4;
 use crate::sigv4::{format_amz_time, sha256_hex, uri_encode_path};
 
@@ -935,15 +940,45 @@ impl Fake {
     }
 }
 
+#[derive(Default)]
+struct TestCrypto {
+    fail_sha256: bool,
+    sha_calls: Cell<usize>,
+    hmac_calls: Cell<usize>,
+}
+
+impl Env for TestCrypto {
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
+        self.sha_calls.set(self.sha_calls.get() + 1);
+        if self.fail_sha256 {
+            return Err(CryptoErr::Rng);
+        }
+        Reference.sha256(data)
+    }
+
+    fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> Result<Key32, CryptoErr> {
+        self.hmac_calls.set(self.hmac_calls.get() + 1);
+        Reference.hmac_sha256(key, data)
+    }
+
+    fn note(&self, level: u32, msg: &str) {
+        Reference.note(level, msg);
+    }
+}
+
 /// `judge` as core drives it: the first call, and (when it asks for the credential) the second
 /// with what core issued.
 fn judge_with(req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
-    let id = match judge(&Reference, req, Issued::Asked) {
+    judge_with_env(&Reference, req, fake)
+}
+
+fn judge_with_env(env: &impl Env, req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
+    let id = match judge(env, req, Issued::Asked) {
         Judgement::Wanted(id) => id,
         other => return kept(other),
     };
     let secret = fake.issued(id);
-    kept(judge(&Reference, req, Issued::Looked(&secret)))
+    kept(judge(env, req, Issued::Looked(&secret)))
 }
 
 /// The answer with its subject kept, for a test that outlives the request it judged.
@@ -1037,7 +1072,16 @@ fn run_with_authority(
     authority: &[u8],
     fake: &mut Fake,
 ) -> Judgement<'static> {
-    let req = Request {
+    judge_with(&request_from_lines(lines, query, body, authority), fake)
+}
+
+fn request_from_lines<'a>(
+    lines: &'a [(String, String)],
+    query: Option<&'a str>,
+    body: Option<&'a [u8]>,
+    authority: &'a [u8],
+) -> Request<'a> {
+    Request {
         method: b"POST",
         path: PATH.as_bytes(),
         query: query.map(str::as_bytes),
@@ -1048,8 +1092,7 @@ fn run_with_authority(
         body,
         now: NOW,
         authority,
-    };
-    judge_with(&req, fake)
+    }
 }
 
 #[test]
@@ -1156,6 +1199,29 @@ fn an_unknown_access_key_id_runs_the_full_check_and_rejects() {
         fake.reads,
         [("sigv4".to_string(), "BBAKUNKNOWN000000000".to_string())]
     );
+}
+
+#[test]
+fn live_and_dummy_credentials_run_the_same_hmac_chain() {
+    const UNKNOWN_ID: &str = "BBAKUNKNOWN000000000";
+    let live = sign(SECRET, AKID, None, b"", None);
+    let dummy = sign(SECRET, UNKNOWN_ID, None, b"", None);
+    let live_req = request_from_lines(&live.lines, None, Some(b""), b"");
+    let dummy_req = request_from_lines(&dummy.lines, None, Some(b""), b"");
+    let live_crypto = TestCrypto::default();
+    let dummy_crypto = TestCrypto::default();
+    let mut fake = Fake::default();
+
+    assert_eq!(
+        judge_with_env(&live_crypto, &live_req, &mut fake),
+        Judgement::Identity(AKID)
+    );
+    assert_eq!(
+        judge_with_env(&dummy_crypto, &dummy_req, &mut fake),
+        Judgement::Reject
+    );
+    assert_eq!(live_crypto.hmac_calls.get(), 5);
+    assert_eq!(dummy_crypto.hmac_calls.get(), live_crypto.hmac_calls.get());
 }
 
 #[test]
@@ -1333,6 +1399,56 @@ fn a_host_that_lent_no_body_rejects_with_a_warn() {
     let logged = warns.messages();
     assert_eq!(logged.len(), 1, "one WARN: {logged:?}");
     assert!(logged[0].contains("the host lent no body"), "{logged:?}");
+}
+
+#[test]
+fn a_body_hash_crypto_failure_is_warned_without_an_access_key_id() {
+    let body = b"signed body";
+    let s = sign(SECRET, AKID, None, body, None);
+    let req = request_from_lines(&s.lines, None, Some(body), b"");
+    let crypto = TestCrypto {
+        fail_sha256: true,
+        ..TestCrypto::default()
+    };
+    let mut fake = Fake::default();
+    let _ = take_lines();
+    assert_eq!(judge_with_env(&crypto, &req, &mut fake), Judgement::Reject);
+    let logged = take_lines();
+
+    assert!(fake.reads.is_empty());
+    assert_eq!(crypto.sha_calls.get(), 1);
+    assert_eq!(crypto.hmac_calls.get(), 0);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let (at, message) = &logged[0];
+    assert_eq!(*at, level::WARN, "{message}");
+    assert!(message.contains("reason=crypto"), "{message}");
+    assert!(!message.contains("access_key_id="), "{message}");
+    assert!(!message.contains(AKID), "{message}");
+}
+
+#[test]
+fn a_short_declared_body_hash_rejects_before_hashing() {
+    let body = b"signed body";
+    let s = sign(SECRET, AKID, None, body, Some("ab12"));
+    let req = request_from_lines(&s.lines, None, Some(body), b"");
+    let crypto = TestCrypto {
+        fail_sha256: true,
+        ..TestCrypto::default()
+    };
+    let mut fake = Fake::default();
+    let _ = take_lines();
+    assert_eq!(judge_with_env(&crypto, &req, &mut fake), Judgement::Reject);
+    let logged = take_lines();
+
+    assert!(fake.reads.is_empty());
+    assert_eq!(crypto.sha_calls.get(), 0);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let (at, message) = &logged[0];
+    assert_eq!(*at, level::INFO, "{message}");
+    assert!(
+        message.ends_with("(reason=payload hash mismatch)"),
+        "{message}"
+    );
 }
 
 /// r1-test1-1: an HTTP/2 request carries its host as `:authority`, never a `host` line. A signed
@@ -2062,6 +2178,14 @@ fn a_logged_access_key_id_is_escaped_and_capped() {
         !logged.contains(&"A".repeat(121)),
         "capped at 128 characters: {logged}"
     );
+}
+
+#[test]
+fn a_logged_access_key_id_with_a_space_is_delimited() {
+    let s = sign(SECRET, "ID PART", None, b"", None);
+    let (judged, logged) = logged_judging(&s.lines, NOW);
+    assert_eq!(judged, Judgement::Reject);
+    assert!(logged.contains(r#"access_key_id="ID PART""#), "{logged}");
 }
 
 #[test]

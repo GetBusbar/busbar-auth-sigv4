@@ -258,7 +258,12 @@ fn sigv4_claims_the_whole_scheme_before_decoding_its_parameters() {
             &b"AWS4-HMAC-SHA256 Credential=bad\xff"[..],
             Judgement::Reject,
         ),
+        (
+            &b"aWs4-hMaC-sHa256 Credential=bad\xff"[..],
+            Judgement::Reject,
+        ),
         (&b"AWS4-HMAC-SHA256X token"[..], Judgement::Pass),
+        (&b"aWs4-hMaC-sHa256X token"[..], Judgement::Pass),
         (&b"AWS4-HMAC-SHA256-OTHER token"[..], Judgement::Pass),
     ] {
         let req = Request {
@@ -1109,6 +1114,16 @@ fn a_signed_request_over_a_live_credential_is_its_access_key_id() {
         fake.reads,
         [("sigv4".to_string(), AKID.to_string())],
         "one read, kind sigv4, id the AccessKeyId"
+    );
+}
+
+#[test]
+fn a_mixed_case_authorization_scheme_is_admitted() {
+    let mut s = sign(SECRET, AKID, None, b"", None);
+    s.lines[0].1 = s.auth.replacen(SIGV4_ALGORITHM, "aWs4-hMaC-sHa256", 1);
+    assert_eq!(
+        run(&s.lines, None, Some(b""), &mut Fake::default()),
+        Judgement::Identity(AKID)
     );
 }
 

@@ -47,8 +47,9 @@ pub struct SignFacts<'a> {
     pub method: &'a str,
     /// The host the request is sent to (the `host` field the signature covers).
     pub host: &'a str,
-    /// The path exactly as it is sent (already percent-encoded once); the canonical URI is it
-    /// encoded once more.
+    /// The path as sent, already percent-encoded once. For S3 signing names, the canonical URI
+    /// uses single encoding and preserves the path structure. For other services, it normalizes
+    /// the path and encodes it once more.
     pub path: &'a str,
     /// The query as it is sent, without `?`; `None` = none.
     pub query: Option<&'a str>,

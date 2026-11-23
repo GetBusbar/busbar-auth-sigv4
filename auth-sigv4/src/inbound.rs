@@ -153,9 +153,9 @@ impl<S: fmt::Debug> fmt::Debug for ParsedAuthHeader<S> {
 }
 
 /// Parse an inbound `Authorization: AWS4-HMAC-SHA256 Credential=.../..., SignedHeaders=..., Signature=...`
-/// header into its components. Returns `MissingAuthorization` when the value is not an AWS4-HMAC-SHA256
-/// credential at all (so a Bearer/Basic header falls through cleanly), and `MalformedAuthorization`
-/// when it claims to be SigV4 but is structurally broken.
+/// header into its components. The scheme is ASCII case-insensitive. Returns `MissingAuthorization`
+/// when the value is not an AWS4-HMAC-SHA256 credential at all (so a Bearer/Basic header falls through
+/// cleanly), and `MalformedAuthorization` when it claims to be SigV4 but is structurally broken.
 ///
 /// The `Credential` field is `AccessKeyId/datestamp/region/service/aws4_request` — five `/`-separated
 /// parts, the last of which MUST be `aws4_request`. The three comma-separated sections
@@ -169,7 +169,7 @@ pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>,
     let Some((algo, rest)) = value.split_once(' ') else {
         return Err(VerifyError::MissingAuthorization);
     };
-    if algo != SIGV4_ALGORITHM {
+    if !algo.eq_ignore_ascii_case(SIGV4_ALGORITHM) {
         return Err(VerifyError::MissingAuthorization);
     }
 
@@ -494,14 +494,16 @@ impl Request<'_> {
 
 /// The request's inbound AWS SigV4 `Authorization` value (`AWS4-HMAC-SHA256 ...`), the kernel's
 /// `has_sigv4_authorization`: the FIRST `authorization` line when, trimmed at the start, it opens
-/// with the algorithm token as a whole word. Everything else (bearer, no Authorization) is not
-/// this plugin's credential.
+/// with the whole scheme token, compared ASCII case-insensitively before decoding the parameters.
 fn sigv4_line<'r>(req: &'r Request<'_>) -> Option<&'r [u8]> {
     req.first(AUTHORIZATION).filter(|value| {
         value
             .trim_ascii_start()
-            .strip_prefix(SIGV4_ALGORITHM.as_bytes())
-            .is_some_and(|rest| matches!(rest.first(), None | Some(b' ' | b'\t')))
+            .split_at_checked(SIGV4_ALGORITHM.len())
+            .is_some_and(|(scheme, rest)| {
+                scheme.eq_ignore_ascii_case(SIGV4_ALGORITHM.as_bytes())
+                    && matches!(rest.first(), None | Some(b' ' | b'\t'))
+            })
     })
 }
 

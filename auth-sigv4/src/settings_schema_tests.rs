@@ -35,6 +35,11 @@ fn the_config_schema_matches_the_config_judgement() {
         (json!({}), true, true),
         (json!({"style": "sigv4", "settings": scope}), true, true),
         (
+            json!({"style": "sigv4-eventstream", "credential": {"$secret": 1}, "settings": {"service": "svc"}}),
+            true,
+            true,
+        ),
+        (
             json!({"style": "sigv4", "credential": {"$secret": 1}, "settings": scope}),
             true,
             true,

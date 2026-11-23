@@ -1176,7 +1176,7 @@ fn a_credential_that_is_not_live_never_admits() {
 }
 
 #[test]
-fn an_expired_signature_rejects() {
+fn an_expired_signature_rejects_before_lookup() {
     let s = sign(SECRET, AKID, None, b"", None);
     let req = Request {
         method: b"POST",
@@ -1191,7 +1191,12 @@ fn an_expired_signature_rejects() {
         now: NOW + CLOCK_SKEW_SECS + 60,
         authority: b"",
     };
-    assert_eq!(judge_with(&req, &mut Fake::default()), Judgement::Reject);
+    let mut fake = Fake::default();
+    assert_eq!(judge_with(&req, &mut fake), Judgement::Reject);
+    assert!(
+        fake.reads.is_empty(),
+        "expiry is known before custody lookup"
+    );
 }
 
 #[test]

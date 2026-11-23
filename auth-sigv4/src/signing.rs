@@ -131,9 +131,14 @@ pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
     let host = host.strip_suffix('.').unwrap_or(host);
     let rest = strip_dns_suffix(host, ".amazonaws.com")
         .or_else(|| strip_dns_suffix(host, ".amazonaws.com.cn"))?;
-    let rest = strip_dns_suffix(rest, ".vpce").unwrap_or(rest);
-    let label = rest.rsplit('.').next().unwrap_or(rest);
-    is_region_code(label).then_some(label)
+    let vpce = strip_dns_suffix(rest, ".vpce");
+    let mut labels = vpce.unwrap_or(rest).rsplit('.');
+    let region = labels.next()?;
+    let service = labels.next()?;
+    if service.is_empty() || (vpce.is_some() && labels.next().is_none_or(str::is_empty)) {
+        return None;
+    }
+    is_region_code(region).then_some(region)
 }
 
 /// Whether `value` may ride in a header line: no control character but a tab, and no DEL.

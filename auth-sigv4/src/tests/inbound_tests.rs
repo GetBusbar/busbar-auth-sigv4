@@ -2166,13 +2166,12 @@ fn a_logged_access_key_id_is_escaped_and_capped() {
     let s = sign(SECRET, &akid, None, b"", None);
     let (judged, logged) = logged_judging(&s.lines, NOW);
     assert_eq!(judged, Judgement::Reject);
-    assert!(logged.contains("access_key_id="), "{logged}");
     assert!(!logged.contains('\t'), "a raw tab: {logged}");
-    assert!(logged.contains("AKID\\t\\\"x\\\""), "escaped: {logged}");
     // 128 characters kept before escaping: the 8-character raw prefix, then exactly 120 A's.
+    let field = format!(r#" access_key_id="AKID\t\"x\"{}""#, "A".repeat(120));
     assert!(
-        logged.contains(&format!("AKID\\t\\\"x\\\"{}", "A".repeat(120))),
-        "the head is kept: {logged}"
+        logged.contains(&field),
+        "quoted, escaped and capped: {logged}"
     );
     assert!(
         !logged.contains(&"A".repeat(121)),

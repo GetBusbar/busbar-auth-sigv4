@@ -12,6 +12,7 @@
 //! outbound) belongs to the QA integration suite (GetBusbar/busbar #217).
 #![cfg(unix)]
 
+use std::path::Path;
 use std::process::Command;
 
 #[path = "support/admission_host.rs"]
@@ -48,6 +49,13 @@ fn sigv4_plugin_is_admitted_by_core() {
             .as_nanos()
     ));
     std::fs::create_dir(&work).expect("exclusively create the fixture directory");
+    struct Cleanup<'a>(&'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+    let _cleanup = Cleanup(&work);
     let exe = admission_host::executable(&work);
     let plugins_dir = work.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
@@ -102,7 +110,6 @@ fn sigv4_plugin_is_admitted_by_core() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(&work);
     assert!(output.status.success(), "busbar --list-plugins: {said}");
     let row = said
         .lines()

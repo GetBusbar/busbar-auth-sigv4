@@ -57,7 +57,7 @@ pub struct SignFacts<'a> {
     /// and (when the credential carries one) the session token, which the signer SETS over any
     /// sent.
     pub headers: &'a [(&'a str, &'a str)],
-    /// Lowercase hex SHA-256 of the body.
+    /// Lowercase hex SHA-256 of the body or the signed streaming marker.
     pub payload_hash: &'a str,
     /// Seconds since the epoch (1970-01-01 UTC).
     pub timestamp_epoch: u64,

@@ -256,6 +256,16 @@ fn the_legacy_region_unread_is_dropped_on_open() {
     );
 }
 
+#[test]
+fn settling_a_stream_binding_preserves_its_style_and_credential_reference() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}"#,
+        needs(),
+        MigrateExpect::Settled { config: Some(STREAM_BINDING), core_cfg: &[] },
+    );
+}
+
 /// A config in no shape this plugin knows is refused `R_CONFIG`.
 #[test]
 fn a_config_in_no_known_shape_is_refused() {

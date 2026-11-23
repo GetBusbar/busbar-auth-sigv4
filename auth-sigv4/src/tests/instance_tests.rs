@@ -462,15 +462,54 @@ fn a_bad_credential_is_refused_before_an_absent_body_hash() {
     );
 }
 
+#[derive(Deserialize)]
+struct StreamVector {
+    host: String,
+    now: u64,
+    seed: String,
+    frames: Vec<FrameVector>,
+    smithy_string_to_sign: String,
+}
+
+#[derive(Deserialize)]
+struct FrameVector {
+    now: u64,
+    last: bool,
+    payload: String,
+    signature: String,
+    wire: String,
+}
+
+fn stream_vector() -> StreamVector {
+    serde_json::from_str(include_str!("../../tests/vectors/eventstream.json")).expect("vector")
+}
+
+fn frame_request(chain: &[u8], payload: &[u8], flags: u32, now: u64) -> Reply {
+    let mut req = Reply::new();
+    req.put_pod(auth::tag::FR_HEAD, &auth::FrameRec { flags, _r: 0 })
+        .expect("head");
+    req.put(auth::tag::FR_CHAIN, chain).expect("chain");
+    req.put(auth::tag::FR_PAYLOAD, payload).expect("payload");
+    req.put_fact(auth::F_NOW_S, now).expect("clock");
+    req
+}
+
+fn record(reply: &Reply, tag: u16) -> &[u8] {
+    let mut matching = Records::new(reply.as_bytes())
+        .map(|r| r.expect("valid record"))
+        .filter(|r| r.tag == tag);
+    let body = matching.next().expect("required record").body;
+    assert!(matching.next().is_none(), "duplicate record");
+    body
+}
+
 #[test]
-fn eventstream_head_signs_the_streaming_marker_without_a_body_hash() {
+fn eventstream_head_three_frames_and_terminator_match_the_wire_vectors() {
     // The AWS SDK's BaseEventStreamAsyncAws4Signer uses this payload marker for the head.
-    // https://docs.aws.amazon.com/java/api/latest/constant-values.html#software.amazon.awssdk.auth.signer.internal.BaseEventStreamAsyncAws4Signer
+    // https://github.com/aws/aws-sdk-java-v2/blob/master/core/auth/src/main/java/software/amazon/awssdk/auth/signer/internal/BaseEventStreamAsyncAws4Signer.java
     const MARKER: &str = "STREAMING-AWS4-HMAC-SHA256-EVENTS";
-    let vector: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/vectors/eventstream.json")).expect("vector");
-    let host = vector["host"].as_str().expect("host");
-    let url = format!("https://{host}/");
+    let vector = stream_vector();
+    let url = format!("https://{}/", vector.host);
     let req = bytes(&Request {
         method: "POST",
         url: &url,
@@ -478,8 +517,8 @@ fn eventstream_head_signs_the_streaming_marker_without_a_body_hash() {
         body_sha256: None,
         caller: None,
     });
-    let instant = vector["now"].as_u64().expect("head time");
-    let seed = vector["seed"].as_str().expect("independent head signature");
+    let seed = &vector.seed;
+    let raw = format!("AKIDEXAMPLE:{SECRET}");
     let expected = format!(
         "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/19731129/us-east-1/testservice/aws4_request, \
          SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={seed}"
@@ -495,10 +534,10 @@ fn eventstream_head_signs_the_streaming_marker_without_a_body_hash() {
         let head = parse_head(&req).expect("streaming head");
         let reply = answer(
             &Reference,
-            instant,
+            vector.now,
             &binding,
             &head,
-            format!("AKIDEXAMPLE:{SECRET}").as_bytes(),
+            raw.as_bytes(),
             Who::Own,
         )
         .expect("signed stream head");
@@ -509,6 +548,29 @@ fn eventstream_head_signs_the_streaming_marker_without_a_body_hash() {
         assert!(headers
             .iter()
             .any(|(name, value)| name == "authorization" && value == &expected));
+
+        let suffix = if binding.params.region.is_some() {
+            ""
+        } else {
+            "us-east-1"
+        };
+        let mut chain = record(&reply, auth::tag::CHAIN_SEED).to_vec();
+        assert_eq!(chain, format!("{seed}{suffix}").as_bytes());
+        for frame in &vector.frames {
+            let payload = hex::decode(&frame.payload).expect("inner event");
+            let flags = if frame.last { auth::FRAME_LAST } else { 0 };
+            let req = frame_request(&chain, &payload, flags, frame.now);
+            let signed = eventstream::frame(
+                &Reference,
+                &binding.params,
+                CredentialView::parse(&raw).expect("credential"),
+                req.as_bytes(),
+            )
+            .expect("signed frame");
+            assert_eq!(hex::encode(record(&signed, auth::tag::FR_OUT)), frame.wire);
+            chain = record(&signed, auth::tag::FR_CHAIN_NEXT).to_vec();
+            assert_eq!(chain, format!("{}{suffix}", frame.signature).as_bytes());
+        }
     }
 }
 
@@ -516,12 +578,9 @@ fn eventstream_head_signs_the_streaming_marker_without_a_body_hash() {
 fn independent_frame_vectors_match_the_smithy_string_to_sign() {
     // aws-sigv4/src/event_stream.rs::tests::string_to_sign (Apache-2.0).
     // https://github.com/smithy-lang/smithy-rs/blob/main/aws/rust-runtime/aws-sigv4/src/event_stream.rs
-    let vector: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/vectors/eventstream.json")).expect("vector");
+    let vector = stream_vector();
     assert_eq!(
-        vector["smithy_string_to_sign"]
-            .as_str()
-            .expect("Smithy input"),
+        vector.smithy_string_to_sign,
         concat!(
             "AWS4-HMAC-SHA256-PAYLOAD\n",
             "19731129T213309Z\n",
@@ -531,4 +590,61 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
             "f2eba0f2e95967ee9fbc6db5e678d2fd599229c0d04b11e4fc8e0f2a02a806c6",
         )
     );
+
+    // Sign Smithy's exact input, then repeat the event after custody rotates the
+    // credential. Only the previous signature line and the signing key change.
+    let params = SigV4Params {
+        service: "testservice".into(),
+        region: Some("us-east-1".into()),
+    };
+    let smithy_prior = hex::encode(sha256(b"last message sts"));
+    let mut prior = smithy_prior.clone();
+    let payload = hex::decode(&vector.frames[0].payload).expect("Smithy inner event");
+    for secret in [SECRET, "rotated-secret"] {
+        let req = frame_request(prior.as_bytes(), &payload, 0, vector.now);
+        let raw = format!("AKIDEXAMPLE:{secret}");
+        let signed = eventstream::frame(
+            &Reference,
+            &params,
+            CredentialView::parse(&raw).expect("credential"),
+            req.as_bytes(),
+        )
+        .expect("frame signed with the credential for this call");
+        let day_key = crate::fixtures::signing_key(secret, "19731129", "us-east-1", "testservice");
+        let input = vector.smithy_string_to_sign.replace(&smithy_prior, &prior);
+        let expected = Reference
+            .hmac_sha256(day_key.as_bytes(), input.as_bytes())
+            .expect("Smithy input HMAC");
+        let next =
+            std::str::from_utf8(record(&signed, auth::tag::FR_CHAIN_NEXT)).expect("hex signature");
+        assert_eq!(next, hex::encode(expected.as_bytes()));
+        next.clone_into(&mut prior);
+    }
+}
+
+#[test]
+fn malformed_frame_inputs_are_refused() {
+    let binding = binding();
+    let chain = stream_vector().seed;
+    let credential = CredentialView::parse("AKID:secret").expect("credential");
+    let duplicate_clock = {
+        let mut req = frame_request(chain.as_bytes(), b"x", 0, NOW);
+        req.put_fact(auth::F_NOW_S, NOW).unwrap();
+        req
+    };
+    for req in [
+        Reply::new(),
+        duplicate_clock,
+        frame_request(chain.as_bytes(), b"", 0, NOW),
+        frame_request(chain.as_bytes(), b"x", auth::FRAME_LAST, NOW),
+        frame_request(chain.as_bytes(), b"x", 2, NOW),
+        frame_request(chain.as_bytes(), b"x", 0, u64::MAX),
+        frame_request(b"short", b"x", 0, NOW),
+        frame_request(&[b'G'; 64], b"x", 0, NOW),
+    ] {
+        let error = eventstream::frame(&Reference, &binding.params, credential, req.as_bytes())
+            .err()
+            .expect("malformed request");
+        assert_eq!(error.code(), refused::R_INVALID);
+    }
 }

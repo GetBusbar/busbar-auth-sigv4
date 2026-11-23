@@ -80,14 +80,14 @@ decoded and re-encoded (uppercase hex), sorted by name then value.
   credential (busbar tries its next path).
 - Otherwise every failure is the one opaque 401, and the plugin's own log names the reason
   (`malformed`, `missing-date`, `expired`, `signed-headers`, `signature`, `crypto`, ...), never the signature, the secret or a token.
-- Pre-secret structural and body checks log fixed descriptions such as `unparseable SigV4
-  authorization` or `payload hash mismatch`. Signature-stage failures also log
-  the escaped, capped AccessKeyId.
+- Header-list validation, date validation and credential verification failures log the escaped,
+  capped AccessKeyId. Other structural and payload failures log fixed descriptions such as
+  `unparseable SigV4 authorization` or `payload hash mismatch`.
 - The `Authorization` must parse; `x-amz-content-sha256` and `x-amz-date` must be present and
   signed; `host` must be signed (with no `host` line, as on HTTP/2, the request's authority is the
-  host); `UNSIGNED-PAYLOAD` is refused; the body's SHA-256 must equal the signed
-  `x-amz-content-sha256`; `x-amz-date` must be within 5 minutes of busbar's clock and match the
-  credential scope's date.
+  host). The verifier refuses `UNSIGNED-PAYLOAD` and checks that `x-amz-date` is within 5 minutes of
+  busbar's clock and matches the credential scope's date. Before asking for the credential, it
+  checks that the body's SHA-256 equals the signed `x-amz-content-sha256`.
 - Repeated `Credential`, `SignedHeaders` or `Signature` parameters and impossible calendar dates
   are refused. SigV4 verdicts strip the caller's authorization and any session-token header.
 - Every occurrence of a signed header must be readable as visible ASCII or tabs; an unreadable

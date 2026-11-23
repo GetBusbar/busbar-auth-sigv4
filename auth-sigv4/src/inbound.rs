@@ -5,13 +5,10 @@
 //! passes before the request is admitted. The secret is read through a host store service, keeping
 //! the dummy-secret timing equivalence for an unknown AccessKeyId.
 //!
-//! The pieces: the `Authorization` parse, the `x-amz-date` window, and the canonical signing the
-//! check recomputes ([`recipe::verify`], which trims and collapses ASCII space runs in every signed
-//! value, quoted or not, as the outbound signer does); the structural gate before the body is
-//! checked; and the credential check (the signed-header prefilter, `UNSIGNED-PAYLOAD` refused, the
-//! body hash against the signed `x-amz-content-sha256` in constant time, the dummy-secret rule).
-//! The HMAC chain and the key derivation are `recipe`'s, over the host's crypto; the canonical URI and query and
-//! the algorithm tokens are the outbound signer's (`crate::sigv4`), shared.
+//! Before asking for the credential, the verifier parses `Authorization`, reads the signed header
+//! values, checks the `x-amz-date` window and scope date, and compares the body hash with the signed
+//! `x-amz-content-sha256` in constant time. [`recipe::verify`] then recomputes the signature with
+//! the host's crypto and the same canonicalization as the outbound signer.
 //!
 //! The AccessKeyId is looked up through core's issued credentials (`ISSUED_WANTED`, [`Issued`]),
 //! which answer an empty secret, not live, for an id core does not hold, in the time they answer
@@ -21,11 +18,10 @@
 //!
 //! Every failure is one answer ([`Judgement::Reject`]): the kernel maps it to its one opaque 401.
 //! The reason never reaches the client: [`judge`] names a coarse category in the plugin's OWN log
-//! (an end-user decline at `info`, a host failure at `warn`). Pre-secret
-//! structural and body gates use fixed descriptive reasons; secret-read and signature-stage
-//! failures include the escaped, capped AccessKeyId. The signature-stage reasons share one category,
-//! so the log does not tell an unknown AccessKeyId from a bad signature either. No secret, no
-//! signature, no token, no body is ever written anywhere.
+//! (an end-user decline at `info`, a host failure at `warn`). Header-list and date validation
+//! failures and credential-check failures include the escaped, capped AccessKeyId. An unknown
+//! AccessKeyId and a bad signature share the same reason. No secret, signature, token or body
+//! is logged.
 
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
@@ -96,8 +92,8 @@ pub enum VerifyError {
     MissingDate,
     /// `x-amz-date` is outside the ±`CLOCK_SKEW_SECS` window (stale → possible replay, or far future).
     Expired,
-    /// A header named in `SignedHeaders` is not present on the request (cannot reconstruct the
-    /// canonical headers the client signed), or the mandatory `host` header is not signed.
+    /// `SignedHeaders` is malformed, omits the mandatory `host` name, or names a header absent
+    /// from the request.
     SignedHeadersMismatch,
     /// The recomputed signature did not match the one in the `Authorization` header (wrong secret,
     /// tampered request, or — indistinguishably — an unknown AccessKeyId verified against a dummy
@@ -271,6 +267,46 @@ fn parse_amz_date(amzdate: &str) -> Option<u64> {
     Some(days * SECS_PER_DAY + hour * SECS_PER_HOUR + minute * 60 + second)
 }
 
+/// Validate the signed timestamp and scope date. The clock window includes both endpoints.
+fn verify_amz_date(amzdate: &str, datestamp: &str, now: u64) -> Result<(), VerifyError> {
+    let req_epoch = parse_amz_date(amzdate).ok_or(VerifyError::MissingDate)?;
+    if req_epoch.abs_diff(now) > CLOCK_SKEW_SECS {
+        return Err(VerifyError::Expired);
+    }
+
+    // `parse_amz_date` passed, so `amzdate` is 16 ASCII bytes.
+    if datestamp != &amzdate[..8] {
+        return Err(VerifyError::MalformedAuthorization);
+    }
+    Ok(())
+}
+
+/// Visit the client's signed names in canonical order, requiring `host` to be among them.
+fn validate_signed_headers<'a>(
+    list: &'a str,
+    mut on_name: impl FnMut(&'a str),
+) -> Result<(), VerifyError> {
+    let mut prev = None;
+    let mut host_signed = false;
+    for name in list.split(';') {
+        if name.is_empty()
+            || !name.is_ascii()
+            || name.trim_ascii() != name
+            || name.bytes().any(|b| b.is_ascii_uppercase())
+            || prev.is_some_and(|p| p >= name)
+        {
+            return Err(VerifyError::SignedHeadersMismatch);
+        }
+        prev = Some(name);
+        host_signed |= name == "host";
+        on_name(name);
+    }
+    if !host_signed {
+        return Err(VerifyError::SignedHeadersMismatch);
+    }
+    Ok(())
+}
+
 /// The fully-assembled inputs for verifying ONE inbound SigV4 request. `canonical_uri` MUST already
 /// be URI-encoded the SAME way the signer encodes it (`crate::sigv4::push_canonical_uri`); `canonical_querystring`
 /// MUST be `crate::sigv4::push_canonical_query`'s (or empty). `headers` carries the ACTUAL request header
@@ -317,38 +353,9 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
     secret: &str,
     now: u64,
 ) -> Result<(), VerifyError> {
-    let Some(req_epoch) = parse_amz_date(req.amzdate) else {
-        return Err(VerifyError::MissingDate);
-    };
-    let skew = req_epoch.abs_diff(now);
-    if skew > CLOCK_SKEW_SECS {
-        return Err(VerifyError::Expired);
-    }
-
-    // `parse_amz_date` passed, so `amzdate` is 16 ASCII bytes.
-    if parsed.datestamp.as_ref() != &req.amzdate[..8] {
-        return Err(VerifyError::MalformedAuthorization);
-    }
-
-    // The client's list, checked before any work is done for it: each name lowercase ASCII and
-    // above the one before it (so the list is exactly what the recomputation signs over), and
-    // `host` among them. Every failure is the same answer.
+    verify_amz_date(req.amzdate, parsed.datestamp.as_ref(), now)?;
     let signed_headers = parsed.signed_headers.as_ref();
-    let mut prev: Option<&str> = None;
-    let mut host_signed = false;
-    for name in signed_headers.split(';') {
-        if !name.is_ascii()
-            || name.bytes().any(|b| b.is_ascii_uppercase())
-            || prev.is_some_and(|p| p >= name)
-        {
-            return Err(VerifyError::SignedHeadersMismatch);
-        }
-        prev = Some(name);
-        host_signed |= name == "host";
-    }
-    if !host_signed {
-        return Err(VerifyError::SignedHeadersMismatch);
-    }
+    validate_signed_headers(signed_headers, |_| {})?;
 
     // The request's lines by lowercased name (ties in request order), so each signed name is a
     // binary search: never a scan of every line per signed name, whose cost an unauthenticated
@@ -564,10 +571,9 @@ fn reject(env: &impl Env, reason: &'static str) -> Judgement<'static> {
     Judgement::Reject
 }
 
-/// Judge one request: the kernel's SigV4 pre-step and `verify_sigv4_ingress_credential`, in its
-/// order. The secret is core's issued credential for the AccessKeyId: the first call (`issued` is
-/// [`Issued::Asked`]) runs every gate that needs none and answers [`Judgement::Wanted`]; the second
-/// carries it. Every REJECT names its reason in the plugin's log.
+/// Judge one request. Before asking for the issued credential, check the authorization, signed
+/// header list, timestamp, payload and request target. The second call repeats these checks and
+/// verifies the signature over the headers listed by the client. Every rejection is logged.
 pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>) -> Judgement<'r> {
     let Some(line) = sigv4_line(req) else {
         return Judgement::Pass;
@@ -594,18 +600,12 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     // PREFILTER: only the headers named in `SignedHeaders`, names lowercased, each value read as the
     // kernel's `HeaderValue::to_str` read it (a signed name's value that is not visible ASCII rejects).
     // Borrowed from the request: every name match below is ASCII case-insensitive.
-    // The client-supplied list is parsed ONCE (sorted, so each query is a binary search): scanning
-    // it per request line would cost lines x names on a request that is rejected anyway.
+    // Validate the order before using the client's names as a binary-search index.
     let mut signed_names: SmallVec<[&str; 16]> = SmallVec::new();
-    for name in parsed
-        .signed_headers
-        .split(';')
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
+    if let Err(error) =
+        validate_signed_headers(parsed.signed_headers, |name| signed_names.push(name))
     {
-        // Ordered at insert (after equal names, as arrival order).
-        let at = signed_names.partition_point(|h| cmp_ascii_ci(h, name) != Ordering::Greater);
-        signed_names.insert(at, name);
+        return reject_with_id(env, error, parsed.access_key_id);
     }
     let signed = |name: &str| {
         signed_names
@@ -646,6 +646,13 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         return reject(env, "unsigned payload refused");
     }
 
+    let Some(amzdate) = signed_value(X_AMZ_DATE) else {
+        return reject(env, "x-amz-date is not signed");
+    };
+    if let Err(error) = verify_amz_date(amzdate, parsed.datestamp, req.now) {
+        return reject_with_id(env, error, parsed.access_key_id);
+    }
+
     let Ok(digest) = env.sha256(body) else {
         return crypto_unavailable(env, parsed.access_key_id);
     };
@@ -659,9 +666,6 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     if !(declared_len_ok && ct_eq(actual.as_str().as_bytes(), &declared)) {
         return reject(env, "payload hash mismatch");
     }
-    let Some(amzdate) = signed_value(X_AMZ_DATE) else {
-        return reject(env, "x-amz-date is not signed");
-    };
 
     let (Ok(method), Ok(path)) = (
         std::str::from_utf8(req.method),
@@ -675,10 +679,9 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         Some(Err(_)) => return reject(env, "the query is not UTF-8"),
     };
 
-    // THE SECRET, from core's issued credentials: every gate that needs none has passed, so the
-    // first call asks for it here, before any canonical form is built. An UNKNOWN AccessKeyId does
-    // NOT short-circuit: core answers an empty secret in equal time, and the full constant-time
-    // verification runs over the plugin's own dummy for it (`verification_text`).
+    // The first call asks for the secret after the prefilter and before canonicalization. Core
+    // answers an empty secret in equal time for an unknown AccessKeyId. The second call runs
+    // the same signature check with the plugin's dummy secret (`verification_text`).
     let secret = match issued {
         Issued::Asked => return Judgement::Wanted(parsed.access_key_id),
         Issued::Looked(secret) => secret,
@@ -716,19 +719,21 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         );
         Judgement::Reject
     } else {
-        let reason = match checked {
-            Err(e) => e.word(),
-            Ok(()) => VerifyError::SignatureMismatch.word(),
-        };
-        logged(
-            env,
-            level::INFO,
-            "declined",
-            reason,
-            Some(parsed.access_key_id),
-        );
-        Judgement::Reject
+        let error = checked.err().unwrap_or(VerifyError::SignatureMismatch);
+        reject_with_id(env, error, parsed.access_key_id)
     }
+}
+
+/// Log a verification decline with the escaped, capped AccessKeyId.
+fn reject_with_id(env: &impl Env, error: VerifyError, access_key_id: &str) -> Judgement<'static> {
+    logged(
+        env,
+        level::INFO,
+        "declined",
+        error.word(),
+        Some(access_key_id),
+    );
+    Judgement::Reject
 }
 
 /// A REJECT because the host's crypto answered no verdict: the host's failure, logged at `warn`.

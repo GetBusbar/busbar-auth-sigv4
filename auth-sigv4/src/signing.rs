@@ -16,7 +16,7 @@
 
 use std::fmt::Write as _;
 
-use busbar_plugin_abi::host::CryptoErr;
+use busbar_plugin_abi::host::{level, CryptoErr};
 use smallvec::SmallVec;
 
 use crate::crypto::Env;
@@ -31,12 +31,16 @@ use busbar_plugin_abi::secure::SecureVec;
 /// signature is scoped to. With no region set, each signature is scoped to the region the request's
 /// own host names ([`region_of_host`]); with neither, nothing is signed. The content type the
 /// signature covers is the one the request is sent with, never a setting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SigV4Params {
     /// The AWS service name.
     pub service: String,
     /// The AWS region the settings name; `None` = the region the request's host names.
     pub region: Option<String>,
+    /// DNS labels after one of which a host names its region (`bedrock-runtime.<region>.…`); empty = none.
+    pub region_after: Vec<String>,
+    /// The region signed in when no other rule names one; `None` = none.
+    pub region_default: Option<String>,
 }
 
 /// The request facts a signature covers: the walked request's own. No `Debug`: `headers` can carry
@@ -126,6 +130,59 @@ pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
     let rest = rest.strip_suffix(".vpce").unwrap_or(rest);
     let label = rest.rsplit('.').next().unwrap_or(rest);
     is_region_code(label).then_some(label)
+}
+
+/// The DNS label right after the first host label equal to one of `labels`; `None` when no label
+/// matches, nothing follows it, or the label is no `[a-z0-9-]{1,63}` label. `authority` may carry a port.
+fn label_after<'a>(authority: &'a str, labels: &[String]) -> Option<&'a str> {
+    if authority.starts_with('[') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let mut parts = host.split('.');
+    parts.find(|p| labels.iter().any(|l| l == p))?;
+    let next = parts.next()?;
+    (next.len() <= 63 && crate::settings_style::scope_shaped(next)).then_some(next)
+}
+
+/// The region a signature is scoped to: the settings' own `region`; else, with `region_after` set,
+/// the label after the first host label equal to one of them; else (no `region_after`) the one the
+/// host names (`region_of_host`); else `region_default`, logged per signature; else the one the host
+/// names; else nothing (`NoRegion`).
+fn resolve_region<'a>(
+    env: &impl Env,
+    params: &'a SigV4Params,
+    host: &'a str,
+) -> Result<&'a str, SignError> {
+    if let Some(region) = params.region.as_deref() {
+        return Ok(region);
+    }
+    if params.region_after.is_empty() {
+        if let Some(region) = region_of_host(host) {
+            return Ok(region);
+        }
+    } else if let Some(region) = label_after(host, &params.region_after) {
+        return Ok(region);
+    }
+    if let Some(default) = params.region_default.as_deref() {
+        let hint = if params.region_after.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (use a host whose label after one of {} is the region)",
+                params.region_after.join(", ")
+            )
+        };
+        env.note(
+            level::WARN,
+            &format!(
+                "could not derive the signing region from the provider host '{host}'; signing with the default region '{default}'{hint}"
+            ),
+        );
+        return Ok(default);
+    }
+    region_of_host(host).ok_or(SignError::NoRegion)
 }
 
 /// Whether `value` may ride in a header line: no control character but a tab, and no DEL.
@@ -235,10 +292,7 @@ pub(crate) fn with_fields<T>(
     facts: &SignFacts<'_>,
     emit: impl FnOnce(&[(&'static str, &[u8])], &Hex64, &str) -> T,
 ) -> Result<T, SignError> {
-    let region = match params.region.as_deref() {
-        Some(region) => region,
-        None => region_of_host(facts.host).ok_or(SignError::NoRegion)?,
-    };
+    let region = resolve_region(env, params, facts.host)?;
     let service = params.service.as_str();
     let token = credential.session_token;
     let (amzdate, datestamp) = sigv4::amz_stamps(facts.timestamp_epoch);

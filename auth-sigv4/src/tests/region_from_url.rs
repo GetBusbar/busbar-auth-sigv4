@@ -285,7 +285,9 @@ fn region_after_without_a_default_is_todays_rule() {
     assert_eq!(scope_region(&reply), "us-west-2");
     let reply = sign_to(AFTER_ONLY, "https://svc.eu-west-3.amazonaws.com/p").expect("signs");
     assert_eq!(scope_region(&reply), "eu-west-3");
-    let e = sign_to(AFTER_ONLY, "https://gateway.example.com/p").expect_err("no region: refused");
+    let e = sign_to(AFTER_ONLY, "https://gateway.example.com/p")
+        .map(|_| ())
+        .expect_err("no region: refused");
     assert!(e.text().contains("settings.region"));
 }
 

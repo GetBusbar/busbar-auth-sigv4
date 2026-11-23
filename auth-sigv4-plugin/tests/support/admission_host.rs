@@ -43,21 +43,7 @@ fn fetch(base: &str, file: &str, out: &Path) {
     );
 }
 
-pub fn executable(work: &Path) -> PathBuf {
-    if let Some(path) = std::env::var_os("BUSBAR_TEST_HARNESS_BIN") {
-        let path = PathBuf::from(path);
-        assert!(
-            path.is_absolute() && path.is_file(),
-            "BUSBAR_TEST_HARNESS_BIN must name the existing absolute harness binary"
-        );
-        return path;
-    }
-
-    // Plugin CI supplies the production host and packer. Fetch the harness sibling from the same
-    // published build, checking SHA256SUMS just as CI's core_fetch does. Outside CI, supply the
-    // harness explicitly; absence is a failure, never a fallback to unsigned admission.
-    let api = std::env::var("CI_API_V4_URL")
-        .expect("set BUSBAR_TEST_HARNESS_BIN to core's published test-harness binary");
+fn revision() -> &'static str {
     let revision = include_str!("../../../.busbar-ref")
         .split_whitespace()
         .next()
@@ -72,16 +58,70 @@ pub fn executable(work: &Path) -> PathBuf {
         revision,
         "the harness and plugin SDK must use the same core build"
     );
+    revision
+}
+
+fn target_arch() -> &'static str {
+    match env!("BUSBAR_TEST_TARGET") {
+        "x86_64-unknown-linux-gnu" => "x86_64",
+        "aarch64-unknown-linux-gnu" => "aarch64",
+        target => panic!("no published Linux harness contract for {target}"),
+    }
+}
+
+fn verify_target(path: &Path) {
+    let mut header = [0_u8; 64];
+    std::fs::File::open(path)
+        .expect("read the harness ELF header")
+        .read_exact(&mut header)
+        .expect("the harness has a complete ELF64 header");
     assert_eq!(
-        env!("BUSBAR_TEST_TARGET"),
-        "x86_64-unknown-linux-gnu",
-        "CI publishes this harness target; other targets need an explicit harness binary"
+        &header[..7],
+        b"\x7fELF\x02\x01\x01",
+        "the published Linux harness is little-endian ELF64"
     );
+    assert!(
+        matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3),
+        "the harness is an executable ELF image"
+    );
+    let actual = match u16::from_le_bytes([header[18], header[19]]) {
+        62 => "x86_64",
+        183 => "aarch64",
+        machine => panic!("unsupported harness ELF machine {machine}"),
+    };
+    assert_eq!(
+        actual,
+        target_arch(),
+        "the harness bytes must match the plugin's compiled target"
+    );
+}
+
+pub fn executable(work: &Path) -> PathBuf {
+    if let Some(path) = std::env::var_os("BUSBAR_TEST_HARNESS_BIN") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_absolute() && path.is_file(),
+            "BUSBAR_TEST_HARNESS_BIN must name the existing absolute harness binary"
+        );
+        // Shared plugin CI verifies SHA256SUMS before exporting this path. Keep the SDK pin
+        // and actual ELF target checks here too, including for explicitly supplied local hosts.
+        if std::env::var_os("CI_API_V4_URL").is_some() {
+            revision();
+        }
+        verify_target(&path);
+        return path;
+    }
+
+    // An older CI policy can fetch the same-pin native artifact directly; it never falls back
+    // to another architecture or to the production host, which trusts no harness key.
+    let api = std::env::var("CI_API_V4_URL")
+        .expect("set BUSBAR_TEST_HARNESS_BIN to core's published test-harness binary");
+    let revision = revision();
     let base =
         format!("{api}/projects/GetBusbar%2Fbusbar/packages/generic/busbar-dev-build/{revision}");
     let sums = work.join("SHA256SUMS");
     fetch(&base, "SHA256SUMS", &sums);
-    let name = "busbar-testharness-x86_64";
+    let name = format!("busbar-testharness-{}", target_arch());
     let records = std::fs::read_to_string(sums).expect("read the core build's checksums");
     let mut records = records.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
@@ -93,8 +133,8 @@ pub fn executable(work: &Path) -> PathBuf {
         records.next().is_none(),
         "the build record names the harness once"
     );
-    let executable = work.join(name);
-    fetch(&base, name, &executable);
+    let executable = work.join(&name);
+    fetch(&base, &name, &executable);
     let mut file = std::fs::File::open(&executable).expect("read the fetched harness");
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 8192];
@@ -110,6 +150,7 @@ pub fn executable(work: &Path) -> PathBuf {
         expected,
         "the harness matches core's build record"
     );
+    verify_target(&executable);
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
         .expect("make the verified harness executable");
     executable

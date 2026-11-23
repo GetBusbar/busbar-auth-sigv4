@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `sigv4` style's settings: judge `{service, region?}` ([`params`]). Never touches the
+//! The `sigv4` and `sigv4-eventstream` styles share `{service, region?}` ([`params`]). Never touches the
 //! network, and never reads a credential: the credential is a secret handle the instance keeps,
 //! read through custody on each call (`instance`).
 //!
@@ -23,6 +23,8 @@ use crate::signing::SigV4Params;
 
 /// AWS Signature Version 4.
 pub const SIGV4: &str = "sigv4";
+/// Per-message signing for a provider or upstream member's held stream.
+pub(crate) const EVENTSTREAM: &str = "sigv4-eventstream";
 
 /// The settings object of a config: key to JSON value.
 pub(crate) type Bag = BTreeMap<String, Value>;

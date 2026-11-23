@@ -22,7 +22,7 @@ use smallvec::SmallVec;
 use crate::crypto::Env;
 use crate::inbound::{AUTHORIZATION, X_AMZ_CONTENT_SHA256, X_AMZ_DATE, X_AMZ_SECURITY_TOKEN};
 use crate::recipe::{self, Aws4Request};
-use crate::sigv4;
+use crate::sigv4::{self, Hex64};
 use crate::text::{Page, Wide};
 #[cfg(test)]
 use busbar_plugin_abi::secure::SecureVec;

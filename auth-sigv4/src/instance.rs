@@ -101,7 +101,7 @@ impl fmt::Debug for SigV4 {
 }
 
 /// Judge a config and build the instance it names. The same judgement serves `check` (`opening`
-/// false: a dry run, no report) and `open`; there is no I/O in it.
+/// false: a dry run) and `open`. Report a migration only on successful open.
 ///
 /// # Errors
 ///
@@ -125,12 +125,18 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
         ));
     }
     let mut bag = parsed.settings.unwrap_or_default();
-    let canonical = migrate::settle(env, &mut bag, parsed.credential, opening)
-        .transpose()
-        .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
+    let dropped_legacy = migrate::drop_legacy(&mut bag);
     let params = settings_style::params(&bag).map_err(|refusals| {
         Fail::refused_format(refused::R_CONFIG, format_args!("{}", Lines(&refusals)))
     })?;
+    let canonical = if dropped_legacy {
+        Some(
+            migrate::settle(env, &bag, parsed.credential, opening)
+                .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?,
+        )
+    } else {
+        None
+    };
     Ok(SigV4 {
         binding: Some(Binding {
             params,

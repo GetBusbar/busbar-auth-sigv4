@@ -1197,6 +1197,11 @@ fn an_expired_signature_rejects_before_lookup() {
         fake.reads.is_empty(),
         "expiry is known before custody lookup"
     );
+    assert_eq!(
+        judge(&Reference, &req, Issued::Looked(SECRET.as_bytes())),
+        Judgement::Reject,
+        "the second call still checks the date"
+    );
 }
 
 #[test]

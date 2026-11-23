@@ -80,11 +80,19 @@ fn sigv4_plugin_is_admitted_by_core() {
     let root_public = release_seal::seal(&packer, &archive, &work);
     // core reads the providers catalog beside the config; an empty one is a valid catalog.
     std::fs::write(work.join("providers.yaml"), "{}\n").unwrap();
+    // A native Store bootstrap dependency loads only when the operator's base `plugins.fetch` entry carries
+    // the exact SHA-256 of the admitted archive (a real operator pins the signed artifact it installed).
+    let archive_sha256 = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(
+            std::fs::read(&archive).expect("read the sealed archive"),
+        ))
+    };
     let config = work.join("config.yaml");
     std::fs::write(
         &config,
         format!(
-            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: false\n",
+            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: false\n  fetch:\n    - url: https://fixtures.example/busbar-auth-sigv4.tar.gz\n      sha256: \"{archive_sha256}\"\n",
             plugins_dir.display()
         ),
     )

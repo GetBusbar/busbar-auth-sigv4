@@ -24,6 +24,12 @@ def header(name, type, value)
   [name.bytesize].pack('C') + name + [type].pack('C') + value
 end
 
+def frame_input(time, region, service, previous, date_header, payload)
+  scope = "#{time.strftime('%Y%m%d')}/#{region}/#{service}/aws4_request"
+  ['AWS4-HMAC-SHA256-PAYLOAD', time.strftime('%Y%m%dT%H%M%SZ'), scope, previous,
+   digest(date_header), digest(payload)].join("\n")
+end
+
 # The inner event used in smithy-rs aws-sigv4/src/event_stream.rs::tests::string_to_sign.
 inner = message(header('some-header', 7, [5].pack('n') + 'value'), 'test payload')
 region = 'us-east-1'
@@ -44,11 +50,13 @@ frames = [[start, inner], [Time.utc(1973, 11, 29, 23, 59, 59), "\x00\xff".b],
           [Time.utc(1973, 11, 30), inner], [Time.utc(1973, 11, 30, 0, 0, 1), ''.b]].map do |time, payload|
   date_header = header(':date', 8, [time.to_i * 1000].pack('q>'))
   scope = "#{time.strftime('%Y%m%d')}/#{region}/#{service}/aws4_request"
-  input = ['AWS4-HMAC-SHA256-PAYLOAD', time.strftime('%Y%m%dT%H%M%SZ'), scope, prior,
-           digest(date_header), digest(payload)].join("\n")
+  input = frame_input(time, region, service, prior, date_header, payload)
   prior = signature(secret, scope, input)
   signed = header(':chunk-signature', 6, [32].pack('n') + [prior].pack('H*'))
   { now: time.to_i, last: payload.empty?, payload: payload.unpack1('H*'), signature: prior,
     wire: message(signed + date_header, payload).unpack1('H*') }
 end
-puts JSON.pretty_generate({ host: host, now: start.to_i, seed: seed, frames: frames })
+smithy_date = header(':date', 8, [start.to_i * 1000].pack('q>'))
+smithy_input = frame_input(start, region, service, digest('last message sts'), smithy_date, inner)
+puts JSON.pretty_generate({ smithy_string_to_sign: smithy_input, host: host, now: start.to_i,
+                            seed: seed, frames: frames })

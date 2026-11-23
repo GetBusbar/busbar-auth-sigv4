@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
-exec cargo run --locked -p busbar-auth-sigv4-plugin --example prepare_e2e
+
+bin=${BUSBAR_BIN:-}
+if [[ "$bin" != /* || ! -f "$bin" || ! -x "$bin" ]]; then
+    printf '%s\n' 'BUSBAR_BIN must be set to an absolute path to a regular executable file' >&2
+    exit 1
+fi

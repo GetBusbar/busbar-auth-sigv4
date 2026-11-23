@@ -155,8 +155,7 @@ struct Head<'a> {
     authority: &'a str,
     path: &'a str,
     query: Option<&'a str>,
-    /// Every `content-type` and `x-amz-*` line, in the order sent: the lines a signature covers,
-    /// borrowed from the head.
+    /// The text headers a signature can cover, borrowed from the head in request order.
     signed: SmallVec<[(&'a str, &'a str); 16]>,
     body_sha256: Option<[u8; 32]>,
     caller: Option<&'a [u8]>,
@@ -187,22 +186,29 @@ fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
 }
 
-/// The head `outbound` was called with, read in one pass: `O_METHOD`, `O_URL`, `PAIR*`,
+/// The head `outbound` was called with, read in request order: `O_METHOD`, `O_URL`, `PAIR*`,
 /// `O_BODY_SHA256?`, `O_CALLER_CRED*`; every other record (the facts, a scope, a grant) is not this
 /// style's.
-fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
+fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head<'a>, Fail> {
     let mut method = "";
     let mut url = "";
     let mut signed = SmallVec::new();
+    let mut replaces_token = false;
     let mut body_sha256 = None;
     let mut caller = None;
-    for next in Records::new(bytes) {
+    let mut records = Records::new(bytes);
+    while let Some(next) = records.next_rec() {
         let rec = next.map_err(Fail::from)?;
         match rec.tag {
             auth::tag::O_METHOD => method = rec.text().map_err(Fail::from)?,
             auth::tag::O_URL => url = rec.text().map_err(Fail::from)?,
             tag::PAIR => {
                 let (name, value) = rec.pair().map_err(Fail::from)?;
+                if name.eq_ignore_ascii_case(inbound::X_AMZ_DATE)
+                    || name.eq_ignore_ascii_case(inbound::X_AMZ_CONTENT_SHA256)
+                {
+                    continue;
+                }
                 let not_utf8 = if name.eq_ignore_ascii_case("content-type") {
                     CONTENT_TYPE_NOT_UTF8
                 } else if is_amz(name) {
@@ -210,10 +216,16 @@ fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
                 } else {
                     continue;
                 };
-                signed.push((
-                    name,
-                    std::str::from_utf8(value).map_err(|_| invalid(not_utf8))?,
-                ));
+                match std::str::from_utf8(value) {
+                    Ok(value) => signed.push((name, value)),
+                    Err(_)
+                        if name.eq_ignore_ascii_case(inbound::X_AMZ_SECURITY_TOKEN)
+                            && (replaces_token || has_replacement_token(records, caller, own)) =>
+                    {
+                        replaces_token = true;
+                    }
+                    Err(_) => return Err(invalid(not_utf8)),
+                }
             }
             auth::tag::O_BODY_SHA256 => {
                 body_sha256 = <[u8; 32]>::try_from(rec.body).ok();
@@ -257,6 +269,29 @@ fn caller_token<'a>(header: &str, value: &'a [u8]) -> &'a [u8] {
         }
     }
     value
+}
+
+/// Look ahead only for an unreadable security token. The last caller credential in the head, or
+/// the own credential if none was lent, must provide a usable replacement.
+fn has_replacement_token<'a>(
+    records: Records<'a>,
+    mut caller: Option<&'a [u8]>,
+    own: Option<&[u8]>,
+) -> bool {
+    for rec in records
+        .flatten()
+        .filter(|rec| rec.tag == auth::tag::O_CALLER_CRED)
+    {
+        let Ok((header, value)) = rec.pair() else {
+            return false;
+        };
+        caller = Some(caller_token(header, value));
+    }
+    caller
+        .or(own)
+        .and_then(|raw| std::str::from_utf8(raw).ok())
+        .and_then(|text| CredentialView::parse(text).ok())
+        .is_some_and(|credential| credential.session_token.is_some())
 }
 
 /// Whose credential a signature is made with.
@@ -482,7 +517,7 @@ impl Auth for SigV4 {
             }
         };
         req.with(|bytes| {
-            let head = parse_head(bytes)?;
+            let head = parse_head(bytes, own.as_deref())?;
             match (head.caller, &own) {
                 (Some(caller), _) => answer(h, h.now_s(), binding, &head, caller, Who::Caller),
                 (None, Some(secret)) => answer(h, h.now_s(), binding, &head, secret, Who::Own),

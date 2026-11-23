@@ -5,16 +5,17 @@
 //! passes before the request is admitted. The secret is read through a host store service, keeping
 //! the dummy-secret timing equivalence for an unknown AccessKeyId.
 //!
-//! Before asking for the credential, the verifier parses `Authorization`, checks the `x-amz-date`
-//! window and scope date, and requires readable values for all signed headers before comparing the
-//! body hash with the signed `x-amz-content-sha256` in constant time. [`recipe::verify`] then
-//! recomputes the signature with the host's crypto and the outbound signer's canonicalization.
+//! Before hashing the body or asking for the credential, the verifier parses `Authorization`,
+//! checks the `x-amz-date` window and scope date, requires readable values for all signed headers,
+//! and requires a signature of 64 lowercase hex digits. It compares the body hash with the signed
+//! `x-amz-content-sha256` in constant time. [`recipe::verify`] then recomputes the signature with
+//! the host's crypto and the outbound signer's canonicalization.
 //!
 //! The AccessKeyId is looked up through core's issued credentials (`ISSUED_WANTED`, [`Issued`]),
 //! which answer an empty secret, not live, for an id core does not hold, in the time they answer
-//! a known one. The full constant-time verification ALWAYS runs, over the
-//! plugin's own dummy for a secret that is not live, and only (signature verified AND live)
-//! admits: an unknown id, a disabled or revoked key and a bad signature reject alike.
+//! a known one. Requests that pass the prefilter get full constant-time verification, using the
+//! plugin's dummy secret for an unknown id or a disabled or revoked key. Admission requires both
+//! a verified signature and a live credential.
 //!
 //! Every failure is one answer ([`Judgement::Reject`]): the kernel maps it to its one opaque 401.
 //! The reason never reaches the client: [`judge`] names a coarse category in the plugin's OWN log
@@ -667,6 +668,15 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     let Ok(mut declared) = <[u8; 64]>::try_from(payload_hash.as_bytes()) else {
         return reject(env, "payload hash mismatch");
     };
+    // The verifier compares the signature to the lowercase output of `Hex64`.
+    if parsed.signature.len() != 64
+        || !parsed
+            .signature
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return reject(env, "unparseable SigV4 authorization");
+    }
     let Ok(digest) = env.sha256(body) else {
         return crypto_unavailable(env, None);
     };

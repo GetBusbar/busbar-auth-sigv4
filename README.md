@@ -88,12 +88,13 @@ decoded and re-encoded (uppercase hex), sorted by name then value.
   unsigned `x-amz-content-sha256` or `x-amz-date` logs a fixed description. Other structural and
   payload failures also log fixed descriptions such as `unparseable SigV4 authorization` or
   `payload hash mismatch`.
-- The `Authorization` must parse; `x-amz-content-sha256` and `x-amz-date` must be present and
-  signed; `host` must be signed (with no `host` line, as on HTTP/2, the request's authority is the
-  host). The verifier refuses `UNSIGNED-PAYLOAD` and checks that `x-amz-date` is within 5 minutes of
-  busbar's clock and matches the credential scope's date. Before hashing the body, it checks that
-  all signed headers are present. Before asking for the credential, it checks that the body's
-  SHA-256 equals the signed `x-amz-content-sha256`.
+- The `Authorization` must parse and its signature must be 64 lowercase hex digits.
+  `x-amz-content-sha256`, `x-amz-date` and `host` must be present and signed. When there is no
+  `host` line, as on HTTP/2, the request's authority supplies the host. The verifier refuses
+  `UNSIGNED-PAYLOAD` and checks that `x-amz-date` is within 5 minutes of busbar's clock and matches
+  the credential scope's date. Before hashing the body, it checks that all signed headers are
+  present. Before asking for the credential, it checks that the body's SHA-256 equals the signed
+  `x-amz-content-sha256`.
 - Repeated `Credential`, `SignedHeaders` or `Signature` parameters and impossible calendar dates
   are refused. SigV4 verdicts strip the caller's authorization and any session-token header.
 - Every occurrence of a signed header must be readable as visible ASCII or tabs; an unreadable

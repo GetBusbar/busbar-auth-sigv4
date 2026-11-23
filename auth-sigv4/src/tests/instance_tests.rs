@@ -228,7 +228,7 @@ fn fields(reply: &Reply) -> (Fields, Vec<(u32, u64)>) {
 
 fn run(r: &Request<'_>, raw: &str, who: Who) -> Result<Reply, Fail> {
     let encoded = bytes(r);
-    let head = parse_head(&encoded)?;
+    let head = parse_head(&encoded, Some(raw.as_bytes()))?;
     answer(&Reference, NOW, &binding(), &head, raw.as_bytes(), who)
 }
 
@@ -280,7 +280,7 @@ fn a_caller_credential_signs_the_same_way() {
     let mut r = request();
     r.caller = Some(("authorization", b"Bearer CALLERID:calleR/secret"));
     let encoded = bytes(&r);
-    let head = parse_head(&encoded).expect("parses");
+    let head = parse_head(&encoded, None).expect("parses");
     let lent = head.caller.expect("a caller credential");
     assert_eq!(lent, b"CALLERID:calleR/secret");
     let reply = answer(&Reference, NOW, &binding(), &head, lent, Who::Caller).expect("signs");
@@ -300,7 +300,7 @@ fn the_head_is_parsed_for_what_a_signature_covers() {
     ];
     r.url = "https://svc.example/p/q?b=2&a=1";
     let encoded = bytes(&r);
-    let head = parse_head(&encoded).expect("parses");
+    let head = parse_head(&encoded, None).expect("parses");
     assert_eq!(head.method, "POST");
     assert_eq!(head.authority, "svc.example");
     assert_eq!(head.path, "/p/q");
@@ -336,11 +336,50 @@ fn signing_uses_only_the_header_values_it_will_send() {
 }
 
 #[test]
+fn signing_keeps_forwarded_security_tokens_in_request_order() {
+    let raw = format!("AKID:{SECRET}");
+    let mut repeated = request();
+    repeated.headers.extend([
+        ("X-Amz-Security-Token", b"first".as_slice()),
+        ("x-amz-meta-a", b"kept".as_slice()),
+        ("x-amz-security-token", b"second".as_slice()),
+    ]);
+    let mut folded = request();
+    folded.headers.extend([
+        ("x-amz-meta-a", b"kept".as_slice()),
+        ("x-amz-security-token", b"first,second".as_slice()),
+    ]);
+
+    assert_eq!(
+        fields(&run(&repeated, &raw, Who::Own).expect("signs repeated tokens")),
+        fields(&run(&folded, &raw, Who::Own).expect("signs combined tokens"))
+    );
+}
+
+#[test]
+fn the_first_unreadable_retained_header_is_refused() {
+    let mut req = request();
+    req.headers.push(("x-amz-security-token", &[0xa3]));
+    req.headers.push(("content-type", &[0xff]));
+    let err = run(&req, &format!("AKID:{SECRET}"), Who::Own)
+        .map(|_| ())
+        .expect_err("unreadable token comes first");
+    assert_eq!(err.text(), AMZ_NOT_UTF8);
+
+    let raw = format!("Bearer AKID:{SECRET}:temporary");
+    req.caller = Some(("authorization", raw.as_bytes()));
+    let err = parse_head(&bytes(&req), None)
+        .map(|_| ())
+        .expect_err("the caller credential replaces the token");
+    assert_eq!(err.text(), CONTENT_TYPE_NOT_UTF8);
+}
+
+#[test]
 fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
     let mut r = request();
     r.method = "";
     assert_eq!(
-        parse_head(&bytes(&r))
+        parse_head(&bytes(&r), None)
             .map(|_| ())
             .expect_err("refused")
             .text(),
@@ -349,7 +388,7 @@ fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
     let mut r = request();
     r.url = "/just/a/path";
     assert_eq!(
-        parse_head(&bytes(&r))
+        parse_head(&bytes(&r), None)
             .map(|_| ())
             .expect_err("refused")
             .text(),
@@ -359,7 +398,7 @@ fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
     r.headers.push(("content-type", &[0xff]));
     r.headers.remove(0);
     assert_eq!(
-        parse_head(&bytes(&r))
+        parse_head(&bytes(&r), None)
             .map(|_| ())
             .expect_err("refused")
             .text(),
@@ -368,7 +407,7 @@ fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
     let mut r = request();
     r.headers.push(("x-amz-meta-a", &[0xff]));
     assert_eq!(
-        parse_head(&bytes(&r))
+        parse_head(&bytes(&r), None)
             .map(|_| ())
             .expect_err("refused")
             .text(),
@@ -415,7 +454,7 @@ fn a_credential_that_cannot_sign_refuses_the_call() {
     let mut bad = binding();
     bad.params.service = "svc\u{7f}".into();
     let encoded = bytes(&r);
-    let head = parse_head(&encoded).expect("parses");
+    let head = parse_head(&encoded, None).expect("parses");
     let e = answer(
         &Reference,
         NOW,
@@ -435,7 +474,7 @@ fn request_method_and_caller_credential_are_borrowed() {
     let mut r = request();
     r.caller = Some(("authorization", b"Bearer CALLERID:secret"));
     let encoded = bytes(&r);
-    let head = parse_head(&encoded).expect("parses");
+    let head = parse_head(&encoded, None).expect("parses");
     let source = Records::new(&encoded)
         .map(|record| record.expect("record"))
         .find(|record| record.tag == auth::tag::O_METHOD)

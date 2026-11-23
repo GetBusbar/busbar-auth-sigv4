@@ -4,7 +4,7 @@
 //! # busbar-auth-sigv4 — AWS SigV4, outbound and inbound, one auth-kind plugin
 //!
 //! AWS Signature Version 4 is its own mechanism — a per-request signature over the request, not a
-//! credential carried verbatim — and lives in its own plugin, loaded when some outbound auth binding names the style `sigv4`
+//! credential carried verbatim — and lives in its own plugin, loaded when some outbound auth binding names `sigv4` or `sigv4-eventstream`
 //! or an inbound chain names this plugin. It is an `auth` plugin on the MIN-3 interface (IF §8.3): the SDK's `Auth` kind
 //! trait, `Open`, and one `plugin!` line.
 //!
@@ -20,6 +20,9 @@
 //!   no derived key and no cache (round 23). A credential that cannot sign, a request the head
 //!   makes unsignable and a signature no header may carry each REFUSE the call with the reason:
 //!   the request is never sent unsigned.
+//! * **Held stream** (`sigv4-eventstream`): the opening signature seeds the chain. Each
+//!   `frame` reads the binding's credential and signs the inner event, or an empty terminator
+//!   at orderly close, using the date from the kernel's frame clock.
 //! * **Inbound** (`verify`): the SigV4 check of a client's request, moved from the kernel. A
 //!   request with no `authorization` line, or one that does not open with `AWS4-HMAC-SHA256`, is
 //!   `NOT_MINE`. A well-formed one makes the plugin answer `ISSUED_WANTED` with the AccessKeyId;

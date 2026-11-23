@@ -17,12 +17,16 @@ First-party signed kind:auth plugin cdylib: the sigv4 auth, packaged as a droppa
   the binding is signed with SigV4
   (`Authorization`, `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` for a
   temporary credential), with the operator's own credential or, in passthrough, the caller's;
+- **outbound event stream** (`style: sigv4-eventstream`) signs the opening request and each
+  message on a held stream. Use it on a provider or upstream member with its own credential.
+  The plane must supply encoded inner events. The shipped 1.6.0 planes do not produce them.
 - **inbound**: a client request carrying an `AWS4-HMAC-SHA256` `Authorization` is verified against
   the busbar-issued `sigv4` credential its AccessKeyId names.
 
 ## Config
 
-Configured under the `sigv4` module name. One instance is one outbound binding, `{style: sigv4, credential: {...secret reference...}, settings: {...}}`, or, with no `style`, an inbound verifier (`{}`). The style settings:
+Configured under the `sigv4` module name. Both outbound styles take the following settings.
+An empty config (`{}`) opens an inbound verifier.
 
 | key | required | meaning |
 |---|---|---|
@@ -60,7 +64,7 @@ runtime fallback; it does not imply that 1.5.5 exposed this plugin setting.
 access key id or secret, an empty session token, or an access key id or session token no header
 value may carry, refuses the call (one `credential: ...` line per finding, never the credential's bytes). The
 credential is read through custody on every call, so a rotation applies at once and the plugin holds
-no secret and derives no key it keeps. No credential at all is a passthrough-only binding: it signs
+no secret and derives no key it keeps. A `sigv4` binding without a credential is passthrough-only: it signs
 only with a caller's credential, and a request asked to sign with the operator's own fails (it is
 never sent unsigned).
 
@@ -73,6 +77,17 @@ the path normalized (`//` collapsed, `.` and `..` resolved) and encoded twice, e
 names `s3`, `s3-outposts`, `s3-object-lambda` and `s3express` (exactly these, as the AWS SDKs sign
 them), whose path is encoded once and never normalized. The canonical query is each name and value
 decoded and re-encoded (uppercase hex), sorted by name then value.
+
+### Signing a held stream
+
+`sigv4-eventstream` sets `x-amz-content-sha256` to `STREAMING-AWS4-HMAC-SHA256-EVENTS`
+and uses the same marker in the canonical request. The opening signature seeds the chain.
+For each message, the signer reads the binding's current credential and derives the signing
+key for that frame's UTC date and the opening request's region and service.
+
+The payload is the inner event exactly as supplied. The outer event carries the binary
+`:chunk-signature` and `:date` headers and both CRC32 checksums. An orderly close emits a
+signed, empty event. An empty data message is refused because those wire bytes signify the end.
 
 ## Inbound verification
 

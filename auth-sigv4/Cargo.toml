@@ -25,6 +25,7 @@ busbar-plugin-abi = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 smallvec = { workspace = true }
+crc32fast = { workspace = true }
 
 [dev-dependencies]
 # Dev-only: the schema test validates the embedded schema against representative documents, and the

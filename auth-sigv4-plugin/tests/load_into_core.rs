@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Plugin-SIDE admission test for the SigV4 plugin: core's published `busbar` (`BUSBAR_BIN`) is
-//! pointed at a plugins directory holding only this plugin's real `busbar-plugin-pack` archive and a
+//! Plugin-SIDE admission test for the SigV4 plugin: core's published test-harness build is
+//! pointed at a plugins directory holding only this plugin's release-sealed `busbar-plugin-pack` archive and a
 //! minimal configuration, and `busbar --list-plugins` must admit it: ready, `kind: auth`, with the
 //! name and alias this plugin states.
 //!
@@ -14,9 +14,10 @@
 
 use std::process::Command;
 
-#[path = "support/subject.rs"]
-mod subject;
-use subject::busbar_exe;
+#[path = "support/admission_host.rs"]
+mod admission_host;
+#[path = "support/release_seal.rs"]
+mod release_seal;
 
 /// Core's published `busbar-plugin-pack` (`BUSBAR_PLUGIN_PACK_BIN`), exported by plugin CI. Unset is a
 /// FAILURE, never a skip.
@@ -34,7 +35,6 @@ fn pack_exe() -> std::path::PathBuf {
 /// THE plugin-side proof: core's own `--list-plugins` admits the real archive of this plugin.
 #[test]
 fn sigv4_plugin_is_admitted_by_core() {
-    let exe = busbar_exe();
     let lib = std::path::PathBuf::from(
         std::env::var_os("BUSBAR_PLUGIN_CDYLIB")
             .expect("BUSBAR_PLUGIN_CDYLIB names this plugin's built cdylib (plugin CI exports it)"),
@@ -48,9 +48,12 @@ fn sigv4_plugin_is_admitted_by_core() {
             .as_nanos()
     ));
     std::fs::create_dir(&work).expect("exclusively create the fixture directory");
+    let exe = admission_host::executable(&work);
     let plugins_dir = work.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    let status = Command::new(pack_exe())
+    let packer = pack_exe();
+    let archive = plugins_dir.join("busbar-auth-sigv4.tar.gz");
+    let status = Command::new(&packer)
         .args(["pack", "--lib"])
         .arg(&lib)
         .args([
@@ -68,12 +71,13 @@ fn sigv4_plugin_is_admitted_by_core() {
             "sigv4 plugin-side admission test",
             "--out",
         ])
-        .arg(plugins_dir.join("busbar-auth-sigv4.tar.gz"))
+        .arg(&archive)
         .arg("--allow-unsigned")
         .env_remove("BUSBAR_SIGN_KEY")
         .status()
         .expect("run busbar-plugin-pack");
     assert!(status.success(), "packing the plugin must succeed");
+    let root_public = release_seal::seal(&packer, &archive, &work);
     // core reads the providers catalog beside the config; an empty one is a valid catalog.
     std::fs::write(work.join("providers.yaml"), "{}\n").unwrap();
     let config = work.join("config.yaml");
@@ -90,6 +94,7 @@ fn sigv4_plugin_is_admitted_by_core() {
         .arg("--list-plugins")
         .env("BUSBAR_CONFIG", &config)
         .env("BUSBAR_STATE_FILE", "")
+        .env("BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY", root_public)
         .output()
         .expect("run busbar --list-plugins");
     let said = format!(

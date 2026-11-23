@@ -96,7 +96,7 @@ pub(crate) const NO_REGION: &str = "sigv4: the request's host names no AWS regio
 
 /// Whether `label` has the shape of an AWS region code: three or more `-`-joined parts, each
 /// lowercase letters but the last, which is digits (`us-east-1`, `us-gov-west-1`, `cn-north-1`).
-fn is_region_code(label: &str) -> bool {
+pub(crate) fn is_region_code(label: &str) -> bool {
     let mut parts = label.rsplit('-');
     let number = parts.next().unwrap_or("");
     let mut words = 0_usize;
@@ -233,7 +233,7 @@ pub(crate) fn with_fields<T>(
     params: &SigV4Params,
     credential: CredentialView<'_>,
     facts: &SignFacts<'_>,
-    emit: impl FnOnce(&[(&'static str, &[u8])]) -> T,
+    emit: impl FnOnce(&[(&'static str, &[u8])], &Hex64, &str) -> T,
 ) -> Result<T, SignError> {
     let region = match params.region.as_deref() {
         Some(region) => region,
@@ -300,7 +300,7 @@ pub(crate) fn with_fields<T>(
     } else {
         3
     };
-    Ok(emit(&fields[..count]))
+    Ok(emit(&fields[..count], &signature, region))
 }
 
 #[cfg(test)]
@@ -315,7 +315,7 @@ pub(crate) fn sign(
     credential: CredentialView<'_>,
     facts: &SignFacts<'_>,
 ) -> Result<Vec<Field>, SignError> {
-    with_fields(env, params, credential, facts, |fields| {
+    with_fields(env, params, credential, facts, |fields, _, _| {
         fields
             .iter()
             .map(|(name, value)| (*name, SecureVec::from(*value)))

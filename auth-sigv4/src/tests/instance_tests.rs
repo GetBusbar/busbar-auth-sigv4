@@ -116,9 +116,25 @@ fn the_issued_shape_is_the_1_5_5_marks() {
 /// The `D_STYLE_FLAGS` body: `STYLE_PER_REQUEST`, then the style word.
 #[test]
 fn the_style_flags_say_per_request() {
-    let body = body_of(|out| out.put_parts(auth::tag::D_STYLE_FLAGS, &style_parts()));
+    let body = body_of(|out| {
+        out.put_parts(
+            auth::tag::D_STYLE_FLAGS,
+            &style_parts(settings_style::SIGV4),
+        )
+    });
     assert_eq!(body[..8], auth::STYLE_PER_REQUEST.to_le_bytes());
     assert_eq!(&body[8..], b"sigv4");
+    let body = body_of(|out| {
+        out.put_parts(
+            auth::tag::D_STYLE_FLAGS,
+            &style_parts(settings_style::EVENTSTREAM),
+        )
+    });
+    assert_eq!(
+        body[..8],
+        (auth::STYLE_PER_REQUEST | auth::STYLE_FRAME).to_le_bytes()
+    );
+    assert_eq!(&body[8..], b"sigv4-eventstream");
 }
 
 #[test]
@@ -195,6 +211,7 @@ fn bytes(r: &Request<'_>) -> Vec<u8> {
 
 fn binding() -> Binding {
     Binding {
+        eventstream: false,
         params: SigV4Params {
             service: "svc".into(),
             region: Some("us-east-1".into()),

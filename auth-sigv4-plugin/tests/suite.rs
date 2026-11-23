@@ -136,8 +136,14 @@ fn case<'a>(signed: &'a Signed, pairs: &'a [Pair<'a>], expect: Expect<'a>) -> Au
 fn needs() -> FakeNeeds {
     let mut needs = FakeNeeds::new();
     needs.issued("sigv4", AKID, SECRET.as_bytes());
+    needs.secret("/credential", format!("AKIDEXAMPLE:{SECRET}").as_bytes());
     needs
 }
+
+// The pinned SDK exercises each advertised frame style on the same instance as
+// the verify cases. Its synthetic upstream is suite.invalid, so give it a region.
+const STREAM_BINDING: &[u8] =
+    br#"{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}"#;
 
 /// What one `verify` call answers, which is what the SDK's auth suite observes (it reports the
 /// raw answer and makes no lookup: core's lookup and the second call are the kernel's to test). A
@@ -184,7 +190,7 @@ fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_
         case(&tampered, &tampered_pairs, Expect::Rejected(BAD_CREDENTIAL)),
         case(&unsigned, &unsigned_pairs, Expect::Rejected(BAD_CREDENTIAL)),
     ];
-    suites::auth(&PLUGIN, b"{}", needs(), &cases);
+    suites::auth(&PLUGIN, STREAM_BINDING, needs(), &cases);
 }
 
 /// A credential that is not SigV4 is not this plugin's: a Bearer, another scheme and no
@@ -209,20 +215,18 @@ fn another_scheme_is_not_mine() {
         case(&basic, &basic_pairs, Expect::NotMine),
         case(&none, &none_pairs, Expect::NotMine),
     ];
-    suites::auth(&PLUGIN, b"{}", needs(), &cases);
+    suites::auth(&PLUGIN, STREAM_BINDING, needs(), &cases);
 }
 
 /// An outbound binding opens through the same suite: describe, open and close over its config,
 /// with the credential a secret position custody resolves.
 #[test]
 fn an_outbound_binding_opens() {
-    let mut needs = FakeNeeds::new();
-    needs.secret("/credential", format!("AKIDEXAMPLE:{SECRET}").as_bytes());
-    suites::auth(
+    suites::migrate(
         &PLUGIN,
         br#"{"style":"sigv4","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}"#,
-        needs,
-        &[],
+        needs(),
+        MigrateExpect::Settled { config: None, core_cfg: &[] },
     );
 }
 

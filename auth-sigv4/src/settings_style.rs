@@ -23,6 +23,8 @@ use crate::signing::SigV4Params;
 
 /// AWS Signature Version 4.
 pub const SIGV4: &str = "sigv4";
+/// Per-message signing for a provider or upstream member's held stream.
+pub(crate) const EVENTSTREAM: &str = "sigv4-eventstream";
 
 /// The settings object of a config: key to JSON value.
 pub(crate) type Bag = BTreeMap<String, Value>;

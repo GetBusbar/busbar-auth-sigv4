@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::crypto::Env;
 use crate::instance::SecretRef;
-use crate::settings_style::{Bag, SIGV4};
+use crate::settings_style::Bag;
 
 /// The 1.5.5 settings keys the current style does not hold.
 const LEGACY_KEYS: [&str; 1] = ["region_unread"];
@@ -60,6 +60,7 @@ struct Canonical<'a> {
 /// The serializer's error, when the converted bag cannot be written.
 pub(crate) fn settle(
     env: &impl Env,
+    style: &str,
     settings: &mut Bag,
     credential: Option<SecretRef>,
     report: bool,
@@ -68,7 +69,7 @@ pub(crate) fn settle(
         return None;
     }
     let canonical = Canonical {
-        style: SIGV4,
+        style,
         credential,
         settings,
     };

@@ -5,8 +5,8 @@
   "type": "object",
   "properties": {
     "style": {
-      "description": "The outbound style this instance presents.",
-      "enum": ["sigv4"]
+      "description": "sigv4 signs a request. sigv4-eventstream signs the head and each message on a provider or upstream member's held stream using its own credential.",
+      "enum": ["sigv4", "sigv4-eventstream"]
     },
     "credential": {
       "description": "The operator's credential, ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN], as a secret position.",

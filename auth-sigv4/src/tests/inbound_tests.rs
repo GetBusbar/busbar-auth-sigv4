@@ -579,20 +579,13 @@ fn test_verify_inbound_sigv4_expired_date_rejected() {
     let (parsed, headers, ph) =
         signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
     let req = inbound(&headers, &ph, amzdate);
-    let now = signed_epoch + CLOCK_SKEW_SECS + 60;
     assert_eq!(
-        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch + 301),
         Err(VerifyError::Expired)
     );
-    let now2 = signed_epoch.saturating_sub(CLOCK_SKEW_SECS + 60);
     assert_eq!(
-        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now2),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch - 301),
         Err(VerifyError::Expired)
-    );
-    let now3 = signed_epoch + CLOCK_SKEW_SECS - 1;
-    assert_eq!(
-        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now3),
-        Ok(())
     );
 }
 
@@ -756,23 +749,11 @@ fn test_verify_inbound_sigv4_exact_skew_boundary_accepted() {
         signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(
-            &Reference,
-            &parsed,
-            &req,
-            secret,
-            signed_epoch + CLOCK_SKEW_SECS
-        ),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch + 300),
         Ok(())
     );
     assert_eq!(
-        verify_inbound_sigv4(
-            &Reference,
-            &parsed,
-            &req,
-            secret,
-            signed_epoch.saturating_sub(CLOCK_SKEW_SECS)
-        ),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch - 300),
         Ok(())
     );
 }

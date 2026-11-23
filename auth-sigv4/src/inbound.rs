@@ -19,7 +19,7 @@
 //! Every failure is one answer ([`Judgement::Reject`]): the kernel maps it to its one opaque 401.
 //! The reason never reaches the client: [`judge`] names a coarse category in the plugin's OWN log
 //! (an end-user decline at `info`, a host failure at `warn`). Header-list and date validation
-//! failures and credential-check failures include the escaped, capped AccessKeyId. An unknown
+//! failures and credential-check failures include the quoted, escaped, capped AccessKeyId. An unknown
 //! AccessKeyId and a bad signature share the same reason. No secret, signature, token or body
 //! is logged.
 
@@ -549,8 +549,8 @@ impl fmt::Display for ShownId<'_> {
     }
 }
 
-/// One log line of this plugin's own: `what`, its reason and, when the client named one, the
-/// escaped, capped AccessKeyId. Never a signature, a secret, a token or a body.
+/// One log line of this plugin's own: `what`, its reason and, when provided, the quoted, escaped,
+/// capped AccessKeyId. Never a signature, a secret, a token or a body.
 fn logged(env: &impl Env, at: u32, what: &str, reason: &str, access_key_id: Option<&str>) {
     let mut line = Wide::new();
     let _ = write!(
@@ -558,7 +558,7 @@ fn logged(env: &impl Env, at: u32, what: &str, reason: &str, access_key_id: Opti
         "sigv4 inbound request rejected: {what} (reason={reason}"
     );
     if let Some(id) = access_key_id {
-        let _ = write!(line, " access_key_id={}", ShownId(id));
+        let _ = write!(line, " access_key_id=\"{}\"", ShownId(id));
     }
     line.push(')');
     env.note(at, line.as_str());
@@ -653,17 +653,15 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         return reject_with_id(env, error, parsed.access_key_id);
     }
 
+    let Ok(mut declared) = <[u8; 64]>::try_from(payload_hash.as_bytes()) else {
+        return reject(env, "payload hash mismatch");
+    };
     let Ok(digest) = env.sha256(body) else {
-        return crypto_unavailable(env, parsed.access_key_id);
+        return crypto_unavailable(env, None);
     };
     let actual = Hex64::of(&digest);
-    let mut declared = [0_u8; 64];
-    let declared_len_ok = payload_hash.len() == declared.len();
-    if declared_len_ok {
-        declared.copy_from_slice(payload_hash.as_bytes());
-        declared.make_ascii_lowercase();
-    }
-    if !(declared_len_ok && ct_eq(actual.as_str().as_bytes(), &declared)) {
+    declared.make_ascii_lowercase();
+    if !ct_eq(actual.as_str().as_bytes(), &declared) {
         return reject(env, "payload hash mismatch");
     }
 
@@ -708,7 +706,7 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     if std::hint::black_box(u8::from(verified) & u8::from(live) & u8::from(utf8)) == 1 {
         Judgement::Identity(parsed.access_key_id)
     } else if checked == Err(VerifyError::Crypto) {
-        crypto_unavailable(env, parsed.access_key_id)
+        crypto_unavailable(env, Some(parsed.access_key_id))
     } else if !utf8 {
         logged(
             env,
@@ -737,13 +735,13 @@ fn reject_with_id(env: &impl Env, error: VerifyError, access_key_id: &str) -> Ju
 }
 
 /// A REJECT because the host's crypto answered no verdict: the host's failure, logged at `warn`.
-fn crypto_unavailable(env: &impl Env, access_key_id: &str) -> Judgement<'static> {
+fn crypto_unavailable(env: &impl Env, access_key_id: Option<&str>) -> Judgement<'static> {
     logged(
         env,
         level::WARN,
         "the host's crypto did not answer",
         "crypto",
-        Some(access_key_id),
+        access_key_id,
     );
     Judgement::Reject
 }

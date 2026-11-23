@@ -1289,6 +1289,26 @@ fn a_tampered_body_rejects_before_any_read() {
 }
 
 #[test]
+fn a_tampered_body_rejects_with_a_supplied_credential() {
+    let signed_body = br#"{"max_tokens":16}"#;
+    let s = sign(SECRET, AKID, None, signed_body, None);
+    let req = request_from_lines(&s.lines, None, Some(signed_body), b"");
+    assert_eq!(
+        judge(&Reference, &req, Issued::Looked(SECRET.as_bytes())),
+        Judgement::Identity(AKID)
+    );
+
+    let tampered = Request {
+        body: Some(br#"{"max_tokens":999999}"#),
+        ..req
+    };
+    assert_eq!(
+        judge(&Reference, &tampered, Issued::Looked(SECRET.as_bytes())),
+        Judgement::Reject
+    );
+}
+
+#[test]
 fn unsigned_payload_is_refused() {
     let body = b"some-body";
     // Any case of the sentinel. The refusal and its audited reason are pinned: the later

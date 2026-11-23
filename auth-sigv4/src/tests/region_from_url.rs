@@ -153,6 +153,12 @@ fn no_region_anywhere_refuses_the_call() {
         "https://svc.amazonaws.com/p",
         "https://svc.us-west-2.amazonaws.example/p",
         "https://notaregion.amazonaws.com/p",
+        "https://us-west-2.amazonaws.com/p",
+        "https://cn-north-1.amazonaws.com.cn/p",
+        "https://bucket..us-west-2.amazonaws.com/p",
+        "https://us-west-2.vpce.amazonaws.com/p",
+        "https://svc.us-west-2.vpce.amazonaws.com/p",
+        "https://.svc.us-west-2.vpce.amazonaws.com/p",
         "https://[2001:db8::1]:8443/p",
     ] {
         let e = sign_to(NO_REGION, url)

@@ -5,23 +5,32 @@ mod admission_host;
 
 #[test]
 fn harness_architecture_is_checked() {
+    let wrong_machine = match env!("BUSBAR_TEST_TARGET") {
+        "x86_64-unknown-linux-gnu" => 183,
+        "aarch64-unknown-linux-gnu" => 62,
+        // The harness is published only for these two targets.
+        _ => return,
+    };
     if let Some(work) = std::env::var_os("ADMISSION_TARGET_PROBE") {
         let work = std::path::PathBuf::from(work);
-        assert!(
-            std::panic::catch_unwind(|| admission_host::executable(&work)).is_err(),
-            "a wrong-architecture harness must be refused before execution"
-        );
+        let panic = std::panic::catch_unwind(|| admission_host::executable(&work))
+            .expect_err("a wrong-architecture harness must be refused before execution");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        if !message.is_some_and(|message| {
+            message.contains("the harness bytes must match the plugin's compiled target")
+        }) {
+            std::panic::resume_unwind(panic);
+        }
     } else {
         let work = std::env::temp_dir().join(format!("admission-target-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();
         let mut header = [0_u8; 64];
         header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         header[16] = 3;
-        header[18] = if env!("BUSBAR_TEST_TARGET").starts_with("aarch64-") {
-            62
-        } else {
-            183
-        };
+        header[18] = wrong_machine;
         let binary = work.join("wrong-target");
         std::fs::write(&binary, header).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())

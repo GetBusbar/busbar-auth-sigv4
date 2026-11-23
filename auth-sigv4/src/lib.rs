@@ -29,7 +29,7 @@
 //!   signature over a LIVE credential admits: an `ID_SUBJECT` of the AccessKeyId, `F_CACHE_S` 0
 //!   (never cached), no replay claim. Every failure is `BAD_CREDENTIAL`; the plugin's own log names
 //!   the reason, never the signature, the secret or a token. The `authorization` and
-//!   `x-amz-security-token` lines are declared `D_CRED_HEADER` and `D_CARRIER`, so core strips them upstream
+//!   `x-amz-security-token` lines are declared `D_CARRIER`, so core strips them upstream
 //!   whatever the verdict. The credential core issues has the AWS long-term key shape
 //!   (`D_ISSUED_SHAPE`: `AKIA` then 16 of `[A-Z0-9]`, 20 in all, and a 40-character secret over
 //!   the base64 alphabet).

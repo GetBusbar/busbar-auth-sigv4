@@ -44,7 +44,7 @@ fn head_bytes(url: &str) -> Vec<u8> {
 fn sign_to(config: &str, url: &str) -> Result<Reply, Fail> {
     let binding = binding_of(config);
     let encoded = head_bytes(url);
-    let head = parse_head(&encoded)?;
+    let head = parse_head(&encoded, None)?;
     answer(
         &Reference,
         NOW,

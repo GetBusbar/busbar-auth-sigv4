@@ -184,7 +184,10 @@ fn split_url(url: &str) -> Option<(&str, &str, Option<&str>)> {
 
 /// Whether `name` is an `x-amz-*` line.
 fn is_amz(name: &str) -> bool {
-    name.len() > 6 && name.as_bytes()[..6].eq_ignore_ascii_case(b"x-amz-")
+    const PREFIX: &[u8] = b"x-amz-";
+    name.as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
 }
 
 /// A refusal of a request the head makes unsignable.

@@ -140,8 +140,8 @@ The SDK suites exercise the linked plugin on the safe test host. The admission t
 built library, signs it with a fixture key, and checks that the core harness admits it. No live
 backend is needed.
 
-The separate `testing/native/prepare.sh` helper uses `BUSBAR_BIN` to locate the pinned core's
-ordinary `busbar` executable by absolute path.
+On Unix, `testing/native/prepare.sh` checks that `BUSBAR_BIN` is an absolute path to an existing
+regular file that the current user can execute. Set it to the pinned core's `busbar` executable.
 
 ## License
 

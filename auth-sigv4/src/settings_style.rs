@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `sigv4` and `sigv4-eventstream` styles share `{service, region?}` ([`params`]). Never touches the
+//! The `sigv4` and `sigv4-eventstream` styles share `{service, region?, region_after?, region_default?}` ([`params`]). Never touches the
 //! network, and never reads a credential: the credential is a secret handle the instance keeps,
 //! read through custody on each call (`instance`).
 //!
@@ -63,10 +63,15 @@ const REQUIRED: &str = "required for sigv4 signing";
 /// then names it).
 const REGION_BLANK: &str = "must not be blank (leave it out to sign in the region the host names)";
 
+/// Why a blank `region_default` is refused: set with a value, or left out.
+const DEFAULT_BLANK: &str = "must not be blank (leave it out to have no default region)";
+/// Why a `region_after` is refused.
+const AFTER_SHAPE: &str = "not a list of DNS labels (each 1 to 63 of a-z, 0-9 and -)";
+
 /// Whether `s` (already trimmed) has the shape of an AWS service name or region: 1 to 64 of
 /// `[a-z0-9-]`. Both ride verbatim in the credential scope the signature and the `Authorization`
 /// value carry.
-fn scope_shaped(s: &str) -> bool {
+pub(crate) fn scope_shaped(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -80,6 +85,7 @@ pub(crate) fn scope_findings(m: &Bag) -> Vec<Refusal> {
     for (key, shape, blank) in [
         ("service", SERVICE_SHAPE, REQUIRED),
         ("region", REGION_SHAPE, REGION_BLANK),
+        ("region_default", REGION_SHAPE, DEFAULT_BLANK),
     ] {
         match text(m, key) {
             Err(r) => findings.push(r),
@@ -91,6 +97,28 @@ pub(crate) fn scope_findings(m: &Bag) -> Vec<Refusal> {
         }
     }
     findings
+}
+
+/// The `region_after` labels, each trimmed: absent, null or empty = none; a non-list, or a label of
+/// another shape, is the one refusal.
+fn region_after(m: &Bag) -> Result<Vec<String>, Refusal> {
+    let bad = Refusal::Setting {
+        key: "region_after",
+        reason: AFTER_SHAPE,
+    };
+    let Some(v) = m.get("region_after").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let list = v.as_array().ok_or_else(|| bad.clone())?;
+    let mut labels = Vec::new();
+    for item in list.iter() {
+        let label = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| s.len() <= 63 && scope_shaped(s));
+        labels.push(label.ok_or_else(|| bad.clone())?.to_string());
+    }
+    Ok(labels)
 }
 
 /// Whether `m` holds `key` as a JSON string (blank or not).
@@ -115,7 +143,7 @@ fn text(m: &Bag, key: &'static str) -> Result<Option<String>, Refusal> {
 }
 
 /// The style settings this plugin reads.
-const KNOWN_KEYS: [&str; 2] = ["service", "region"];
+const KNOWN_KEYS: [&str; 4] = ["service", "region", "region_after", "region_default"];
 
 /// One refusal per key the settings name that this plugin does not read.
 pub(crate) fn unknown_keys(m: &Bag) -> Vec<Refusal> {
@@ -151,6 +179,11 @@ pub(crate) fn params(m: &Bag) -> Result<SigV4Params, Vec<Refusal>> {
     }
     let service = service.ok().flatten().unwrap_or_default();
     let region = text(m, "region").ok().flatten();
+    let region_default = text(m, "region_default").ok().flatten();
+    let region_after = region_after(m);
+    if let Err(r) = &region_after {
+        findings.push(r.clone());
+    }
     findings.extend(scope_findings(m));
     if !findings.is_empty() {
         return Err(findings);
@@ -158,6 +191,8 @@ pub(crate) fn params(m: &Bag) -> Result<SigV4Params, Vec<Refusal>> {
     Ok(SigV4Params {
         service: service.trim().to_string(),
         region: region.map(|region| region.trim().to_string()),
+        region_after: region_after.unwrap_or_default(),
+        region_default: region_default.map(|d| d.trim().to_string()),
     })
 }
 

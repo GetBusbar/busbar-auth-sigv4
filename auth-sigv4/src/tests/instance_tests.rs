@@ -215,6 +215,7 @@ fn binding() -> Binding {
         params: SigV4Params {
             service: "svc".into(),
             region: Some("us-east-1".into()),
+            ..SigV4Params::default()
         },
         secret: Some(SecretHandle(1)),
     }
@@ -596,6 +597,7 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
     let params = SigV4Params {
         service: "testservice".into(),
         region: Some("us-east-1".into()),
+        ..SigV4Params::default()
     };
     let smithy_prior = hex::encode(sha256(b"last message sts"));
     let mut prior = smithy_prior.clone();

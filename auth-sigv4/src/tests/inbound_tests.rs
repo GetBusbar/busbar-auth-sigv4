@@ -262,6 +262,12 @@ fn sigv4_claims_the_whole_scheme_before_decoding_its_parameters() {
             &b"aWs4-hMaC-sHa256 Credential=bad\xff"[..],
             Judgement::Reject,
         ),
+        // The whole token alone, or a tab after it, is claimed (and here declined).
+        (&b"AWS4-HMAC-SHA256"[..], Judgement::Reject),
+        (
+            &b"AWS4-HMAC-SHA256\tCredential=bad\xff"[..],
+            Judgement::Reject,
+        ),
         (&b"AWS4-HMAC-SHA256X token"[..], Judgement::Pass),
         (&b"aWs4-hMaC-sHa256X token"[..], Judgement::Pass),
         (&b"AWS4-HMAC-SHA256-OTHER token"[..], Judgement::Pass),
@@ -2610,4 +2616,73 @@ fn clock_start() -> std::time::Instant {
 /// How long a stretch begun at `started` has run: the one clock read of this fn.
 fn clock_since(started: std::time::Instant) -> std::time::Duration {
     started.elapsed()
+}
+
+/// A request of `lines`, as `logged_judging` builds it.
+fn post_of(lines: &[(String, String)]) -> Request<'_> {
+    Request {
+        method: b"POST",
+        path: PATH.as_bytes(),
+        query: None,
+        lines: lines
+            .iter()
+            .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
+            .collect(),
+        body: Some(b""),
+        now: NOW,
+        authority: b"",
+    }
+}
+
+#[test]
+fn an_access_key_id_longer_than_any_issued_is_never_looked_up() {
+    let akid = "A".repeat(ACCESS_KEY_ID_LOG_CAP + 1);
+    let s = sign(SECRET, &akid, None, b"", None);
+    assert_prefilter_rejects(
+        &post_of(&s.lines),
+        "malformed",
+        Some(&akid[..ACCESS_KEY_ID_LOG_CAP]),
+    );
+    // The longest id still names a credential to look up.
+    let akid = "A".repeat(ACCESS_KEY_ID_LOG_CAP);
+    let s = sign(SECRET, &akid, None, b"", None);
+    let req = post_of(&s.lines);
+    assert_eq!(
+        judge(&Reference, &req, Issued::Asked),
+        Judgement::Wanted(akid.as_str())
+    );
+}
+
+#[test]
+fn a_tab_after_the_scheme_parses_as_the_claim_reads_it() {
+    let parsed = parse_authorization_header(
+        "AWS4-HMAC-SHA256\tCredential=AKID/20150830/us-east-1/svc/aws4_request, \
+         SignedHeaders=host;x-amz-date, Signature=deadbeefcafe0123",
+    )
+    .expect("parses");
+    assert_eq!(parsed.access_key_id, "AKID");
+    assert_eq!(parsed.signed_headers, "host;x-amz-date");
+}
+
+#[test]
+fn a_query_of_many_pairs_in_reverse_order_still_verifies() {
+    // The canonical query is one sort over the pairs the client sends: thousands of them, sent
+    // in reverse order, still sign as AWS sorts them.
+    let pairs = |order: &mut dyn Iterator<Item = u32>| {
+        order
+            .map(|i| format!("k{i:05}=v"))
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let canonical = pairs(&mut (0..2_000));
+    let wire = pairs(&mut (0..2_000).rev());
+    let s = sign(SECRET, AKID, Some(&canonical), b"", None);
+    let req = Request {
+        query: Some(wire.as_bytes()),
+        ..post_of(&s.lines)
+    };
+    assert_eq!(
+        judge_with(&req, &mut Fake::default()),
+        Judgement::Identity(AKID)
+    );
 }

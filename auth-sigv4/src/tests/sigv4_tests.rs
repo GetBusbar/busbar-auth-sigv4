@@ -482,27 +482,23 @@ fn the_one_pass_canonical_uri_is_the_two_pass_oracle() {
     assert!(checked > 30_000);
 }
 
-/// [`amz_stamps`] writes what the `format!` it replaced wrote, for every day boundary in a span
-/// past the year 9999 (where `{year:04}` widens).
+/// [`amz_stamps`] writes each stamp exactly, at day and leap-day boundaries and past the year
+/// 9999 (where `{year:04}` widens), the datestamp the amzdate's first field.
 #[test]
 fn amz_time_writes_what_format_wrote() {
-    for epoch in [
-        0_u64,
-        59,
-        86_399,
-        951_782_400,
-        4_102_444_800,
-        253_402_300_799,
-        253_402_300_800,
+    for (epoch, expected) in [
+        (0_u64, "19700101T000000Z"),
+        (59, "19700101T000059Z"),
+        (86_399, "19700101T235959Z"),
+        (951_782_400, "20000229T000000Z"),
+        (4_102_444_800, "21000101T000000Z"),
+        (253_402_300_799, "99991231T235959Z"),
+        (253_402_300_800, "100000101T000000Z"),
     ] {
-        let days = (epoch / SECS_PER_DAY) as i64;
         let (amz, date) = amz_stamps(epoch);
-        assert_eq!(&amz[..date.len()], &*date, "{epoch}");
-        assert_eq!(amz.len(), date.len() + 8, "{epoch}");
-        assert!(days >= 0);
+        assert_eq!(&*amz, expected, "{epoch}");
+        assert_eq!(&*date, &expected[..expected.len() - 8], "{epoch}");
     }
-    assert_eq!(&*amz_stamps(253_402_300_799).0, "99991231T235959Z");
-    assert_eq!(&*amz_stamps(253_402_300_800).0, "100000101T000000Z");
 }
 
 /// DEPENDENCY-LADDER S16: the SigV4 percent codec pinned byte for byte before it moves to

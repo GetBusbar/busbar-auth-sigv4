@@ -216,26 +216,25 @@ fn push_canonical_query_component(out: &mut Page, raw: &str) {
 ///
 /// The pairs are sorted as the raw `(name, value)` slices, compared through their canonical bytes,
 /// so no canonical copy of any pair is held: equal pairs encode alike, and the order of two of
-/// them is immaterial.
+/// them is immaterial. They are sorted once, after they are all read (`O(n log n)`): the inbound
+/// check runs this over a client's query before any credential is known, so the cost of the
+/// order must not grow with the square of the pairs it sends.
 pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
     let Some(q) = query.filter(|q| !q.is_empty()) else {
         return;
     };
     let mut pairs: SmallVec<[(&str, &str); 16]> = SmallVec::new();
-    for new in q
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
-    {
-        // Ordered at insert, by canonical bytes of name then value.
-        let at = pairs.partition_point(|a| {
-            canonical_query_bytes(a.0)
-                .cmp(canonical_query_bytes(new.0))
-                .then_with(|| canonical_query_bytes(a.1).cmp(canonical_query_bytes(new.1)))
-                != std::cmp::Ordering::Greater
-        });
-        pairs.insert(at, new);
-    }
+    pairs.extend(
+        q.split('&')
+            .filter(|p| !p.is_empty())
+            .map(|pair| pair.split_once('=').unwrap_or((pair, ""))),
+    );
+    // By canonical bytes of name then value; equal pairs encode alike, so no tie order matters.
+    pairs.sort_unstable_by(|a, b| {
+        canonical_query_bytes(a.0)
+            .cmp(canonical_query_bytes(b.0))
+            .then_with(|| canonical_query_bytes(a.1).cmp(canonical_query_bytes(b.1)))
+    });
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');

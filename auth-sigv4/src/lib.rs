@@ -9,7 +9,8 @@
 //! trait, `Open`, and one `plugin!` line.
 //!
 //! * **Outbound** (`outbound`): one instance is one binding, `{style: sigv4, credential:
-//!   {"$secret": n}, settings: {service, region?}}` (IF §12.18). Each call signs the upstream
+//!   {"$secret": n}, settings: {service, region?, region_after?,
+//!   region_default?}}` (IF §12.18). Each call signs the upstream
 //!   request core built (`O_METHOD`, `O_URL`, `PAIR*`, `O_BODY_SHA256`) and answers the
 //!   `SET_HEADER` fields to set: `authorization`, `x-amz-date`, `x-amz-content-sha256` and, for a
 //!   credential carrying one, `x-amz-security-token`. It serves BOTH credential modes: the

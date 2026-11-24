@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Inbound AWS Signature Version 4 verification: the check a CLIENT's signature against busbar
-//! passes before the request is admitted. The secret is read through a host store service, keeping
+//! passes before the request is admitted. The secret is core's answer to `ISSUED_WANTED`, keeping
 //! the dummy-secret timing equivalence for an unknown AccessKeyId.
 //!
 //! Before hashing the body or asking for the credential, the verifier parses `Authorization`,
@@ -166,7 +166,7 @@ impl<S: fmt::Debug> fmt::Debug for ParsedAuthHeader<S> {
 /// [`VerifyError::MissingAuthorization`] or [`VerifyError::MalformedAuthorization`], as above.
 pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>, VerifyError> {
     let value = value.trim();
-    let Some((algo, rest)) = value.split_once(' ') else {
+    let Some((algo, rest)) = value.split_once([' ', '\t']) else {
         return Err(VerifyError::MissingAuthorization);
     };
     if !algo.eq_ignore_ascii_case(SIGV4_ALGORITHM) {
@@ -366,13 +366,11 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
         let (name, value) = &req.headers[i];
         (name.as_ref(), value.as_ref())
     };
+    // Sorted once (`O(n log n)`, the client chooses `n`), ties broken by position so equal names
+    // keep their request order.
     let mut by_name: SmallVec<[usize; 32]> = SmallVec::new();
-    for i in 0..req.headers.len() {
-        // Indices arrive ascending, so after equal names is the request order of ties.
-        let at = by_name
-            .partition_point(|&j| cmp_ascii_ci(header(j).0, header(i).0) != Ordering::Greater);
-        by_name.insert(at, i);
-    }
+    by_name.extend(0..req.headers.len());
+    by_name.sort_unstable_by(|&i, &j| cmp_ascii_ci(header(i).0, header(j).0).then(i.cmp(&j)));
     let mut selected: SmallVec<[(&str, &str); 16]> = SmallVec::new();
     for name in signed_headers.split(';') {
         let start = by_name.partition_point(|&i| cmp_ascii_ci(header(i).0, name) == Ordering::Less);
@@ -531,7 +529,8 @@ pub enum Judgement<'a> {
     Wanted(&'a str),
 }
 
-/// The longest AccessKeyId AWS issues: a logged id is capped here.
+/// The longest AccessKeyId AWS issues: a logged id is capped here, and a longer one is declined
+/// before it is looked up.
 const ACCESS_KEY_ID_LOG_CAP: usize = 128;
 
 /// The client's AccessKeyId as the log carries it, written straight into the log line: its first
@@ -586,6 +585,15 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     let Some(Ok(parsed)) = header_str(line).map(parse_authorization_header) else {
         return reject(env, "unparseable SigV4 authorization");
     };
+    // An AccessKeyId longer than any AWS or core issues can name no credential: it is declined
+    // here, so it is never sent to core as the id to look up.
+    if parsed.access_key_id.len() > ACCESS_KEY_ID_LOG_CAP {
+        return reject_with_id(
+            env,
+            VerifyError::MalformedAuthorization,
+            parsed.access_key_id,
+        );
+    }
     if !req.has(X_AMZ_CONTENT_SHA256) || !req.has(X_AMZ_DATE) {
         return reject(env, "no x-amz-content-sha256 or x-amz-date line");
     }
@@ -601,7 +609,7 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         return Judgement::Reject;
     };
 
-    // PREFILTER: only the headers named in `SignedHeaders`, names lowercased, each value read as the
+    // PREFILTER: only the headers named in `SignedHeaders` (names matched ASCII case-insensitively), each value read as the
     // kernel's `HeaderValue::to_str` read it (a signed name's value that is not visible ASCII rejects).
     // Borrowed from the request: every name match below is ASCII case-insensitive.
     // Validate the order before using the client's names as a binary-search index.

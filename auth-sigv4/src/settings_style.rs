@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `sigv4` style's settings: judge `{service, region?}` ([`params`]). Never touches the
+//! The `sigv4` and `sigv4-eventstream` styles share `{service, region?, region_after?, region_default?}` ([`params`]). Never touches the
 //! network, and never reads a credential: the credential is a secret handle the instance keeps,
 //! read through custody on each call (`instance`).
 //!
@@ -17,12 +17,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::signing::SigV4Params;
 
 /// AWS Signature Version 4.
 pub const SIGV4: &str = "sigv4";
+/// Per-message signing for a provider or upstream member's held stream.
+pub(crate) const EVENTSTREAM: &str = "sigv4-eventstream";
 
 /// The settings object of a config: key to JSON value.
 pub(crate) type Bag = BTreeMap<String, Value>;
@@ -60,13 +62,40 @@ const REQUIRED: &str = "required for sigv4 signing";
 /// then names it).
 const REGION_BLANK: &str = "must not be blank (leave it out to sign in the region the host names)";
 
+/// Why a blank `region_default` is refused: set with a value, or left out.
+const DEFAULT_BLANK: &str = "must not be blank (leave it out to have no default region)";
+/// Why a `region_after` is refused.
+const AFTER_SHAPE: &str = "not a list of DNS labels (each 1 to 63 of a-z, 0-9 and -)";
+
 /// Whether `s` (already trimmed) has the shape of an AWS service name or region: 1 to 64 of
 /// `[a-z0-9-]`. Both ride verbatim in the credential scope the signature and the `Authorization`
 /// value carry.
-fn scope_shaped(s: &str) -> bool {
+pub(crate) fn scope_shaped(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The `region_after` labels, each trimmed: absent, null or empty = none; a non-list, or a label of
+/// another shape, is the one refusal.
+fn region_after(m: &Bag) -> Result<Vec<String>, Refusal> {
+    let bad = Refusal::Setting {
+        key: "region_after",
+        reason: AFTER_SHAPE,
+    };
+    let Some(v) = m.get("region_after").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let list = v.as_array().ok_or_else(|| bad.clone())?;
+    let mut labels = Vec::new();
+    for item in list.iter() {
+        let label = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| s.len() <= 63 && scope_shaped(s));
+        labels.push(label.ok_or_else(|| bad.clone())?.to_string());
+    }
+    Ok(labels)
 }
 
 /// Borrow a trimmed scope setting, validating its shape before it is copied into the binding.
@@ -75,10 +104,8 @@ fn text<'a>(
     key: &'static str,
     shape: &'static str,
     blank: &'static str,
-    required: bool,
 ) -> Result<Option<&'a str>, Refusal> {
     let reason = match m.get(key).filter(|v| !v.is_null()) {
-        None if required => blank,
         None => return Ok(None),
         Some(v) => match v.as_str().map(str::trim) {
             None => "expected a string",
@@ -91,7 +118,7 @@ fn text<'a>(
 }
 
 /// The style settings this plugin reads.
-const KNOWN_KEYS: [&str; 2] = ["service", "region"];
+const KNOWN_KEYS: [&str; 4] = ["service", "region", "region_after", "region_default"];
 
 /// One refusal per key the settings name that this plugin does not read.
 pub(crate) fn unknown_keys(m: &Bag) -> Vec<Refusal> {
@@ -118,9 +145,21 @@ pub(crate) fn unserved_style(style: &str) -> Refusal {
 /// Every finding, in that order.
 pub(crate) fn params(m: &Bag) -> Result<SigV4Params, Vec<Refusal>> {
     let mut findings = unknown_keys(m);
-    let [service, region] = [
-        text(m, "service", SERVICE_SHAPE, REQUIRED, true),
-        text(m, "region", REGION_SHAPE, REGION_BLANK, false),
+    let service = text(m, "service", SERVICE_SHAPE, REQUIRED);
+    if matches!(service, Ok(None)) {
+        findings.push(Refusal::Setting {
+            key: "service",
+            reason: REQUIRED,
+        });
+    }
+    let region_after = region_after(m).unwrap_or_else(|refusal| {
+        findings.push(refusal);
+        Vec::new()
+    });
+    let [service, region, region_default] = [
+        service,
+        text(m, "region", REGION_SHAPE, REGION_BLANK),
+        text(m, "region_default", REGION_SHAPE, DEFAULT_BLANK),
     ]
     .map(|result| {
         result.unwrap_or_else(|refusal| {
@@ -134,6 +173,8 @@ pub(crate) fn params(m: &Bag) -> Result<SigV4Params, Vec<Refusal>> {
     Ok(SigV4Params {
         service: service.unwrap_or_default().to_owned(),
         region: region.map(str::to_owned),
+        region_after,
+        region_default: region_default.map(str::to_owned),
     })
 }
 

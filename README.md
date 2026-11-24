@@ -17,24 +17,30 @@ First-party signed kind:auth plugin cdylib: the sigv4 auth, packaged as a droppa
   the binding is signed with SigV4
   (`Authorization`, `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` for a
   temporary credential), with the operator's own credential or, in passthrough, the caller's;
+- **outbound event stream** (`style: sigv4-eventstream`) signs the opening request and each
+  message on a held stream. Use it on a provider or upstream member with its own credential.
+  The plane must supply encoded inner events. The shipped 1.6.0 planes do not produce them.
 - **inbound**: a client request carrying an `AWS4-HMAC-SHA256` `Authorization` is verified against
   the busbar-issued `sigv4` credential its AccessKeyId names.
 
 ## Config
 
-Configured under the `sigv4` module name. One instance is one outbound binding, `{style: sigv4, credential: {...secret reference...}, settings: {...}}`, or, with no `style`, an inbound verifier (`{}`). The style settings:
+Configured under the `sigv4` module name. Both outbound styles take the following settings.
+An empty config (`{}`) opens an inbound verifier.
 
 | key | required | meaning |
 |---|---|---|
 | `service` | yes | the AWS service the signature is scoped to (e.g. `s3`, `execute-api`); trimmed, 1 to 64 of `a-z`, `0-9`, `-` |
-| `region` | no | the AWS region (e.g. `us-east-1`); trimmed, 1 to 64 of `a-z`, `0-9`, `-`. Absent: each signature is scoped to the region the request's own host names |
+| `region` | no | explicit signing region (e.g. `us-east-1`), trimmed, 1 to 64 of `a-z`, `0-9`, `-` |
+| `region_after` | no | list of provider host labels, e.g. `["bedrock-runtime"]`. The label after the first matching label supplies the region. |
+| `region_default` | no | fallback signing region, with the same shape as `region`. The plugin logs a warning each time it uses the default. |
 
-With no `region`, the region is read from the URL each request is sent to: the label before
-`amazonaws.com` (or `amazonaws.com.cn`) in `<service>.<region>.amazonaws.com`, or before `vpce` in an
-interface endpoint's `<id>.<service>.<region>.vpce.amazonaws.com`, when it is a region code
-(`us-east-1`, `us-gov-west-1`). A host that names no region (a custom domain, a global endpoint, an
-IP address) refuses the call: nothing is signed in a guessed region, and the request is not sent
-unsigned. Set `region` for such a host. A set `region` always wins over the host.
+An explicit `region` always wins. With no `region_after`, the signer reads the region code
+before `amazonaws.com` (or `amazonaws.com.cn`) in `<service>.<region>.amazonaws.com`, or before
+`vpce` in an interface endpoint's `<id>.<service>.<region>.vpce.amazonaws.com`. DNS spelling
+is case-insensitive for these AWS endpoints. With `region_after` configured, the signer tries
+that rule first. If it finds no region, it uses `region_default` when set, then falls back to
+the standard AWS endpoint rule. It refuses the call if none of these supplies a region.
 
 Any other key is refused by name. A `service` or `region` that is not of the shape above is refused
 at `check` and `open` alike (`settings.service: ...`, `settings.region: ...`).
@@ -43,7 +49,7 @@ at `check` and `open` alike (`settings.service: ...`, `settings.region: ...`).
 
 `region_unread` (a 1.5.5 warning text the settings carried beside a defaulted region) is not a
 setting in 1.6: `open` drops it with one report line and hands the canonical config back to busbar.
-A 1.5.5 binding that relied on the default region for a host that names none must set `region`.
+A binding that needs a default for a host that names no region can set `region_default`.
 
 `content_type` is not a signing setting in 1.6 and is refused as an unknown key. The signer
 covers the actual `content-type` request header; whatever writes a binding's settings must write
@@ -64,7 +70,7 @@ binding's own credential is reported on its own `credential: ...` line. Caller c
 use `caller credential: ...` and are joined on one line. Both omit the credential's bytes.
 
 The credential is read through custody on every call, so a rotation applies at once and the plugin holds
-no secret and derives no key it keeps. No credential at all is a passthrough-only binding: it signs
+no secret and derives no key it keeps. A `sigv4` binding without a credential is passthrough-only: it signs
 only with a caller's credential, and a request asked to sign with the operator's own fails (it is
 never sent unsigned).
 
@@ -77,6 +83,17 @@ the path normalized (`//` collapsed, `.` and `..` resolved) and encoded twice, e
 names `s3`, `s3-outposts`, `s3-object-lambda` and `s3express` (exactly these, as the AWS SDKs sign
 them), whose path is encoded once and never normalized. The canonical query is each name and value
 decoded and re-encoded (uppercase hex), sorted by name then value.
+
+### Signing a held stream
+
+`sigv4-eventstream` sets `x-amz-content-sha256` to `STREAMING-AWS4-HMAC-SHA256-EVENTS`
+and uses the same marker in the canonical request. The opening signature seeds the chain.
+For each message, the signer reads the binding's current credential and derives the signing
+key for that frame's UTC date and the opening request's region and service.
+
+The payload is the inner event exactly as supplied. The outer event carries the binary
+`:chunk-signature` and `:date` headers and both CRC32 checksums. An orderly close emits a
+signed, empty event. An empty data message is refused because those wire bytes signify the end.
 
 ## Inbound verification
 

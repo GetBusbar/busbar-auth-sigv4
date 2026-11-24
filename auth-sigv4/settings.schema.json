@@ -5,8 +5,8 @@
   "type": "object",
   "properties": {
     "style": {
-      "description": "The outbound style this instance presents.",
-      "enum": ["sigv4"]
+      "description": "sigv4 signs a request. sigv4-eventstream signs the head and each message on a provider or upstream member's held stream using its own credential.",
+      "enum": ["sigv4", "sigv4-eventstream"]
     },
     "credential": {
       "description": "The operator's credential, ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN], as a secret position.",
@@ -30,6 +30,16 @@
           "type": ["string", "null"],
           "pattern": "^[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[a-z0-9-]{1,64}[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$",
           "description": "The AWS region the signature is scoped to; optional: with none, each signature is scoped to the region the request host names (<service>.<region>.amazonaws.com), and a host that names none refuses the call. Surrounding Unicode whitespace is trimmed."
+        },
+        "region_after": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "pattern": "^[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[a-z0-9-]{1,63}[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$" },
+          "description": "DNS labels: the region is the host label right after the first host label equal to one of these (bedrock-runtime.<region>.amazonaws.com). Used when no region is set."
+        },
+        "region_default": {
+          "type": ["string", "null"],
+          "pattern": "^[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[a-z0-9-]{1,64}[\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$",
+          "description": "The region signed in (with a warning per signature) when no region is set and the host names none by region_after."
         },
         "region_unread": { "description": "1.5.5 key, dropped on open. Any JSON value." }
       },

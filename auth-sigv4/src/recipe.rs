@@ -222,7 +222,7 @@ pub(crate) fn verify_ordered<H: AsRef<str>>(
     let mut signed_headers = Page::new();
     let text = ordered_string_to_sign(env, request, request.headers, &mut signed_headers)?;
     let signature = signature(env, &key, &text)?;
-    Ok(ct_eq(signature.as_str().as_bytes(), presented.as_bytes()))
+    Ok(ct_eq(signature.as_bytes(), presented.as_bytes()))
 }
 
 #[cfg(test)]

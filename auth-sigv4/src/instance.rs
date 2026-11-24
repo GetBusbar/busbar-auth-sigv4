@@ -179,7 +179,8 @@ fn split_url(url: &str) -> Option<(&str, &str, Option<&str>)> {
 
 /// Whether `name` is an `x-amz-*` line.
 fn is_amz(name: &str) -> bool {
-    name.len() > 6 && name.as_bytes()[..6].eq_ignore_ascii_case(b"x-amz-")
+    const PREFIX: &[u8] = b"x-amz-";
+    name.len() > PREFIX.len() && name.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
 }
 
 /// A refusal of a request the head makes unsignable.
@@ -249,7 +250,7 @@ const BEARER_SCHEME: &[u8] = b"bearer ";
 /// The credential inside the lent value: an `authorization` value loses its `Bearer ` scheme word,
 /// any other header's value is the credential as it came.
 fn caller_token<'a>(header: &str, value: &'a [u8]) -> &'a [u8] {
-    if header.eq_ignore_ascii_case("authorization") {
+    if header.eq_ignore_ascii_case(inbound::AUTHORIZATION) {
         if let Some((scheme, token)) = value.split_at_checked(BEARER_SCHEME.len()) {
             if scheme.eq_ignore_ascii_case(BEARER_SCHEME) {
                 return token;

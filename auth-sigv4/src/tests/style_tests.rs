@@ -53,6 +53,18 @@ fn every_refusing_finding_is_answered_together() {
     );
 }
 
+#[test]
+fn missing_service_is_reported_between_unknown_and_invalid_scope_settings() {
+    assert_eq!(
+        lines(open(r#"{"service":null,"region":"BAD","bogus":1}"#)),
+        [
+            "settings: unknown key `bogus`",
+            "settings.service: required for sigv4 signing",
+            "settings.region: not an AWS region (1 to 64 of a-z, 0-9 and -)",
+        ]
+    );
+}
+
 /// A blank (empty or whitespace) `service` is no value: the same refusal as one absent. A blank
 /// `region` is refused too: a region is set with a value or left out.
 #[test]

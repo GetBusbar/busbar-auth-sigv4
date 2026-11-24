@@ -14,6 +14,7 @@ fn params() -> SigV4Params {
     SigV4Params {
         service: "iam".to_string(),
         region: Some("us-east-1".to_string()),
+        ..SigV4Params::default()
     }
 }
 
@@ -218,6 +219,7 @@ fn an_authorization_the_wire_cannot_carry_is_refused() {
     let params = SigV4Params {
         service: "iam\u{7f}".to_string(),
         region: Some("us-east-1".to_string()),
+        ..SigV4Params::default()
     };
     let raw = format!("AKIDEXAMPLE:{SECRET}");
     let credential = CredentialView::parse(&raw).expect("parses");
@@ -261,4 +263,27 @@ fn a_long_session_token_keeps_shared_secure_custody() {
     assert_eq!(fields.len(), 4);
     assert_eq!(fields[3].0, X_AMZ_SECURITY_TOKEN);
     assert_eq!(fields[3].1.as_slice(), token.as_bytes());
+}
+
+#[test]
+fn credential_ids_must_fit_in_the_authorization_scope() {
+    for raw in [
+        "part/part:secret",
+        "part,part:secret",
+        " part:secret",
+        "\tpart:secret",
+        "\u{a0}part:secret",
+    ] {
+        let findings = CredentialView::parse(raw).map(|_| ()).expect_err("refused");
+        assert_eq!(findings.iter().collect::<Vec<_>>(), [ACCESS_KEY_ID_SCOPE]);
+    }
+
+    let raw = "Key = value\t:secret/with,delimiters:\ttoken/with,delimiters:and:colons ";
+    let credential = CredentialView::parse(raw).expect("parses");
+    assert_eq!(credential.access_key_id, "Key = value\t");
+    assert_eq!(credential.secret, "secret/with,delimiters");
+    assert_eq!(
+        credential.session_token,
+        Some("\ttoken/with,delimiters:and:colons ")
+    );
 }

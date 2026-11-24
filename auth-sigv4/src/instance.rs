@@ -31,6 +31,8 @@ use crate::signing::{self, CredentialView, SigV4Params, SignError, SignFacts};
 use crate::sigv4::Hex64;
 use crate::{cold, migrate};
 
+mod eventstream;
+
 /// The config's `credential`: `{"$secret": n}`, the position core wrote (IF §6.3, §12.7).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +60,7 @@ struct Config {
 /// what it was given.
 const CONFIG_SHAPE: &str =
     "config: must be {\"style\": \"sigv4\", \"credential\": {\"$secret\": n}, \
-     \"settings\": {\"service\": .., \"region\"?: ..}}, or {} for an inbound verifier (the value is \
+     \"settings\": {\"service\": .., \"region\"?: .., \"region_after\"?: [..], \"region_default\"?: ..}}, or {} for an inbound verifier (the value is \
      not echoed)";
 /// The refusal of a credential or settings with no style.
 const NO_STYLE: &str = "config: credential and settings need a style (an inbound verifier \
@@ -83,6 +85,7 @@ impl fmt::Display for Lines<'_> {
 /// One outbound binding: the style's params and the credential's handle.
 #[derive(Debug)]
 pub(crate) struct Binding {
+    eventstream: bool,
     params: SigV4Params,
     secret: Option<SecretHandle>,
 }
@@ -101,7 +104,7 @@ impl fmt::Debug for SigV4 {
 }
 
 /// Judge a config and build the instance it names. The same judgement serves `check` (`opening`
-/// false: a dry run, no report) and `open`; there is no I/O in it.
+/// false: a dry run) and `open`. Report a migration only on successful open.
 ///
 /// # Errors
 ///
@@ -118,21 +121,29 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
             canonical: None,
         });
     };
-    if style != settings_style::SIGV4 {
+    let eventstream = style == settings_style::EVENTSTREAM;
+    if !eventstream && style != settings_style::SIGV4 {
         return Err(Fail::refused_format(
             refused::R_CONFIG,
             format_args!("{}", Lines(&[settings_style::unserved_style(&style)])),
         ));
     }
     let mut bag = parsed.settings.unwrap_or_default();
-    let canonical = migrate::settle(env, &mut bag, parsed.credential, opening)
-        .transpose()
-        .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
+    let dropped_legacy = migrate::drop_legacy(&mut bag);
     let params = settings_style::params(&bag).map_err(|refusals| {
         Fail::refused_format(refused::R_CONFIG, format_args!("{}", Lines(&refusals)))
     })?;
+    let canonical = if dropped_legacy {
+        Some(
+            migrate::settle(env, &style, &bag, parsed.credential, opening)
+                .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?,
+        )
+    } else {
+        None
+    };
     Ok(SigV4 {
         binding: Some(Binding {
+            eventstream,
             params,
             secret: parsed.credential.map(|c| SecretHandle(c.n)),
         }),
@@ -155,8 +166,7 @@ struct Head<'a> {
     authority: &'a str,
     path: &'a str,
     query: Option<&'a str>,
-    /// Every `content-type` and `x-amz-*` line, in the order sent: the lines a signature covers,
-    /// borrowed from the head.
+    /// The text headers a signature can cover, borrowed from the head in request order.
     signed: SmallVec<[(&'a str, &'a str); 16]>,
     body_sha256: Option<[u8; 32]>,
     caller: Option<&'a [u8]>,
@@ -180,7 +190,9 @@ fn split_url(url: &str) -> Option<(&str, &str, Option<&str>)> {
 /// Whether `name` is an `x-amz-*` line.
 fn is_amz(name: &str) -> bool {
     const PREFIX: &[u8] = b"x-amz-";
-    name.len() > PREFIX.len() && name.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    name.as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
 }
 
 /// A refusal of a request the head makes unsignable.
@@ -188,22 +200,29 @@ fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
 }
 
-/// The head `outbound` was called with, read in one pass: `O_METHOD`, `O_URL`, `PAIR*`,
+/// The head `outbound` was called with, read in request order: `O_METHOD`, `O_URL`, `PAIR*`,
 /// `O_BODY_SHA256?`, `O_CALLER_CRED*`; every other record (the facts, a scope, a grant) is not this
 /// style's.
-fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
+fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head<'a>, Fail> {
     let mut method = "";
     let mut url = "";
     let mut signed = SmallVec::new();
+    let mut replaces_token = false;
     let mut body_sha256 = None;
     let mut caller = None;
-    for next in Records::new(bytes) {
+    let mut records = Records::new(bytes);
+    while let Some(next) = records.next_rec() {
         let rec = next.map_err(Fail::from)?;
         match rec.tag {
             auth::tag::O_METHOD => method = rec.text().map_err(Fail::from)?,
             auth::tag::O_URL => url = rec.text().map_err(Fail::from)?,
             tag::PAIR => {
                 let (name, value) = rec.pair().map_err(Fail::from)?;
+                if name.eq_ignore_ascii_case(inbound::X_AMZ_DATE)
+                    || name.eq_ignore_ascii_case(inbound::X_AMZ_CONTENT_SHA256)
+                {
+                    continue;
+                }
                 let not_utf8 = if name.eq_ignore_ascii_case("content-type") {
                     CONTENT_TYPE_NOT_UTF8
                 } else if is_amz(name) {
@@ -211,10 +230,16 @@ fn parse_head(bytes: &[u8]) -> Result<Head<'_>, Fail> {
                 } else {
                     continue;
                 };
-                signed.push((
-                    name,
-                    std::str::from_utf8(value).map_err(|_| invalid(not_utf8))?,
-                ));
+                match std::str::from_utf8(value) {
+                    Ok(value) => signed.push((name, value)),
+                    Err(_)
+                        if name.eq_ignore_ascii_case(inbound::X_AMZ_SECURITY_TOKEN)
+                            && (replaces_token || has_replacement_token(records, caller, own)) =>
+                    {
+                        replaces_token = true;
+                    }
+                    Err(_) => return Err(invalid(not_utf8)),
+                }
             }
             auth::tag::O_BODY_SHA256 => {
                 body_sha256 = <[u8; 32]>::try_from(rec.body).ok();
@@ -250,7 +275,7 @@ const BEARER_SCHEME: &[u8] = b"bearer ";
 /// The credential inside the lent value: an `authorization` value loses its `Bearer ` scheme word,
 /// any other header's value is the credential as it came.
 fn caller_token<'a>(header: &str, value: &'a [u8]) -> &'a [u8] {
-    if header.eq_ignore_ascii_case(inbound::AUTHORIZATION) {
+    if header.eq_ignore_ascii_case("authorization") {
         if let Some((scheme, token)) = value.split_at_checked(BEARER_SCHEME.len()) {
             if scheme.eq_ignore_ascii_case(BEARER_SCHEME) {
                 return token;
@@ -258,6 +283,29 @@ fn caller_token<'a>(header: &str, value: &'a [u8]) -> &'a [u8] {
         }
     }
     value
+}
+
+/// Look ahead only for an unreadable security token. The last caller credential in the head, or
+/// the own credential if none was lent, must provide a usable replacement.
+fn has_replacement_token<'a>(
+    records: Records<'a>,
+    mut caller: Option<&'a [u8]>,
+    own: Option<&[u8]>,
+) -> bool {
+    for rec in records
+        .flatten()
+        .filter(|rec| rec.tag == auth::tag::O_CALLER_CRED)
+    {
+        let Ok((header, value)) = rec.pair() else {
+            return false;
+        };
+        caller = Some(caller_token(header, value));
+    }
+    caller
+        .or(own)
+        .and_then(|raw| std::str::from_utf8(raw).ok())
+        .and_then(|text| CredentialView::parse(text).ok())
+        .is_some_and(|credential| credential.session_token.is_some())
 }
 
 /// Whose credential a signature is made with.
@@ -287,16 +335,7 @@ impl Who {
     }
 }
 
-/// Sign `head` at `now` (seconds since the epoch) with the credential text `raw`, and write the
-/// fields to set.
-fn answer(
-    env: &impl Env,
-    now: u64,
-    binding: &Binding,
-    head: &Head<'_>,
-    raw: &[u8],
-    who: Who,
-) -> Result<Reply, Fail> {
+fn credential(raw: &[u8], who: Who) -> Result<CredentialView<'_>, Fail> {
     let (prefix, sep) = who.style();
     let Ok(text) = std::str::from_utf8(raw) else {
         return Err(who.refusal(cold::refusal(
@@ -305,28 +344,58 @@ fn answer(
             signing::Findings::one("the credential is not UTF-8"),
         )));
     };
-    let credential = CredentialView::parse(text)
-        .map_err(|findings| who.refusal(cold::refusal(prefix, sep, findings)))?;
-    let Some(body_sha256) = head.body_sha256 else {
-        return Err(invalid(NO_BODY_HASH));
+    CredentialView::parse(text)
+        .map_err(|findings| who.refusal(cold::refusal(prefix, sep, findings)))
+}
+
+/// Sign the head and, for a held stream, seed its first frame.
+fn answer(
+    env: &impl Env,
+    now: u64,
+    binding: &Binding,
+    head: &Head<'_>,
+    raw: &[u8],
+    who: Who,
+) -> Result<Reply, Fail> {
+    let credential = credential(raw, who)?;
+    let hash;
+    let payload_hash = if binding.eventstream {
+        eventstream::MARKER
+    } else {
+        hash = Hex64::of(&head.body_sha256.ok_or_else(|| invalid(NO_BODY_HASH))?);
+        hash.as_str()
     };
-    let payload_hash = Hex64::of(&body_sha256);
     let facts = SignFacts {
         method: head.method,
         host: head.authority,
         path: head.path,
         query: head.query,
         headers: &head.signed,
-        payload_hash: payload_hash.as_str(),
+        payload_hash,
         timestamp_epoch: now,
     };
     let mut reply = Reply::new();
-    signing::with_fields(env, &binding.params, credential, &facts, |fields| {
-        for (name, value) in fields {
-            reply.put_pair(auth::tag::SET_HEADER, name, value)?;
-        }
-        Ok::<(), Full>(())
-    })
+    signing::with_fields(
+        env,
+        &binding.params,
+        credential,
+        &facts,
+        |fields, signature, region| {
+            for (name, value) in fields {
+                reply.put_pair(auth::tag::SET_HEADER, name, value)?;
+            }
+            if binding.eventstream {
+                eventstream::put_chain(
+                    &mut reply,
+                    auth::tag::CHAIN_SEED,
+                    signature,
+                    &binding.params,
+                    region,
+                )?;
+            }
+            Ok::<(), Fail>(())
+        },
+    )
     .map_err(|e| match e {
         SignError::NoRegion => Fail::refused_because(refused::R_CONFIG, signing::NO_REGION),
         SignError::Unsendable => {
@@ -340,9 +409,17 @@ fn answer(
 }
 
 /// Borrowed STYLE_PER_REQUEST prefix and style word for the terminal description record.
-fn style_parts() -> [&'static [u8]; 2] {
-    const MASK: [u8; 8] = auth::STYLE_PER_REQUEST.to_le_bytes();
-    [&MASK, settings_style::SIGV4.as_bytes()]
+fn style_parts(style: &'static str) -> [&'static [u8]; 2] {
+    const REQUEST: [u8; 8] = auth::STYLE_PER_REQUEST.to_le_bytes();
+    const FRAMED: [u8; 8] = (auth::STYLE_PER_REQUEST | auth::STYLE_FRAME).to_le_bytes();
+    [
+        if style == settings_style::EVENTSTREAM {
+            &FRAMED
+        } else {
+            &REQUEST
+        },
+        style.as_bytes(),
+    ]
 }
 
 /// The id prefix of a credential this plugin's `D_ISSUED_KIND` issues (the AWS long-term key shape).
@@ -398,14 +475,11 @@ impl Open for SigV4 {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(auth::M_VERIFY | auth::M_OUTBOUND)
+        d.methods(auth::M_VERIFY | auth::M_OUTBOUND | auth::M_FRAME)
             .facts(auth::FB_NEEDS_BODY | auth::FB_NEEDS_BODY_HASH | auth::FB_PASSTHROUGH)
             .schema(crate::CONFIG_SCHEMA)
             .secret_path("/credential");
-        // The credential lines `verify` reads: core strips them upstream whatever the verdict. Both names until
-        // E01 phase 2: the cohort engine reads only D_CRED_HEADER.
-        d.item_text(auth::tag::D_CRED_HEADER, inbound::AUTHORIZATION);
-        d.item_text(auth::tag::D_CRED_HEADER, inbound::X_AMZ_SECURITY_TOKEN);
+        // The credential lines `verify` reads (D_CARRIER): core strips them upstream whatever the verdict.
         d.item_pod_nested(auth::tag::D_CARRIER, &header_carrier(), |carrier| {
             carrier.put_text(auth::tag::DC_FIELD, inbound::AUTHORIZATION)?;
             carrier.put_text(auth::tag::DC_SCHEME, crate::sigv4::SIGV4_ALGORITHM)
@@ -416,9 +490,10 @@ impl Open for SigV4 {
         // The credential core issues for this plugin, and its shape.
         d.item_text(auth::tag::D_ISSUED_KIND, inbound::CREDENTIAL_KIND);
         d.item_pod_nested(auth::tag::D_ISSUED_SHAPE, &issued_prefix(), issued_texts);
-        // The one outbound style, and what it consumes.
-        d.item_text(auth::tag::D_OUTBOUND_STYLE, settings_style::SIGV4);
-        d.item_parts(auth::tag::D_STYLE_FLAGS, &style_parts());
+        for style in [settings_style::SIGV4, settings_style::EVENTSTREAM] {
+            d.item_text(auth::tag::D_OUTBOUND_STYLE, style);
+            d.item_parts(auth::tag::D_STYLE_FLAGS, &style_parts(style));
+        }
     }
 }
 
@@ -475,6 +550,11 @@ impl Auth for SigV4 {
         let lent = req.with(|bytes| {
             Records::new(bytes).any(|rec| rec.is_ok_and(|r| r.tag == auth::tag::O_CALLER_CRED))
         });
+        if binding.eventstream && lent {
+            return Err(invalid(
+                "sigv4-eventstream requires the binding's own credential",
+            ));
+        }
         let own = match binding.secret {
             _ if lent => None,
             Some(handle) => Some(needs::secret(handle).await.map_err(Fail::from)?),
@@ -486,7 +566,7 @@ impl Auth for SigV4 {
             }
         };
         req.with(|bytes| {
-            let head = parse_head(bytes)?;
+            let head = parse_head(bytes, own.as_deref())?;
             match (head.caller, &own) {
                 (Some(caller), _) => answer(h, h.now_s(), binding, &head, caller, Who::Caller),
                 (None, Some(secret)) => answer(h, h.now_s(), binding, &head, secret, Who::Own),
@@ -496,6 +576,20 @@ impl Auth for SigV4 {
                 )),
             }
         })
+    }
+
+    async fn frame(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+        let binding = self
+            .binding
+            .as_ref()
+            .filter(|b| b.eventstream)
+            .ok_or_else(Fail::unsupported)?;
+        let handle = binding
+            .secret
+            .ok_or_else(|| Fail::refused_because(refused::R_CONFIG, signing::NO_OWN_CREDENTIAL))?;
+        let secret = needs::secret(handle).await?;
+        let credential = credential(&secret, Who::Own)?;
+        req.with(|bytes| eventstream::frame(h, &binding.params, credential, bytes))
     }
 }
 

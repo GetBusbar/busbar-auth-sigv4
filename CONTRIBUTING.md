@@ -22,9 +22,10 @@ at the pin); change them there, not here.
 ## This repo tests itself against busbar
 
 Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
-actual linked door and the freshly built library through the public plugin loader. CI exports the
-absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+strict Clippy, dependency checks and this repository's Rust tests. The SDK suites exercise the
+linked plugin, and the admission test uses core's published packer and test harness to admit the
+freshly built library. CI builds it with the `dropped-in` feature and supplies the absolute artifact
+paths.
 
 Keep product assertions in this repository. Exercise both actual loading paths and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind
@@ -38,11 +39,9 @@ this does not make the two complete dependency graphs or every resolved version 
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-auth-sigv4-plugin --lib
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_sigv4_plugin.so" cargo test --release --workspace --locked
 ```
 
-The README's Tests section names any live backend the full suite needs. Add or update
-tests for any behavior change, and update the README when you change behavior or
-config. Keep commits focused and describe what changed, why, and how it was verified.
+Use the GitLab CI `lint`, `supply-chain`, and `test` jobs for the remaining checks. Follow the
+[README's test recipe](README.md#tests) to reproduce the tests on Linux. Add or update tests for
+any behavior change, and update the README when you change behavior or config. Keep commits
+focused and describe what changed, why, and how it was verified.

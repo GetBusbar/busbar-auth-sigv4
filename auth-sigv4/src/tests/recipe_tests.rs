@@ -36,14 +36,8 @@ fn published_get_vanilla_vector_and_verification() {
     let expected = "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31";
     assert_eq!(signed.signature, expected);
     assert_eq!(signed.signed_headers, "host;x-amz-date");
-    assert_eq!(
-        verify_ordered(&Reference, secret, &request, expected),
-        Ok(true)
-    );
-    assert_eq!(
-        verify_ordered(&Reference, secret, &request, "00"),
-        Ok(false)
-    );
+    assert_eq!(verify(&Reference, secret, &request, expected), Ok(true));
+    assert_eq!(verify(&Reference, secret, &request, "00"), Ok(false));
 }
 
 #[test]

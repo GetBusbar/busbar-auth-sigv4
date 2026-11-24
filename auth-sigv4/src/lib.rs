@@ -4,7 +4,7 @@
 //! # busbar-auth-sigv4 — AWS SigV4, outbound and inbound, one auth-kind plugin
 //!
 //! AWS Signature Version 4 is its own mechanism — a per-request signature over the request, not a
-//! credential carried verbatim — and lives in its own plugin, loaded when some outbound auth binding names the style `sigv4`
+//! credential carried verbatim — and lives in its own plugin, loaded when some outbound auth binding names `sigv4` or `sigv4-eventstream`
 //! or an inbound chain names this plugin. It is an `auth` plugin on the MIN-3 interface (IF §8.3): the SDK's `Auth` kind
 //! trait, `Open`, and one `plugin!` line.
 //!
@@ -20,16 +20,21 @@
 //!   no derived key and no cache (round 23). A credential that cannot sign, a request the head
 //!   makes unsignable and a signature no header may carry each REFUSE the call with the reason:
 //!   the request is never sent unsigned.
-//! * **Inbound** (`verify`): the SigV4 check of a client's request, moved from the kernel. A
-//!   request with no `authorization` line, or one that does not open with `AWS4-HMAC-SHA256`, is
-//!   `NOT_MINE`. A well-formed one makes the plugin answer `ISSUED_WANTED` with the AccessKeyId;
-//!   core looks up the credential it issued under `D_ISSUED_KIND` `sigv4` and calls `verify` again
-//!   with it in `issued` (empty for an unknown id). The full constant-time verification always
-//!   runs, over the plugin's own dummy secret when the credential is not live, and only a verified
-//!   signature over a LIVE credential admits: an `ID_SUBJECT` of the AccessKeyId, `F_CACHE_S` 0
+//! * **Held stream** (`sigv4-eventstream`): the opening signature seeds the chain. Each
+//!   `frame` reads the binding's credential and signs the inner event, or an empty terminator
+//!   at orderly close, using the date from the kernel's frame clock.
+//! * **Inbound** (`verify`): the SigV4 check of a client's request, moved from the kernel. The
+//!   plugin claims the first `authorization` line when it opens with the whole ASCII
+//!   case-insensitive `AWS4-HMAC-SHA256` scheme token. Other requests get `NOT_MINE`. A request
+//!   that passes the prefilter makes the plugin answer `ISSUED_WANTED` with the AccessKeyId.
+//!   Core looks up the credential it issued under `D_ISSUED_KIND` `sigv4` and calls `verify` again
+//!   with it in `issued`. For a request that passes the prefilter on that call, the verifier
+//!   recomputes the signature and compares it in constant time. It uses its own dummy secret
+//!   for an unknown, disabled or revoked key. A verified signature over a live credential
+//!   admits with an `ID_SUBJECT` of the AccessKeyId, `F_CACHE_S` 0
 //!   (never cached), no replay claim. Every failure is `BAD_CREDENTIAL`; the plugin's own log names
 //!   the reason, never the signature, the secret or a token. The `authorization` and
-//!   `x-amz-security-token` lines are declared `D_CRED_HEADER` and `D_CARRIER`, so core strips them upstream
+//!   `x-amz-security-token` lines are declared `D_CARRIER`, so core strips them upstream
 //!   whatever the verdict. The credential core issues has the AWS long-term key shape
 //!   (`D_ISSUED_SHAPE`: `AKIA` then 16 of `[A-Z0-9]`, 20 in all, and a 40-character secret over
 //!   the base64 alphabet).

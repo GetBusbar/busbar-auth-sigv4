@@ -16,13 +16,13 @@
 
 use std::fmt::Write as _;
 
-use busbar_plugin_abi::host::CryptoErr;
+use busbar_plugin_abi::host::{level, CryptoErr};
 use smallvec::SmallVec;
 
 use crate::crypto::Env;
 use crate::inbound::{AUTHORIZATION, X_AMZ_CONTENT_SHA256, X_AMZ_DATE, X_AMZ_SECURITY_TOKEN};
 use crate::recipe::{self, Aws4Request};
-use crate::sigv4;
+use crate::sigv4::{self, Hex64};
 use crate::text::{Page, Wide};
 #[cfg(test)]
 use busbar_plugin_abi::secure::SecureVec;
@@ -31,12 +31,16 @@ use busbar_plugin_abi::secure::SecureVec;
 /// signature is scoped to. With no region set, each signature is scoped to the region the request's
 /// own host names ([`region_of_host`]); with neither, nothing is signed. The content type the
 /// signature covers is the one the request is sent with, never a setting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SigV4Params {
     /// The AWS service name.
     pub service: String,
     /// The AWS region the settings name; `None` = the region the request's host names.
     pub region: Option<String>,
+    /// DNS labels after one of which a host names its region (`bedrock-runtime.<region>.…`); empty = none.
+    pub region_after: Vec<String>,
+    /// The region signed in when no other rule names one; `None` = none.
+    pub region_default: Option<String>,
 }
 
 /// The request facts a signature covers: the walked request's own. No `Debug`: `headers` can carry
@@ -47,8 +51,9 @@ pub struct SignFacts<'a> {
     pub method: &'a str,
     /// The host the request is sent to (the `host` field the signature covers).
     pub host: &'a str,
-    /// The path exactly as it is sent (already percent-encoded once); the canonical URI is it
-    /// encoded once more.
+    /// The path as sent, already percent-encoded once. For S3 signing names, the canonical URI
+    /// uses single encoding and preserves the path structure. For other services, it normalizes
+    /// the path and encodes it once more.
     pub path: &'a str,
     /// The query as it is sent, without `?`; `None` = none.
     pub query: Option<&'a str>,
@@ -57,7 +62,7 @@ pub struct SignFacts<'a> {
     /// and (when the credential carries one) the session token, which the signer SETS over any
     /// sent.
     pub headers: &'a [(&'a str, &'a str)],
-    /// Lowercase hex SHA-256 of the body.
+    /// Lowercase hex SHA-256 of the body or the signed streaming marker.
     pub payload_hash: &'a str,
     /// Seconds since the epoch (1970-01-01 UTC).
     pub timestamp_epoch: u64,
@@ -71,6 +76,9 @@ pub(crate) const ACCESS_KEY_ID_EMPTY: &str = "the access key id is empty";
 /// The access key id cannot ride in the `Authorization` value.
 pub(crate) const ACCESS_KEY_ID_UNSENDABLE: &str =
     "the access key id holds a byte no header value may carry";
+/// A delimiter or leading whitespace prevents the `Authorization` parser from recovering the id.
+pub(crate) const ACCESS_KEY_ID_SCOPE: &str =
+    "the access key id contains a scope delimiter or begins with whitespace";
 /// The secret access key is empty.
 pub(crate) const SECRET_EMPTY: &str = "the secret access key is empty";
 /// A session token is present but empty.
@@ -95,13 +103,13 @@ pub(crate) const NO_REGION: &str = "sigv4: the request's host names no AWS regio
      binding sets none (set settings.region); the request is not sent unsigned";
 
 /// Whether `label` has the shape of an AWS region code: three or more `-`-joined parts, each
-/// lowercase letters but the last, which is digits (`us-east-1`, `us-gov-west-1`, `cn-north-1`).
-fn is_region_code(label: &str) -> bool {
+/// ASCII letters but the last, which is digits (`us-east-1`, `us-gov-west-1`, `cn-north-1`).
+pub(crate) fn is_region_code(label: &str) -> bool {
     let mut parts = label.rsplit('-');
     let number = parts.next().unwrap_or("");
     let mut words = 0_usize;
     for part in parts {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_lowercase()) {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphabetic()) {
             return false;
         }
         words += 1;
@@ -109,10 +117,16 @@ fn is_region_code(label: &str) -> bool {
     words >= 2 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Strip a DNS suffix using ASCII case-insensitive matching.
+fn strip_dns_suffix<'a>(host: &'a str, suffix: &str) -> Option<&'a str> {
+    let (prefix, tail) = host.split_at_checked(host.len().checked_sub(suffix.len())?)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(prefix)
+}
+
 /// The region an AWS endpoint host names: in `<service>.<region>.amazonaws.com` (and its `.cn`
 /// partition), the label before `amazonaws`, or before `vpce` for an interface endpoint's
 /// `<id>.<service>.<region>.vpce.amazonaws.com`. `authority` may carry a port. `None` for any other
-/// host, and for a label that is no region code.
+/// host, and for a label that is no region code. The returned label retains its DNS spelling.
 pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
     // An IP literal names no region.
     if authority.starts_with('[') {
@@ -120,12 +134,69 @@ pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
     }
     let host = authority.split(':').next().unwrap_or(authority);
     let host = host.strip_suffix('.').unwrap_or(host);
-    let rest = host
-        .strip_suffix(".amazonaws.com")
-        .or_else(|| host.strip_suffix(".amazonaws.com.cn"))?;
-    let rest = rest.strip_suffix(".vpce").unwrap_or(rest);
-    let label = rest.rsplit('.').next().unwrap_or(rest);
-    is_region_code(label).then_some(label)
+    let rest = strip_dns_suffix(host, ".amazonaws.com")
+        .or_else(|| strip_dns_suffix(host, ".amazonaws.com.cn"))?;
+    let vpce = strip_dns_suffix(rest, ".vpce");
+    let mut labels = vpce.unwrap_or(rest).rsplit('.');
+    let region = labels.next()?;
+    let service = labels.next()?;
+    if service.is_empty() || (vpce.is_some() && labels.next().is_none_or(str::is_empty)) {
+        return None;
+    }
+    is_region_code(region).then_some(region)
+}
+
+/// The DNS label right after the first host label equal to one of `labels`; `None` when no label
+/// matches, nothing follows it, or the label is no `[a-z0-9-]{1,63}` label. `authority` may carry a port.
+fn label_after<'a>(authority: &'a str, labels: &[String]) -> Option<&'a str> {
+    if authority.starts_with('[') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let mut parts = host.split('.');
+    parts.find(|p| labels.iter().any(|l| l == p))?;
+    let next = parts.next()?;
+    (next.len() <= 63 && crate::settings_style::scope_shaped(next)).then_some(next)
+}
+
+/// The region a signature is scoped to: the settings' own `region`; else, with `region_after` set,
+/// the label after the first host label equal to one of them; else (no `region_after`) the one the
+/// host names (`region_of_host`); else `region_default`, logged per signature; else the one the host
+/// names; else nothing (`NoRegion`).
+fn resolve_region<'a>(
+    env: &impl Env,
+    params: &'a SigV4Params,
+    host: &'a str,
+) -> Result<&'a str, SignError> {
+    if let Some(region) = params.region.as_deref() {
+        return Ok(region);
+    }
+    if params.region_after.is_empty() {
+        if let Some(region) = region_of_host(host) {
+            return Ok(region);
+        }
+    } else if let Some(region) = label_after(host, &params.region_after) {
+        return Ok(region);
+    }
+    if let Some(default) = params.region_default.as_deref() {
+        let hint = if params.region_after.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (use a host whose label after one of {} is the region)",
+                params.region_after.join(", ")
+            )
+        };
+        env.note(
+            level::WARN,
+            &format!(
+                "could not derive the signing region from the provider host '{host}'; signing with the default region '{default}'{hint}"
+            ),
+        );
+        return Ok(default);
+    }
+    region_of_host(host).ok_or(SignError::NoRegion)
 }
 
 /// Whether `value` may ride in a header line: no control character but a tab, and no DEL.
@@ -199,6 +270,8 @@ impl<'a> CredentialView<'a> {
             Some(ACCESS_KEY_ID_EMPTY)
         } else if !is_legal_header_value(access) {
             Some(ACCESS_KEY_ID_UNSENDABLE)
+        } else if access.contains(['/', ',']) || access.starts_with(char::is_whitespace) {
+            Some(ACCESS_KEY_ID_SCOPE)
         } else {
             None
         };
@@ -233,11 +306,16 @@ pub(crate) fn with_fields<T>(
     params: &SigV4Params,
     credential: CredentialView<'_>,
     facts: &SignFacts<'_>,
-    emit: impl FnOnce(&[(&'static str, &[u8])]) -> T,
+    emit: impl FnOnce(&[(&'static str, &[u8])], &Hex64, &str) -> T,
 ) -> Result<T, SignError> {
-    let region = match params.region.as_deref() {
-        Some(region) => region,
-        None => region_of_host(facts.host).ok_or(SignError::NoRegion)?,
+    let region = resolve_region(env, params, facts.host)?;
+    let mut normalized_region;
+    let region = if params.region.is_none() && region.bytes().any(|b| b.is_ascii_uppercase()) {
+        normalized_region = Page::new();
+        normalized_region.push_lower(region);
+        normalized_region.as_str()
+    } else {
+        region
     };
     let service = params.service.as_str();
     let token = credential.session_token;
@@ -300,7 +378,7 @@ pub(crate) fn with_fields<T>(
     } else {
         3
     };
-    Ok(emit(&fields[..count]))
+    Ok(emit(&fields[..count], &signature, region))
 }
 
 #[cfg(test)]
@@ -315,7 +393,7 @@ pub(crate) fn sign(
     credential: CredentialView<'_>,
     facts: &SignFacts<'_>,
 ) -> Result<Vec<Field>, SignError> {
-    with_fields(env, params, credential, facts, |fields| {
+    with_fields(env, params, credential, facts, |fields, _, _| {
         fields
             .iter()
             .map(|(name, value)| (*name, SecureVec::from(*value)))

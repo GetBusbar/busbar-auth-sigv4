@@ -63,6 +63,17 @@ impl<const N: usize> Text<N> {
         std::str::from_utf8(self.bytes()).unwrap_or_default()
     }
 
+    /// The text's length in bytes, read without the UTF-8 check a `str` deref makes.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes().len()
+    }
+
+    /// The offset, from `from`, of the last `byte` at or after `from`: a scan back from the end
+    /// that stops at the first match, with no UTF-8 check of the text before it.
+    pub(crate) fn rfind_byte(&self, from: usize, byte: u8) -> Option<usize> {
+        self.bytes().get(from..)?.iter().rposition(|&b| b == byte)
+    }
+
     /// Append `more`, the bytes of whole characters.
     fn extend(&mut self, more: &[u8]) {
         if self.spill.is_empty() {

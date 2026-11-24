@@ -529,9 +529,11 @@ pub enum Judgement<'a> {
     Wanted(&'a str),
 }
 
-/// The longest AccessKeyId AWS issues: a logged id is capped here, and a longer one is declined
-/// before it is looked up.
-const ACCESS_KEY_ID_LOG_CAP: usize = 128;
+/// The longest AccessKeyId AWS issues: a longer one is declined before it is looked up.
+const ACCESS_KEY_ID_MAX: usize = 128;
+
+/// How many characters of a client's AccessKeyId a log line carries.
+const ACCESS_KEY_ID_LOG_CAP: usize = ACCESS_KEY_ID_MAX;
 
 /// The client's AccessKeyId as the log carries it, written straight into the log line: its first
 /// [`ACCESS_KEY_ID_LOG_CAP`] characters, escaped (`char::escape_debug`), so a tab, a quote or a
@@ -587,7 +589,7 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     };
     // An AccessKeyId longer than any AWS or core issues can name no credential: it is declined
     // here, so it is never sent to core as the id to look up.
-    if parsed.access_key_id.len() > ACCESS_KEY_ID_LOG_CAP {
+    if parsed.access_key_id.len() > ACCESS_KEY_ID_MAX {
         return reject_with_id(
             env,
             VerifyError::MalformedAuthorization,

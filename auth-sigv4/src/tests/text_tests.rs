@@ -63,3 +63,18 @@ fn a_text_reads_the_same_inline_and_spilled() {
     assert_eq!(written::<7>().len(), expected.len());
     assert_eq!(Text::<8>::new().as_str(), "");
 }
+
+/// The byte length and the backward byte search agree with the text, inline and spilled, and
+/// answer offsets from `from`.
+#[test]
+fn byte_len_and_rfind_byte_read_the_bytes_held() {
+    for room in ["/a/b/c", "/a/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/c"] {
+        let mut text = Text::<16>::new();
+        text.push_str(room);
+        assert_eq!(text.byte_len(), room.len(), "{room}");
+        assert_eq!(text.rfind_byte(0, b'/'), room.rfind('/'), "{room}");
+        assert_eq!(text.rfind_byte(2, b'/'), room[2..].rfind('/'), "{room}");
+        assert_eq!(text.rfind_byte(0, b'x'), None, "{room}");
+        assert_eq!(text.rfind_byte(room.len() + 1, b'/'), None, "{room}");
+    }
+}

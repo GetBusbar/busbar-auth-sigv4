@@ -2636,7 +2636,7 @@ fn post_of(lines: &[(String, String)]) -> Request<'_> {
 
 #[test]
 fn an_access_key_id_longer_than_any_issued_is_never_looked_up() {
-    let akid = "A".repeat(ACCESS_KEY_ID_LOG_CAP + 1);
+    let akid = "A".repeat(ACCESS_KEY_ID_MAX + 1);
     let s = sign(SECRET, &akid, None, b"", None);
     assert_prefilter_rejects(
         &post_of(&s.lines),
@@ -2644,7 +2644,7 @@ fn an_access_key_id_longer_than_any_issued_is_never_looked_up() {
         Some(&akid[..ACCESS_KEY_ID_LOG_CAP]),
     );
     // The longest id still names a credential to look up.
-    let akid = "A".repeat(ACCESS_KEY_ID_LOG_CAP);
+    let akid = "A".repeat(ACCESS_KEY_ID_MAX);
     let s = sign(SECRET, &akid, None, b"", None);
     let req = post_of(&s.lines);
     assert_eq!(

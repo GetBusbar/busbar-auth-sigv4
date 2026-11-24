@@ -123,12 +123,12 @@ pub(crate) fn push_canonical_uri(out: &mut Page, path: &str, service: &str) {
 /// Each kept segment is written encoded and a `..` truncates back to the last `/` written here: an
 /// encoded segment never holds a `/`, so the result is what encoding the normalized path gives.
 fn push_normalized_encoded_path(out: &mut Page, path: &str) {
-    let base = out.len();
+    let base = out.as_bytes().len();
     for segment in path.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
-                if let Some(slash) = out[base..].rfind('/') {
+                if let Some(slash) = out.as_bytes()[base..].iter().rposition(|&b| b == b'/') {
                     out.truncate(base + slash);
                 }
             }
@@ -140,7 +140,7 @@ fn push_normalized_encoded_path(out: &mut Page, path: &str) {
     }
     let last = path.rsplit('/').next().unwrap_or("");
     let trailing = path.contains('/') && matches!(last, "" | "." | "..");
-    if out.len() == base || trailing {
+    if out.as_bytes().len() == base || trailing {
         out.push('/');
     }
 }
@@ -267,7 +267,8 @@ pub(crate) fn amz_stamps(epoch_secs: u64) -> (Stamp, Stamp) {
     let mut amzdate = Stamp::new();
     let mut datestamp = Stamp::new();
     let _ = write!(datestamp, "{year:04}{month:02}{day:02}");
-    let _ = write!(amzdate, "{year:04}{month:02}{day:02}T{h:02}{mi:02}{s:02}Z");
+    amzdate.push_str(&datestamp);
+    let _ = write!(amzdate, "T{h:02}{mi:02}{s:02}Z");
     (amzdate, datestamp)
 }
 

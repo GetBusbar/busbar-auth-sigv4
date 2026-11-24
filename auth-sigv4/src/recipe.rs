@@ -99,6 +99,17 @@ fn string_to_sign<H: AsRef<str>>(
     if let Some(text) = token {
         insert_line(&mut lines, X_AMZ_SECURITY_TOKEN, text);
     }
+    ordered_string_to_sign(env, r, &lines, signed_headers)
+}
+
+/// Build the string to sign from headers already ordered by lowercased name with ties in
+/// request order. Inbound verification has established this order while selecting signed lines.
+fn ordered_string_to_sign<H, L: AsRef<str>>(
+    env: &impl Env,
+    r: &Aws4Request<'_, H>,
+    lines: &[(L, L)],
+    signed_headers: &mut Page,
+) -> Result<Wide, CryptoErr> {
     // The canonical request, written once: each header line straight into it, each name into the
     // `SignedHeaders` list beside it.
     let mut request = Canon::new();
@@ -113,7 +124,8 @@ fn string_to_sign<H: AsRef<str>>(
         request.push_str(part);
     }
     let mut previous: Option<&str> = None;
-    for &(name, value) in &lines {
+    for (name, value) in lines {
+        let name = name.as_ref();
         if previous.is_some_and(|before| lower(before).eq(lower(name))) {
             request.push(',');
         } else {
@@ -125,7 +137,7 @@ fn string_to_sign<H: AsRef<str>>(
             request.push(':');
             signed_headers.push_lower(name);
         }
-        request.push_spaced(value);
+        request.push_spaced(value.as_ref());
         previous = Some(name);
     }
     if previous.is_some() {
@@ -162,6 +174,11 @@ pub(crate) fn sign_into<H: AsRef<str>>(
     signed_headers: &mut Page,
 ) -> Result<Hex64, CryptoErr> {
     let text = string_to_sign(env, request, token, signed_headers)?;
+    signature(env, key, &text)
+}
+
+/// The lowercase-hex HMAC over a completed string to sign.
+fn signature(env: &impl Env, key: &Key32, text: &Wide) -> Result<Hex64, CryptoErr> {
     let mac = env.hmac_sha256(key.as_bytes(), text.as_bytes())?;
     Ok(Hex64::of(mac.as_bytes()))
 }
@@ -183,12 +200,13 @@ pub(crate) fn sign<H: AsRef<str>>(
 }
 
 /// Whether `presented` is the signature `request` carries under the day key `secret` derives,
-/// compared in constant time.
+/// compared in constant time. The headers must already be in canonical name order with ties
+/// in request order.
 ///
 /// # Errors
 ///
 /// The host's crypto error: no verdict.
-pub(crate) fn verify<H: AsRef<str>>(
+pub(crate) fn verify_ordered<H: AsRef<str>>(
     env: &impl Env,
     secret: &str,
     request: &Aws4Request<'_, H>,
@@ -202,7 +220,8 @@ pub(crate) fn verify<H: AsRef<str>>(
         request.service,
     )?;
     let mut signed_headers = Page::new();
-    let signature = sign_into(env, &key, request, None, &mut signed_headers)?;
+    let text = ordered_string_to_sign(env, request, request.headers, &mut signed_headers)?;
+    let signature = signature(env, &key, &text)?;
     Ok(ct_eq(signature.as_str().as_bytes(), presented.as_bytes()))
 }
 

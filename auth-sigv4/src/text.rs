@@ -50,7 +50,7 @@ impl<const N: usize> Text<N> {
     }
 
     /// The text's bytes, wherever they are held.
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         if self.spill.is_empty() {
             &self.inline[..self.used]
         } else {
@@ -60,7 +60,7 @@ impl<const N: usize> Text<N> {
 
     /// The text.
     pub(crate) fn as_str(&self) -> &str {
-        std::str::from_utf8(self.bytes()).unwrap_or_default()
+        std::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
 
     /// Append `more`, the bytes of whole characters.
@@ -93,7 +93,7 @@ impl<const N: usize> Text<N> {
     /// Append `s` lowercased (a byte fold in place when `s` is ASCII).
     pub(crate) fn push_lower(&mut self, s: &str) {
         if s.is_ascii() {
-            let from = self.bytes().len();
+            let from = self.as_bytes().len();
             self.push_str(s);
             let written = if self.spill.is_empty() {
                 &mut self.inline[from..self.used]

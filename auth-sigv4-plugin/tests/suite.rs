@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `sigv4` plugin through the SDK's auth suite and `migrate` suite (IF §14), on the safe test
-//! host: the generic cases (describe, open, close, the entry guard, zeroize) plus these inbound
-//! SigV4 cases, on the plugin's own `PLUGIN` and, in CI, its release cdylib through admit
-//! (`BUSBAR_PLUGIN_CDYLIB`). No `unsafe`, no raw door.
-//!
-//! These replace the old door tests (`verify_door`, `conformance`, `outbound_clock`). Core issues
-//! the credential a verify looks up: the plugin answers `ISSUED_WANTED` with the AccessKeyId and
-//! core calls it again with the secret, an empty one for an id core holds none for (an unknown
-//! id, a disabled or revoked key). The suite observes each call's raw answer and makes no lookup
-//! of its own, so the cases here state the first call's answer; the second call's verdicts are the
-//! logic crate's unit tests. The ticketed-read, short buffer and host-slot cases of the old door
-//! are gone with the mechanism they tested: core owns the lookup, the buffers and the strip
-//! (`D_CRED_HEADER`).
+//! The linked `sigv4` plugin through the SDK's safe auth and migrate suites (IF §14).
+//! The auth suite can assert the first verify call's `ISSUED_WANTED` answer or follow it through
+//! a lookup in `FakeNeeds` to the plugin's final verdict. The fixture uses the AccessKeyId as
+//! the lookup key. `load_into_core.rs` separately covers admission of the release cdylib in CI.
 
 mod signature;
 
@@ -50,9 +41,9 @@ struct Signed {
 }
 
 impl Signed {
-    /// Sign a POST of `body` to [`PATH`] with `secret` as `akid`, declaring `declared` as its
-    /// payload hash (the body's own unless a case says otherwise); `host_line` puts the signed
-    /// host in a `host` line (HTTP/1.1) or leaves it to the authority (HTTP/2).
+    /// Sign a request with `method` and `body` to [`PATH`] with `secret` as `akid`, using
+    /// `declared` as the payload hash when given. `host_line` puts the signed host in a `host`
+    /// line (HTTP/1.1) or leaves it to the authority (HTTP/2).
     fn new(
         secret: &str,
         akid: &str,
@@ -73,7 +64,7 @@ impl Signed {
             "us-east-1",
             "svc",
             method,
-            "/model/vendor.model/converse",
+            PATH,
             query,
             &signed_over,
             &payload,
@@ -136,16 +127,17 @@ fn case<'a>(signed: &'a Signed, pairs: &'a [Pair<'a>], expect: Expect<'a>) -> Au
 fn needs() -> FakeNeeds {
     let mut needs = FakeNeeds::new();
     needs.issued("sigv4", AKID, SECRET.as_bytes());
+    needs.secret("/credential", format!("AKIDEXAMPLE:{SECRET}").as_bytes());
     needs
 }
 
-/// What one `verify` call answers, which is what the SDK's auth suite observes (it reports the
-/// raw answer and makes no lookup: core's lookup and the second call are the kernel's to test). A
-/// well-formed signed request asks for the credential core issued under its AccessKeyId, known to
-/// core or not; a tampered body and `UNSIGNED-PAYLOAD` are refused before anything is asked for.
-/// What the second call decides with the credential in hand (a wrong secret, an unknown or dead
-/// id, the 300 s clock window, a query, method or authority that changed after signing) is judged
-/// in the logic crate's `inbound_tests.rs`, over the same recipe.
+// The pinned SDK exercises each advertised frame style on the same instance as
+// the verify cases. Its synthetic upstream is suite.invalid, so give it a region.
+const STREAM_BINDING: &[u8] =
+    br#"{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}"#;
+
+/// A well-formed request asks for its AccessKeyId on the first verify call. A tampered body,
+/// an unsigned payload, or a date outside the five-minute window is refused before lookup.
 #[test]
 fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_first() {
     let live = Signed::live(b"{\"x\":1}");
@@ -180,11 +172,29 @@ fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_
             Expect::IssuedWanted("BBAKUNKNOWN00000000"),
         ),
         case(&get, &get_pairs, Expect::IssuedWanted(AKID)),
+        case(&get, &get_pairs, Expect::Subject(AKID)),
         case(&h2, &h2_pairs, Expect::IssuedWanted(AKID)),
+        case(&h2, &h2_pairs, Expect::Subject(AKID)),
         case(&tampered, &tampered_pairs, Expect::Rejected(BAD_CREDENTIAL)),
         case(&unsigned, &unsigned_pairs, Expect::Rejected(BAD_CREDENTIAL)),
     ];
-    suites::auth(&PLUGIN, b"{}", needs(), &cases);
+    suites::auth(&PLUGIN, STREAM_BINDING, needs(), &cases);
+}
+
+#[test]
+fn signed_requests_are_verified_against_the_issued_credential() {
+    let body = br#"{"x":1}"#;
+    let live = Signed::live(body);
+    let live_pairs = live.pairs();
+    let wrong = Signed::new("different-fixture-key", AKID, "POST", "", body, None, true);
+    let wrong_pairs = wrong.pairs();
+
+    let cases = [
+        case(&live, &live_pairs, Expect::Subject(AKID)),
+        case(&wrong, &wrong_pairs, Expect::IssuedWanted(AKID)),
+        case(&wrong, &wrong_pairs, Expect::Rejected(BAD_CREDENTIAL)),
+    ];
+    suites::auth(&PLUGIN, STREAM_BINDING, needs(), &cases);
 }
 
 /// A credential that is not SigV4 is not this plugin's: a Bearer, another scheme and no
@@ -209,20 +219,18 @@ fn another_scheme_is_not_mine() {
         case(&basic, &basic_pairs, Expect::NotMine),
         case(&none, &none_pairs, Expect::NotMine),
     ];
-    suites::auth(&PLUGIN, b"{}", needs(), &cases);
+    suites::auth(&PLUGIN, STREAM_BINDING, needs(), &cases);
 }
 
 /// An outbound binding opens through the same suite: describe, open and close over its config,
 /// with the credential a secret position custody resolves.
 #[test]
 fn an_outbound_binding_opens() {
-    let mut needs = FakeNeeds::new();
-    needs.secret("/credential", format!("AKIDEXAMPLE:{SECRET}").as_bytes());
-    suites::auth(
+    suites::migrate(
         &PLUGIN,
         br#"{"style":"sigv4","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}"#,
-        needs,
-        &[],
+        needs(),
+        MigrateExpect::Settled { config: None, core_cfg: &[] },
     );
 }
 
@@ -252,6 +260,16 @@ fn the_legacy_region_unread_is_dropped_on_open() {
     );
 }
 
+#[test]
+fn settling_a_stream_binding_preserves_its_style_and_credential_reference() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}"#,
+        needs(),
+        MigrateExpect::Settled { config: Some(STREAM_BINDING), core_cfg: &[] },
+    );
+}
+
 /// A config in no shape this plugin knows is refused `R_CONFIG`.
 #[test]
 fn a_config_in_no_known_shape_is_refused() {
@@ -274,11 +292,15 @@ fn a_config_in_no_known_shape_is_refused() {
     }
 }
 
-/// E01 (1.6 names, phase 1): the image states its credential carriers by BOTH names until phase 2 retires
-/// D_CRED_HEADER (NEEDS AUTH-PLUGINS-SWITCH): `D_CARRIER`, which the loader reads as the instance's carriers, and
-/// `D_CRED_HEADER`, which an engine older than the cred_headers union still reads.
+/// The number of the auth describe item `D_CRED_HEADER`, retired in E01 phase 2 for `D_CARRIER`
+/// (docs/plugin-interface-1.6-growth.md, "Retired in phase 2 (auth)"); the number stays reserved, the name leaves.
+const RETIRED_D_CRED_HEADER: u16 = 0x0180;
+
+/// E01 (1.6 names): the image states its credential carriers as `D_CARRIER` only, never the retired
+/// `D_CRED_HEADER`. The loader reads the carriers' header fields as the instance's cred headers, so core's strip
+/// set and verdict cache key are unchanged.
 #[test]
-fn the_image_states_its_carriers_as_d_carrier_and_d_cred_header() {
+fn the_image_states_its_carriers_as_d_carrier_only() {
     let harness = busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, needs())
         .expect("the image is admitted");
     let port = harness
@@ -313,11 +335,22 @@ fn the_image_states_its_carriers_as_d_carrier_and_d_cred_header() {
             .collect::<Vec<_>>(),
         "D_CARRIER: one header carrier per credential line, no proof flag"
     );
-    // D_CRED_HEADER is still stated: every carrier field is among the cred headers (the loader joins both names).
+    // The cred headers come from the D_CARRIER fields alone.
     let cred: Vec<&str> = port.cred_headers().iter().map(|h| &**h).collect();
     assert_eq!(
         cred,
         expected.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
         "the cred headers are exactly the carrier fields, once each"
+    );
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image's describe");
+    assert!(
+        described
+            .items
+            .iter()
+            .all(|(tag, _)| *tag != RETIRED_D_CRED_HEADER),
+        "the describe states no retired D_CRED_HEADER item"
     );
 }

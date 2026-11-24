@@ -8,8 +8,13 @@
 //! place of the governance store, and the lookup rules (the dummy secret never admits, a credential
 //! core holds none for never admits).
 
+use std::cell::Cell;
+
+use busbar_plugin_abi::host::CryptoErr;
+
 use super::*;
-use crate::crypto::reference::Reference;
+use crate::crypto::reference::{take_lines, Reference};
+use crate::crypto::Key32;
 use crate::fixtures::sign_v4;
 use crate::sigv4::{format_amz_time, sha256_hex, uri_encode_path};
 
@@ -253,7 +258,12 @@ fn sigv4_claims_the_whole_scheme_before_decoding_its_parameters() {
             &b"AWS4-HMAC-SHA256 Credential=bad\xff"[..],
             Judgement::Reject,
         ),
+        (
+            &b"aWs4-hMaC-sHa256 Credential=bad\xff"[..],
+            Judgement::Reject,
+        ),
         (&b"AWS4-HMAC-SHA256X token"[..], Judgement::Pass),
+        (&b"aWs4-hMaC-sHa256X token"[..], Judgement::Pass),
         (&b"AWS4-HMAC-SHA256-OTHER token"[..], Judgement::Pass),
     ] {
         let req = Request {
@@ -579,20 +589,13 @@ fn test_verify_inbound_sigv4_expired_date_rejected() {
     let (parsed, headers, ph) =
         signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
     let req = inbound(&headers, &ph, amzdate);
-    let now = signed_epoch + CLOCK_SKEW_SECS + 60;
     assert_eq!(
-        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch + 301),
         Err(VerifyError::Expired)
     );
-    let now2 = signed_epoch.saturating_sub(CLOCK_SKEW_SECS + 60);
     assert_eq!(
-        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now2),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch - 301),
         Err(VerifyError::Expired)
-    );
-    let now3 = signed_epoch + CLOCK_SKEW_SECS - 1;
-    assert_eq!(
-        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now3),
-        Ok(())
     );
 }
 
@@ -756,23 +759,11 @@ fn test_verify_inbound_sigv4_exact_skew_boundary_accepted() {
         signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
     let req = inbound(&headers, &ph, amzdate);
     assert_eq!(
-        verify_inbound_sigv4(
-            &Reference,
-            &parsed,
-            &req,
-            secret,
-            signed_epoch + CLOCK_SKEW_SECS
-        ),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch + 300),
         Ok(())
     );
     assert_eq!(
-        verify_inbound_sigv4(
-            &Reference,
-            &parsed,
-            &req,
-            secret,
-            signed_epoch.saturating_sub(CLOCK_SKEW_SECS)
-        ),
+        verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch - 300),
         Ok(())
     );
 }
@@ -935,15 +926,66 @@ impl Fake {
     }
 }
 
+#[derive(Default)]
+struct TestCrypto {
+    fail_sha256: bool,
+    sha_calls: Cell<usize>,
+    hmac_calls: Cell<usize>,
+}
+
+impl Env for TestCrypto {
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
+        self.sha_calls.set(self.sha_calls.get() + 1);
+        if self.fail_sha256 {
+            return Err(CryptoErr::Rng);
+        }
+        Reference.sha256(data)
+    }
+
+    fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> Result<Key32, CryptoErr> {
+        self.hmac_calls.set(self.hmac_calls.get() + 1);
+        Reference.hmac_sha256(key, data)
+    }
+
+    fn note(&self, level: u32, msg: &str) {
+        Reference.note(level, msg);
+    }
+}
+
 /// `judge` as core drives it: the first call, and (when it asks for the credential) the second
 /// with what core issued.
 fn judge_with(req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
-    let id = match judge(&Reference, req, Issued::Asked) {
+    judge_with_env(&Reference, req, fake)
+}
+
+fn judge_with_env(env: &impl Env, req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
+    let id = match judge(env, req, Issued::Asked) {
         Judgement::Wanted(id) => id,
         other => return kept(other),
     };
     let secret = fake.issued(id);
-    kept(judge(&Reference, req, Issued::Looked(&secret)))
+    kept(judge(env, req, Issued::Looked(&secret)))
+}
+
+/// A request-only decline does no issued-credential or crypto work.
+fn assert_prefilter_rejects(req: &Request<'_>, reason: &str, logged_id: Option<&str>) {
+    let crypto = TestCrypto::default();
+    let mut fake = Fake::default();
+    let _ = take_lines();
+    assert_eq!(judge_with_env(&crypto, req, &mut fake), Judgement::Reject);
+    let logged = take_lines();
+
+    assert!(fake.reads.is_empty(), "{reason}: {:?}", fake.reads);
+    assert_eq!(crypto.sha_calls.get(), 0, "{reason}");
+    assert_eq!(crypto.hmac_calls.get(), 0, "{reason}");
+    let id_field = logged_id.map_or_else(String::new, |id| format!(" access_key_id=\"{id}\""));
+    assert_eq!(
+        logged,
+        [(
+            level::INFO,
+            format!("sigv4 inbound request rejected: declined (reason={reason}{id_field})"),
+        )]
+    );
 }
 
 /// The answer with its subject kept, for a test that outlives the request it judged.
@@ -1037,7 +1079,16 @@ fn run_with_authority(
     authority: &[u8],
     fake: &mut Fake,
 ) -> Judgement<'static> {
-    let req = Request {
+    judge_with(&request_from_lines(lines, query, body, authority), fake)
+}
+
+fn request_from_lines<'a>(
+    lines: &'a [(String, String)],
+    query: Option<&'a str>,
+    body: Option<&'a [u8]>,
+    authority: &'a [u8],
+) -> Request<'a> {
+    Request {
         method: b"POST",
         path: PATH.as_bytes(),
         query: query.map(str::as_bytes),
@@ -1048,8 +1099,7 @@ fn run_with_authority(
         body,
         now: NOW,
         authority,
-    };
-    judge_with(&req, fake)
+    }
 }
 
 #[test]
@@ -1064,6 +1114,16 @@ fn a_signed_request_over_a_live_credential_is_its_access_key_id() {
         fake.reads,
         [("sigv4".to_string(), AKID.to_string())],
         "one read, kind sigv4, id the AccessKeyId"
+    );
+}
+
+#[test]
+fn a_mixed_case_authorization_scheme_is_admitted() {
+    let mut s = sign(SECRET, AKID, None, b"", None);
+    s.lines[0].1 = s.auth.replacen(SIGV4_ALGORITHM, "aWs4-hMaC-sHa256", 1);
+    assert_eq!(
+        run(&s.lines, None, Some(b""), &mut Fake::default()),
+        Judgement::Identity(AKID)
     );
 }
 
@@ -1159,6 +1219,29 @@ fn an_unknown_access_key_id_runs_the_full_check_and_rejects() {
 }
 
 #[test]
+fn live_and_dummy_credentials_run_the_same_hmac_chain() {
+    const UNKNOWN_ID: &str = "BBAKUNKNOWN000000000";
+    let live = sign(SECRET, AKID, None, b"", None);
+    let dummy = sign(SECRET, UNKNOWN_ID, None, b"", None);
+    let live_req = request_from_lines(&live.lines, None, Some(b""), b"");
+    let dummy_req = request_from_lines(&dummy.lines, None, Some(b""), b"");
+    let live_crypto = TestCrypto::default();
+    let dummy_crypto = TestCrypto::default();
+    let mut fake = Fake::default();
+
+    assert_eq!(
+        judge_with_env(&live_crypto, &live_req, &mut fake),
+        Judgement::Identity(AKID)
+    );
+    assert_eq!(
+        judge_with_env(&dummy_crypto, &dummy_req, &mut fake),
+        Judgement::Reject
+    );
+    assert_eq!(live_crypto.hmac_calls.get(), 5);
+    assert_eq!(dummy_crypto.hmac_calls.get(), live_crypto.hmac_calls.get());
+}
+
+#[test]
 fn the_dummy_secret_never_admits_even_when_it_verifies() {
     let s = sign(DUMMY_SECRET, "BBAKUNKNOWN000000000", None, b"", None);
     assert_eq!(
@@ -1176,7 +1259,7 @@ fn a_credential_that_is_not_live_never_admits() {
 }
 
 #[test]
-fn an_expired_signature_rejects() {
+fn an_expired_signature_rejects_before_lookup() {
     let s = sign(SECRET, AKID, None, b"", None);
     let req = Request {
         method: b"POST",
@@ -1191,7 +1274,17 @@ fn an_expired_signature_rejects() {
         now: NOW + CLOCK_SKEW_SECS + 60,
         authority: b"",
     };
-    assert_eq!(judge_with(&req, &mut Fake::default()), Judgement::Reject);
+    let mut fake = Fake::default();
+    assert_eq!(judge_with(&req, &mut fake), Judgement::Reject);
+    assert!(
+        fake.reads.is_empty(),
+        "expiry is known before custody lookup"
+    );
+    assert_eq!(
+        judge(&Reference, &req, Issued::Looked(SECRET.as_bytes())),
+        Judgement::Reject,
+        "the second call still checks the date"
+    );
 }
 
 #[test]
@@ -1207,6 +1300,26 @@ fn a_tampered_body_rejects_before_any_read() {
     assert!(
         fake.reads.is_empty(),
         "the body bind precedes the read, as in the kernel"
+    );
+}
+
+#[test]
+fn a_tampered_body_rejects_with_a_supplied_credential() {
+    let signed_body = br#"{"max_tokens":16}"#;
+    let s = sign(SECRET, AKID, None, signed_body, None);
+    let req = request_from_lines(&s.lines, None, Some(signed_body), b"");
+    assert_eq!(
+        judge(&Reference, &req, Issued::Looked(SECRET.as_bytes())),
+        Judgement::Identity(AKID)
+    );
+
+    let tampered = Request {
+        body: Some(br#"{"max_tokens":999999}"#),
+        ..req
+    };
+    assert_eq!(
+        judge(&Reference, &tampered, Issued::Looked(SECRET.as_bytes())),
+        Judgement::Reject
     );
 }
 
@@ -1294,6 +1407,35 @@ fn the_structural_gate_rejects_before_any_read() {
 }
 
 #[test]
+fn a_missing_signed_header_rejects_before_hashing_or_looking_up_the_credential() {
+    let s = sign(SECRET, AKID, None, b"", None);
+    let auth = s.auth.replace("x-amz-date,", "x-amz-date;x-example,");
+    let lines = with_line(&s.lines, "authorization", &auth);
+    let req = request_from_lines(&lines, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "signed-headers", Some(AKID));
+}
+
+#[test]
+fn mandatory_signed_fields_and_date_validation_precede_missing_ordinary_headers() {
+    let s = sign(SECRET, AKID, None, b"", None);
+    let auth = s.auth.replace("x-amz-date,", "x-amz-date;x-example,");
+    let lines = with_line(&s.lines, "authorization", &auth);
+
+    let mut missing_date = lines.clone();
+    missing_date.retain(|(name, _)| name != X_AMZ_DATE);
+    let req = request_from_lines(&missing_date, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "no x-amz-content-sha256 or x-amz-date line", None);
+
+    let unsigned_date = with_line(&lines, "authorization", &auth.replace("x-amz-date;", ""));
+    let req = request_from_lines(&unsigned_date, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "x-amz-date is not signed", None);
+
+    let invalid_date = with_line(&lines, X_AMZ_DATE, "not-a-date");
+    let req = request_from_lines(&invalid_date, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "missing-date", Some(AKID));
+}
+
+#[test]
 fn a_tampered_path_query_or_method_rejects() {
     let s = sign(SECRET, AKID, Some("a=1"), b"", None);
     assert_eq!(
@@ -1335,6 +1477,73 @@ fn a_host_that_lent_no_body_rejects_with_a_warn() {
     assert!(logged[0].contains("the host lent no body"), "{logged:?}");
 }
 
+#[test]
+fn a_body_hash_crypto_failure_is_warned_without_an_access_key_id() {
+    let body = b"signed body";
+    let s = sign(SECRET, AKID, None, body, None);
+    let req = request_from_lines(&s.lines, None, Some(body), b"");
+    let crypto = TestCrypto {
+        fail_sha256: true,
+        ..TestCrypto::default()
+    };
+    let mut fake = Fake::default();
+    let _ = take_lines();
+    assert_eq!(judge_with_env(&crypto, &req, &mut fake), Judgement::Reject);
+    let logged = take_lines();
+
+    assert!(fake.reads.is_empty());
+    assert_eq!(crypto.sha_calls.get(), 1);
+    assert_eq!(crypto.hmac_calls.get(), 0);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let (at, message) = &logged[0];
+    assert_eq!(*at, level::WARN, "{message}");
+    assert!(message.contains("reason=crypto"), "{message}");
+    assert!(!message.contains("access_key_id="), "{message}");
+    assert!(!message.contains(AKID), "{message}");
+}
+
+#[test]
+fn a_malformed_declared_body_hash_rejects_before_hashing_or_looking_up_the_credential() {
+    let body = b"signed body";
+    for declared in ["ab12".to_string(), "g".repeat(64), "a".repeat(65)] {
+        let s = sign(SECRET, AKID, None, body, Some(&declared));
+        let req = request_from_lines(&s.lines, None, Some(body), b"");
+        assert_prefilter_rejects(&req, "payload hash mismatch", None);
+    }
+}
+
+#[test]
+fn malformed_signatures_reject_before_hashing_or_looking_up_the_credential() {
+    let body = b"signed body";
+    let s = sign(SECRET, AKID, None, body, None);
+    let (prefix, _) = s.auth.rsplit_once("Signature=").expect("signature field");
+    for invalid in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ] {
+        let lines = with_line(
+            &s.lines,
+            "authorization",
+            &format!("{prefix}Signature={invalid}"),
+        );
+        let req = request_from_lines(&lines, None, Some(body), b"");
+        assert_prefilter_rejects(&req, "unparseable SigV4 authorization", None);
+    }
+
+    let auth = format!("{prefix}Signature=a");
+    let lines = with_line(&s.lines, "authorization", &auth);
+    let mut missing_date = lines.clone();
+    missing_date.retain(|(name, _)| name != X_AMZ_DATE);
+    let req = request_from_lines(&missing_date, None, Some(body), b"");
+    assert_prefilter_rejects(&req, "no x-amz-content-sha256 or x-amz-date line", None);
+
+    let unsigned_payload = with_line(&lines, X_AMZ_CONTENT_SHA256, "UNSIGNED-PAYLOAD");
+    let req = request_from_lines(&unsigned_payload, None, Some(body), b"");
+    assert_prefilter_rejects(&req, "unsigned payload refused", None);
+}
+
 /// r1-test1-1: an HTTP/2 request carries its host as `:authority`, never a `host` line. A signed
 /// `host` with no `host` line is judged over the authority the host lends.
 #[test]
@@ -1358,11 +1567,10 @@ fn a_signed_host_with_no_host_line_is_judged_over_the_http2_authority() {
         Judgement::Identity(AKID),
         "the authority stands in for the missing host line"
     );
-    assert_eq!(
-        run_with_authority(&wire, None, Some(b""), b"", &mut Fake::default()),
-        Judgement::Reject,
-        "no host line and no authority: the signed host cannot be rebuilt"
-    );
+    for authority in [&b""[..], &b"\xff"[..]] {
+        let req = request_from_lines(&wire, None, Some(b""), authority);
+        assert_prefilter_rejects(&req, "signed-headers", Some(AKID));
+    }
     assert_eq!(
         run_with_authority(
             &wire,
@@ -2050,18 +2258,25 @@ fn a_logged_access_key_id_is_escaped_and_capped() {
     let s = sign(SECRET, &akid, None, b"", None);
     let (judged, logged) = logged_judging(&s.lines, NOW);
     assert_eq!(judged, Judgement::Reject);
-    assert!(logged.contains("access_key_id="), "{logged}");
     assert!(!logged.contains('\t'), "a raw tab: {logged}");
-    assert!(logged.contains("AKID\\t\\\"x\\\""), "escaped: {logged}");
     // 128 characters kept before escaping: the 8-character raw prefix, then exactly 120 A's.
+    let field = format!(r#" access_key_id="AKID\t\"x\"{}""#, "A".repeat(120));
     assert!(
-        logged.contains(&format!("AKID\\t\\\"x\\\"{}", "A".repeat(120))),
-        "the head is kept: {logged}"
+        logged.contains(&field),
+        "quoted, escaped and capped: {logged}"
     );
     assert!(
         !logged.contains(&"A".repeat(121)),
         "capped at 128 characters: {logged}"
     );
+}
+
+#[test]
+fn a_logged_access_key_id_with_a_space_is_delimited() {
+    let s = sign(SECRET, "ID PART", None, b"", None);
+    let (judged, logged) = logged_judging(&s.lines, NOW);
+    assert_eq!(judged, Judgement::Reject);
+    assert!(logged.contains(r#"access_key_id="ID PART""#), "{logged}");
 }
 
 #[test]
@@ -2190,12 +2405,9 @@ fn test_verify_inbound_sigv4_authenticates_retained_request_framing_fields() {
     );
 }
 
-/// r1-prod0-1: the pre-auth prefilter must not rescan the whole client-supplied `SignedHeaders`
-/// once per request line. A huge list with many lines still judges as before (here: a REJECT, the
-/// signature cannot match) and in time proportional to lines + names, not their product. The
-/// sizes put the two orders far apart so the bound holds on a loaded debug runner: 10^5 lines x
-/// 10^5 names is 10^10 compares if scanned per line (minutes), about 2 x 10^6 if not (well under
-/// a second); the 10 s bound sits more than 10x away from both.
+/// The prefilter rejects a large list of absent signed names after selecting the wire lines.
+/// A binary search per line takes about two million comparisons at this size. A linear search
+/// per line would take about ten billion, so the 10 s bound leaves room for a loaded debug runner.
 #[test]
 fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan() {
     let (amzdate, datestamp) = format_amz_time(NOW);
@@ -2203,8 +2415,9 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
     let names: Vec<String> = (0..100_000).map(|i| format!("x-pad-{i:06}")).collect();
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
-         SignedHeaders=host;x-amz-content-sha256;x-amz-date;{}, Signature=00",
-        names.join(";")
+         SignedHeaders=host;x-amz-content-sha256;x-amz-date;{}, Signature={}",
+        names.join(";"),
+        "0".repeat(64)
     );
     let mut lines = vec![
         ("authorization".to_string(), auth),
@@ -2214,11 +2427,9 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
     ];
     // Lines the list does not name: each is a miss, the worst case for a linear scan.
     lines.extend((0..100_000).map(|i| (format!("x-other-{i}"), "v".to_string())));
+    let req = request_from_lines(&lines, None, Some(b""), b"");
     let started = clock_start();
-    assert_eq!(
-        run(&lines, None, Some(b""), &mut Fake::default()),
-        Judgement::Reject
-    );
+    assert_prefilter_rejects(&req, "signed-headers", Some(AKID));
     let took = clock_since(started);
     assert!(
         took < std::time::Duration::from_secs(10),

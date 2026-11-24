@@ -5,27 +5,25 @@
 //! passes before the request is admitted. The secret is read through a host store service, keeping
 //! the dummy-secret timing equivalence for an unknown AccessKeyId.
 //!
-//! The pieces: the `Authorization` parse, the `x-amz-date` window, and the canonical signing the
-//! check recomputes ([`recipe::verify_ordered`], which trims and collapses ASCII space runs in every signed
-//! value, quoted or not, as the outbound signer does); the structural gate before the body is
-//! checked; and the credential check (the signed-header prefilter, `UNSIGNED-PAYLOAD` refused, the
-//! body hash against the signed `x-amz-content-sha256` in constant time, the dummy-secret rule).
-//! The HMAC chain and the key derivation are `recipe`'s, over the host's crypto; the canonical URI and query and
-//! the algorithm tokens are the outbound signer's (`crate::sigv4`), shared.
+//! Before hashing the body or asking for the credential, the verifier parses `Authorization`,
+//! checks the `x-amz-date` window and scope date, and requires readable values for all signed
+//! headers. It also requires a signature of 64 lowercase hex digits and a declared payload hash
+//! of 64 hex digits in either case. It compares the body hash with the signed
+//! `x-amz-content-sha256` in constant time. [`recipe::verify`] then recomputes the signature with
+//! the host's crypto and the outbound signer's canonicalization.
 //!
 //! The AccessKeyId is looked up through core's issued credentials (`ISSUED_WANTED`, [`Issued`]),
 //! which answer an empty secret, not live, for an id core does not hold, in the time they answer
-//! a known one. The full constant-time verification ALWAYS runs, over the
-//! plugin's own dummy for a secret that is not live, and only (signature verified AND live)
-//! admits: an unknown id, a disabled or revoked key and a bad signature reject alike.
+//! a known one. Requests that pass the prefilter get full constant-time verification, using the
+//! plugin's dummy secret for an unknown id or a disabled or revoked key. Admission requires both
+//! a verified signature and a live credential.
 //!
 //! Every failure is one answer ([`Judgement::Reject`]): the kernel maps it to its one opaque 401.
 //! The reason never reaches the client: [`judge`] names a coarse category in the plugin's OWN log
-//! (an end-user decline at `info`, a host failure at `warn`). Pre-secret
-//! structural and body gates use fixed descriptive reasons; secret-read and signature-stage
-//! failures include the escaped, capped AccessKeyId. The signature-stage reasons share one category,
-//! so the log does not tell an unknown AccessKeyId from a bad signature either. No secret, no
-//! signature, no token, no body is ever written anywhere.
+//! (an end-user decline at `info`, a host failure at `warn`). Header-list and date validation
+//! failures and credential-check failures include the quoted, escaped, capped AccessKeyId. A missing
+//! or unsigned `x-amz-content-sha256` or `x-amz-date` logs a fixed description. An unknown AccessKeyId
+//! and a bad signature share the same reason. No secret, signature, token or body is logged.
 
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
@@ -39,8 +37,8 @@ use crate::recipe::{self, Aws4Request};
 use crate::text::{Page, Wide};
 
 use crate::sigv4::{
-    push_canonical_query, push_canonical_uri, Hex64, DAYS_PER_ERA, HEX_DIGEST_LEN, SECS_PER_DAY,
-    SECS_PER_HOUR, SIGNATURE_TERMINATION, SIGV4_ALGORITHM, UNIX_EPOCH_DAY_OFFSET,
+    push_canonical_query, push_canonical_uri, Hex64, SECS_PER_DAY, SECS_PER_HOUR,
+    SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
 };
 
 /// The canonical lowercase name of the `x-amz-date` header.
@@ -96,8 +94,8 @@ pub enum VerifyError {
     MissingDate,
     /// `x-amz-date` is outside the ±`CLOCK_SKEW_SECS` window (stale → possible replay, or far future).
     Expired,
-    /// A header named in `SignedHeaders` is not present on the request (cannot reconstruct the
-    /// canonical headers the client signed), or the mandatory `host` header is not signed.
+    /// `SignedHeaders` is malformed, omits the mandatory `host` name, or names a header absent
+    /// from the request.
     SignedHeadersMismatch,
     /// The recomputed signature did not match the one in the `Authorization` header (wrong secret,
     /// tampered request, or — indistinguishably — an unknown AccessKeyId verified against a dummy
@@ -155,9 +153,9 @@ impl<S: fmt::Debug> fmt::Debug for ParsedAuthHeader<S> {
 }
 
 /// Parse an inbound `Authorization: AWS4-HMAC-SHA256 Credential=.../..., SignedHeaders=..., Signature=...`
-/// header into its components. Returns `MissingAuthorization` when the value is not an AWS4-HMAC-SHA256
-/// credential at all (so a Bearer/Basic header falls through cleanly), and `MalformedAuthorization`
-/// when it claims to be SigV4 but is structurally broken.
+/// header into its components. The scheme is ASCII case-insensitive. Returns `MissingAuthorization`
+/// when the value is not an AWS4-HMAC-SHA256 credential at all (so a Bearer/Basic header falls through
+/// cleanly), and `MalformedAuthorization` when it claims to be SigV4 but is structurally broken.
 ///
 /// The `Credential` field is `AccessKeyId/datestamp/region/service/aws4_request` — five `/`-separated
 /// parts, the last of which MUST be `aws4_request`. The three comma-separated sections
@@ -171,7 +169,7 @@ pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>,
     let Some((algo, rest)) = value.split_once(' ') else {
         return Err(VerifyError::MissingAuthorization);
     };
-    if algo != SIGV4_ALGORITHM {
+    if !algo.eq_ignore_ascii_case(SIGV4_ALGORITHM) {
         return Err(VerifyError::MissingAuthorization);
     }
 
@@ -267,8 +265,48 @@ fn parse_amz_date(amzdate: &str) -> Option<u64> {
     let year_of_era = year % 400;
     let day_of_era =
         year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + (153 * month + 2) / 5 + day - 1;
-    let days = year / 400 * DAYS_PER_ERA + day_of_era - UNIX_EPOCH_DAY_OFFSET;
+    let days = year / 400 * 146_097 + day_of_era - 719_468;
     Some(days * SECS_PER_DAY + hour * SECS_PER_HOUR + minute * 60 + second)
+}
+
+/// Validate the signed timestamp and scope date. The clock window includes both endpoints.
+fn verify_amz_date(amzdate: &str, datestamp: &str, now: u64) -> Result<(), VerifyError> {
+    let req_epoch = parse_amz_date(amzdate).ok_or(VerifyError::MissingDate)?;
+    if req_epoch.abs_diff(now) > CLOCK_SKEW_SECS {
+        return Err(VerifyError::Expired);
+    }
+
+    // `parse_amz_date` passed, so `amzdate` is 16 ASCII bytes.
+    if datestamp != &amzdate[..8] {
+        return Err(VerifyError::MalformedAuthorization);
+    }
+    Ok(())
+}
+
+/// Visit the client's signed names in canonical order, requiring `host` to be among them.
+fn validate_signed_headers<'a>(
+    list: &'a str,
+    mut on_name: impl FnMut(&'a str),
+) -> Result<(), VerifyError> {
+    let mut prev = None;
+    let mut host_signed = false;
+    for name in list.split(';') {
+        if name.is_empty()
+            || !name.is_ascii()
+            || name.trim_ascii() != name
+            || name.bytes().any(|b| b.is_ascii_uppercase())
+            || prev.is_some_and(|p| p >= name)
+        {
+            return Err(VerifyError::SignedHeadersMismatch);
+        }
+        prev = Some(name);
+        host_signed |= name == "host";
+        on_name(name);
+    }
+    if !host_signed {
+        return Err(VerifyError::SignedHeadersMismatch);
+    }
+    Ok(())
 }
 
 /// The fully-assembled inputs for verifying ONE inbound SigV4 request. `canonical_uri` MUST already
@@ -300,7 +338,7 @@ pub struct InboundRequest<'a, H = String> {
 ///   3. requires `SignedHeaders` to be lowercase ASCII and strictly ascending (so it is exactly the list
 ///      the recomputation signs over) and selects EXACTLY the headers it names from the request
 ///      (rejecting if any is absent, or if `host` is not among them — `host` MUST be signed), and
-///   4. recomputes the signature via [`recipe::verify_ordered`] (NO duplicate canonicalization), which
+///   4. recomputes the signature via [`recipe::verify`] (NO duplicate canonicalization), which
 ///      compares it to the client's in constant time.
 ///
 /// Returns `Ok(())` only when every check passes. The caller MUST invoke this even for an UNKNOWN
@@ -317,38 +355,9 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
     secret: &str,
     now: u64,
 ) -> Result<(), VerifyError> {
-    let Some(req_epoch) = parse_amz_date(req.amzdate) else {
-        return Err(VerifyError::MissingDate);
-    };
-    let skew = req_epoch.abs_diff(now);
-    if skew > CLOCK_SKEW_SECS {
-        return Err(VerifyError::Expired);
-    }
-
-    // `parse_amz_date` passed, so `amzdate` is 16 ASCII bytes.
-    if parsed.datestamp.as_ref() != &req.amzdate[..8] {
-        return Err(VerifyError::MalformedAuthorization);
-    }
-
-    // The client's list, checked before any work is done for it: each name lowercase ASCII and
-    // above the one before it (so the list is exactly what the recomputation signs over), and
-    // `host` among them. Every failure is the same answer.
+    verify_amz_date(req.amzdate, parsed.datestamp.as_ref(), now)?;
     let signed_headers = parsed.signed_headers.as_ref();
-    let mut prev: Option<&str> = None;
-    let mut host_signed = false;
-    for name in signed_headers.split(';') {
-        if !name.is_ascii()
-            || name.bytes().any(|b| b.is_ascii_uppercase())
-            || prev.is_some_and(|p| p >= name)
-        {
-            return Err(VerifyError::SignedHeadersMismatch);
-        }
-        prev = Some(name);
-        host_signed |= name == "host";
-    }
-    if !host_signed {
-        return Err(VerifyError::SignedHeadersMismatch);
-    }
+    validate_signed_headers(signed_headers, |_| {})?;
 
     // The request's lines by lowercased name (ties in request order), so each signed name is a
     // binary search: never a scan of every line per signed name, whose cost an unauthenticated
@@ -392,7 +401,7 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
         datestamp: parsed.datestamp.as_ref(),
     };
 
-    match recipe::verify_ordered(env, secret, &request, parsed.signature.as_ref()) {
+    match recipe::verify(env, secret, &request, parsed.signature.as_ref()) {
         Ok(true) => Ok(()),
         Ok(false) => Err(VerifyError::SignatureMismatch),
         Err(_) => Err(VerifyError::Crypto),
@@ -485,14 +494,16 @@ impl Request<'_> {
 
 /// The request's inbound AWS SigV4 `Authorization` value (`AWS4-HMAC-SHA256 ...`), the kernel's
 /// `has_sigv4_authorization`: the FIRST `authorization` line when, trimmed at the start, it opens
-/// with the algorithm token as a whole word. Everything else (bearer, no Authorization) is not
-/// this plugin's credential.
+/// with the whole scheme token, compared ASCII case-insensitively before decoding the parameters.
 fn sigv4_line<'r>(req: &'r Request<'_>) -> Option<&'r [u8]> {
     req.first(AUTHORIZATION).filter(|value| {
         value
             .trim_ascii_start()
-            .strip_prefix(SIGV4_ALGORITHM.as_bytes())
-            .is_some_and(|rest| matches!(rest.first(), None | Some(b' ' | b'\t')))
+            .split_at_checked(SIGV4_ALGORITHM.len())
+            .is_some_and(|(scheme, rest)| {
+                scheme.eq_ignore_ascii_case(SIGV4_ALGORITHM.as_bytes())
+                    && matches!(rest.first(), None | Some(b' ' | b'\t'))
+            })
     })
 }
 
@@ -542,8 +553,8 @@ impl fmt::Display for ShownId<'_> {
     }
 }
 
-/// One log line of this plugin's own: `what`, its reason and, when the client named one, the
-/// escaped, capped AccessKeyId. Never a signature, a secret, a token or a body.
+/// One log line of this plugin's own: `what`, its reason and, when provided, the quoted, escaped,
+/// capped AccessKeyId. Never a signature, a secret, a token or a body.
 fn logged(env: &impl Env, at: u32, what: &str, reason: &str, access_key_id: Option<&str>) {
     let mut line = Wide::new();
     let _ = write!(
@@ -551,7 +562,7 @@ fn logged(env: &impl Env, at: u32, what: &str, reason: &str, access_key_id: Opti
         "sigv4 inbound request rejected: {what} (reason={reason}"
     );
     if let Some(id) = access_key_id {
-        let _ = write!(line, " access_key_id={}", ShownId(id));
+        let _ = write!(line, " access_key_id=\"{}\"", ShownId(id));
     }
     line.push(')');
     env.note(at, line.as_str());
@@ -564,10 +575,9 @@ fn reject(env: &impl Env, reason: &'static str) -> Judgement<'static> {
     Judgement::Reject
 }
 
-/// Judge one request: the kernel's SigV4 pre-step and `verify_sigv4_ingress_credential`, in its
-/// order. The secret is core's issued credential for the AccessKeyId: the first call (`issued` is
-/// [`Issued::Asked`]) runs every gate that needs none and answers [`Judgement::Wanted`]; the second
-/// carries it. Every REJECT names its reason in the plugin's log.
+/// Judge one request. Before asking for the issued credential, check the authorization, signed
+/// header list, timestamp, payload and request target. The second call repeats these checks and
+/// verifies the signature over the headers listed by the client. Every rejection is logged.
 pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>) -> Judgement<'r> {
     let Some(line) = sigv4_line(req) else {
         return Judgement::Pass;
@@ -594,27 +604,20 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     // PREFILTER: only the headers named in `SignedHeaders`, names lowercased, each value read as the
     // kernel's `HeaderValue::to_str` read it (a signed name's value that is not visible ASCII rejects).
     // Borrowed from the request: every name match below is ASCII case-insensitive.
-    // The client-supplied list is parsed ONCE (sorted, so each query is a binary search): scanning
-    // it per request line would cost lines x names on a request that is rejected anyway.
-    let mut signed_names: SmallVec<[&str; 16]> = SmallVec::new();
-    for name in parsed
-        .signed_headers
-        .split(';')
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        // Ordered at insert (after equal names, as arrival order).
-        let at = signed_names.partition_point(|h| cmp_ascii_ci(h, name) != Ordering::Greater);
-        signed_names.insert(at, name);
+    // Validate the order before using the client's names as a binary-search index.
+    let mut signed_names: SmallVec<[(&str, bool); 16]> = SmallVec::new();
+    if let Err(error) = validate_signed_headers(parsed.signed_headers, |name| {
+        signed_names.push((name, false));
+    }) {
+        return reject_with_id(env, error, parsed.access_key_id);
     }
-    let signed = |name: &str| {
-        signed_names
-            .binary_search_by(|h| cmp_ascii_ci(h, name))
-            .is_ok()
-    };
     let mut headers: SmallVec<[(&str, &str); 24]> = SmallVec::new();
     for (name, value) in &req.lines {
-        let Some(name) = std::str::from_utf8(name).ok().filter(|n| signed(n)) else {
+        let Ok(name) = std::str::from_utf8(name) else {
+            continue;
+        };
+        let Ok(index) = signed_names.binary_search_by(|(signed, _)| cmp_ascii_ci(signed, name))
+        else {
             continue;
         };
         // A line of a signed name must enter the verified set: leaving one out would verify the
@@ -622,14 +625,8 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         let Some(value) = header_str(value) else {
             return reject(env, "a signed header value is not visible ASCII");
         };
+        signed_names[index].1 = true;
         headers.push((name, value));
-    }
-    // An HTTP/2 request carries its host as `:authority`, never a `host` line: with no `host` line,
-    // the signed `host` is the request's authority as the host lends it.
-    if signed("host") && !req.has("host") {
-        if let Some(authority) = header_str(req.authority).filter(|a| !a.is_empty()) {
-            headers.push(("host", authority));
-        }
     }
     let signed_value = |name: &str| {
         headers
@@ -646,22 +643,54 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         return reject(env, "unsigned payload refused");
     }
 
-    let Ok(digest) = env.sha256(body) else {
-        return crypto_unavailable(env, parsed.access_key_id);
-    };
-    let actual = Hex64::of(&digest);
-    let mut declared = [0_u8; HEX_DIGEST_LEN];
-    let declared_len_ok = payload_hash.len() == declared.len();
-    if declared_len_ok {
-        declared.copy_from_slice(payload_hash.as_bytes());
-        declared.make_ascii_lowercase();
-    }
-    if !(declared_len_ok && ct_eq(actual.as_bytes(), &declared)) {
-        return reject(env, "payload hash mismatch");
-    }
     let Some(amzdate) = signed_value(X_AMZ_DATE) else {
         return reject(env, "x-amz-date is not signed");
     };
+    if let Err(error) = verify_amz_date(amzdate, parsed.datestamp, req.now) {
+        return reject_with_id(env, error, parsed.access_key_id);
+    }
+
+    for (name, present) in signed_names {
+        if present {
+            continue;
+        }
+        // When HTTP/2 supplies the host in `:authority`, use it for an absent `host` line.
+        if name == "host" {
+            if let Some(authority) = header_str(req.authority).filter(|a| !a.is_empty()) {
+                headers.push(("host", authority));
+                continue;
+            }
+        }
+        return reject_with_id(
+            env,
+            VerifyError::SignedHeadersMismatch,
+            parsed.access_key_id,
+        );
+    }
+
+    let Some(mut declared) = <[u8; 64]>::try_from(payload_hash.as_bytes())
+        .ok()
+        .filter(|bytes| bytes.iter().all(u8::is_ascii_hexdigit))
+    else {
+        return reject(env, "payload hash mismatch");
+    };
+    // The verifier compares the signature to the lowercase output of `Hex64`.
+    if parsed.signature.len() != 64
+        || !parsed
+            .signature
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return reject(env, "unparseable SigV4 authorization");
+    }
+    let Ok(digest) = env.sha256(body) else {
+        return crypto_unavailable(env, None);
+    };
+    let actual = Hex64::of(&digest);
+    declared.make_ascii_lowercase();
+    if !ct_eq(actual.as_str().as_bytes(), &declared) {
+        return reject(env, "payload hash mismatch");
+    }
 
     let (Ok(method), Ok(path)) = (
         std::str::from_utf8(req.method),
@@ -675,10 +704,9 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         Some(Err(_)) => return reject(env, "the query is not UTF-8"),
     };
 
-    // THE SECRET, from core's issued credentials: every gate that needs none has passed, so the
-    // first call asks for it here, before any canonical form is built. An UNKNOWN AccessKeyId does
-    // NOT short-circuit: core answers an empty secret in equal time, and the full constant-time
-    // verification runs over the plugin's own dummy for it (`verification_text`).
+    // The first call asks for the secret after the prefilter and before canonicalization. Core
+    // answers an empty secret in equal time for an unknown AccessKeyId. The second call runs
+    // the same signature check with the plugin's dummy secret (`verification_text`).
     let secret = match issued {
         Issued::Asked => return Judgement::Wanted(parsed.access_key_id),
         Issued::Looked(secret) => secret,
@@ -705,7 +733,7 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     if std::hint::black_box(u8::from(verified) & u8::from(live) & u8::from(utf8)) == 1 {
         Judgement::Identity(parsed.access_key_id)
     } else if checked == Err(VerifyError::Crypto) {
-        crypto_unavailable(env, parsed.access_key_id)
+        crypto_unavailable(env, Some(parsed.access_key_id))
     } else if !utf8 {
         logged(
             env,
@@ -716,29 +744,31 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         );
         Judgement::Reject
     } else {
-        let reason = match checked {
-            Err(e) => e.word(),
-            Ok(()) => VerifyError::SignatureMismatch.word(),
-        };
-        logged(
-            env,
-            level::INFO,
-            "declined",
-            reason,
-            Some(parsed.access_key_id),
-        );
-        Judgement::Reject
+        let error = checked.err().unwrap_or(VerifyError::SignatureMismatch);
+        reject_with_id(env, error, parsed.access_key_id)
     }
 }
 
+/// Log a verification decline with the escaped, capped AccessKeyId.
+fn reject_with_id(env: &impl Env, error: VerifyError, access_key_id: &str) -> Judgement<'static> {
+    logged(
+        env,
+        level::INFO,
+        "declined",
+        error.word(),
+        Some(access_key_id),
+    );
+    Judgement::Reject
+}
+
 /// A REJECT because the host's crypto answered no verdict: the host's failure, logged at `warn`.
-fn crypto_unavailable(env: &impl Env, access_key_id: &str) -> Judgement<'static> {
+fn crypto_unavailable(env: &impl Env, access_key_id: Option<&str>) -> Judgement<'static> {
     logged(
         env,
         level::WARN,
         "the host's crypto did not answer",
         "crypto",
-        Some(access_key_id),
+        access_key_id,
     );
     Judgement::Reject
 }

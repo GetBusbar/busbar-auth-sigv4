@@ -495,9 +495,11 @@ fn amz_time_writes_what_format_wrote() {
         253_402_300_799,
         253_402_300_800,
     ] {
+        let days = (epoch / SECS_PER_DAY) as i64;
         let (amz, date) = amz_stamps(epoch);
         assert_eq!(&amz[..date.len()], &*date, "{epoch}");
         assert_eq!(amz.len(), date.len() + 8, "{epoch}");
+        assert!(days >= 0);
     }
     assert_eq!(&*amz_stamps(253_402_300_799).0, "99991231T235959Z");
     assert_eq!(&*amz_stamps(253_402_300_800).0, "100000101T000000Z");

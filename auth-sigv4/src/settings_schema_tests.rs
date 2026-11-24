@@ -35,6 +35,11 @@ fn the_config_schema_matches_the_config_judgement() {
         (json!({}), true, true),
         (json!({"style": "sigv4", "settings": scope}), true, true),
         (
+            json!({"style": "sigv4-eventstream", "credential": {"$secret": 1}, "settings": {"service": "svc"}}),
+            true,
+            true,
+        ),
+        (
             json!({"style": "sigv4", "credential": {"$secret": 1}, "settings": scope}),
             true,
             true,
@@ -79,6 +84,27 @@ fn the_config_schema_matches_the_config_judgement() {
         ),
         (
             json!({"style": "sigv4", "settings": {"service": "s3", "region": "r1", "access_key": "x"}}),
+            false,
+            false,
+        ),
+        // The 1.5.5-parity region keys: a list of labels and a default.
+        (
+            json!({"style": "sigv4", "settings": {"service": "bedrock", "region_after": ["bedrock-runtime", "bedrock"], "region_default": "us-east-1"}}),
+            true,
+            true,
+        ),
+        (
+            json!({"style": "sigv4", "settings": {"service": "bedrock", "region_after": "bedrock"}}),
+            false,
+            false,
+        ),
+        (
+            json!({"style": "sigv4", "settings": {"service": "bedrock", "region_after": ["Bad_Label"]}}),
+            false,
+            false,
+        ),
+        (
+            json!({"style": "sigv4", "settings": {"service": "bedrock", "region_default": 7}}),
             false,
             false,
         ),

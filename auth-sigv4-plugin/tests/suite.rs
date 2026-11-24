@@ -127,8 +127,14 @@ fn case<'a>(signed: &'a Signed, pairs: &'a [Pair<'a>], expect: Expect<'a>) -> Au
 fn needs() -> FakeNeeds {
     let mut needs = FakeNeeds::new();
     needs.issued("sigv4", AKID, SECRET.as_bytes());
+    needs.secret("/credential", format!("AKIDEXAMPLE:{SECRET}").as_bytes());
     needs
 }
+
+// The pinned SDK exercises each advertised frame style on the same instance as
+// the verify cases. Its synthetic upstream is suite.invalid, so give it a region.
+const STREAM_BINDING: &[u8] =
+    br#"{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}"#;
 
 /// A well-formed request asks for its AccessKeyId on the first verify call. A tampered body,
 /// an unsigned payload, or a date outside the five-minute window is refused before lookup.
@@ -172,7 +178,7 @@ fn a_well_formed_request_asks_for_its_credential_and_an_unbound_body_is_refused_
         case(&tampered, &tampered_pairs, Expect::Rejected(BAD_CREDENTIAL)),
         case(&unsigned, &unsigned_pairs, Expect::Rejected(BAD_CREDENTIAL)),
     ];
-    suites::auth(&PLUGIN, b"{}", needs(), &cases);
+    suites::auth(&PLUGIN, STREAM_BINDING, needs(), &cases);
 }
 
 #[test]
@@ -188,7 +194,7 @@ fn signed_requests_are_verified_against_the_issued_credential() {
         case(&wrong, &wrong_pairs, Expect::IssuedWanted(AKID)),
         case(&wrong, &wrong_pairs, Expect::Rejected(BAD_CREDENTIAL)),
     ];
-    suites::auth(&PLUGIN, b"{}", needs(), &cases);
+    suites::auth(&PLUGIN, STREAM_BINDING, needs(), &cases);
 }
 
 /// A credential that is not SigV4 is not this plugin's: a Bearer, another scheme and no
@@ -213,20 +219,18 @@ fn another_scheme_is_not_mine() {
         case(&basic, &basic_pairs, Expect::NotMine),
         case(&none, &none_pairs, Expect::NotMine),
     ];
-    suites::auth(&PLUGIN, b"{}", needs(), &cases);
+    suites::auth(&PLUGIN, STREAM_BINDING, needs(), &cases);
 }
 
 /// An outbound binding opens through the same suite: describe, open and close over its config,
 /// with the credential a secret position custody resolves.
 #[test]
 fn an_outbound_binding_opens() {
-    let mut needs = FakeNeeds::new();
-    needs.secret("/credential", format!("AKIDEXAMPLE:{SECRET}").as_bytes());
-    suites::auth(
+    suites::migrate(
         &PLUGIN,
         br#"{"style":"sigv4","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}"#,
-        needs,
-        &[],
+        needs(),
+        MigrateExpect::Settled { config: None, core_cfg: &[] },
     );
 }
 
@@ -253,6 +257,16 @@ fn the_legacy_region_unread_is_dropped_on_open() {
             config: None,
             core_cfg: &[],
         },
+    );
+}
+
+#[test]
+fn settling_a_stream_binding_preserves_its_style_and_credential_reference() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}"#,
+        needs(),
+        MigrateExpect::Settled { config: Some(STREAM_BINDING), core_cfg: &[] },
     );
 }
 

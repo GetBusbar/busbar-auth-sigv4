@@ -14,6 +14,7 @@ fn params() -> SigV4Params {
     SigV4Params {
         service: "iam".to_string(),
         region: Some("us-east-1".to_string()),
+        ..SigV4Params::default()
     }
 }
 
@@ -218,6 +219,7 @@ fn an_authorization_the_wire_cannot_carry_is_refused() {
     let params = SigV4Params {
         service: "iam\u{7f}".to_string(),
         region: Some("us-east-1".to_string()),
+        ..SigV4Params::default()
     };
     let raw = format!("AKIDEXAMPLE:{SECRET}");
     let credential = CredentialView::parse(&raw).expect("parses");

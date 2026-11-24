@@ -158,6 +158,16 @@ fn a_url_splits_into_authority_path_and_query() {
     );
     assert_eq!(split_url("https:///p"), None);
     assert_eq!(split_url("/p"), None);
+    // Userinfo is never part of the `host` a request is sent with, so it is never signed.
+    assert_eq!(
+        split_url("https://user:pw@s3.us-east-1.amazonaws.com/k"),
+        Some(("s3.us-east-1.amazonaws.com", "/k", None))
+    );
+    assert_eq!(
+        split_url("https://a@b@svc.example:8443/p?x=1"),
+        Some(("svc.example:8443", "/p", Some("x=1")))
+    );
+    assert_eq!(split_url("https://user@/p"), None);
 }
 
 #[test]
@@ -768,5 +778,50 @@ fn malformed_frame_inputs_are_refused() {
             .err()
             .expect("malformed request");
         assert_eq!(error.code(), refused::R_INVALID);
+    }
+}
+
+/// The chain's region suffix is checked against the binding: a set region takes none, an inferred
+/// one must be a region-shaped DNS label (or any scope-shaped label when `region_after` or
+/// `region_default` may have named it), so no other text reaches the credential scope.
+#[test]
+fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
+    let seed = stream_vector().seed;
+    let credential = CredentialView::parse("AKID:secret").expect("credential");
+    let set = binding().params;
+    let inferred = SigV4Params {
+        region: None,
+        ..binding().params
+    };
+    let after = SigV4Params {
+        region_after: vec!["bedrock-runtime".into()],
+        ..inferred.clone()
+    };
+    let label_64 = "a".repeat(64);
+    for (params, suffix, signs) in [
+        (&set, "", true),
+        (&set, "us-east-1", false),
+        (&inferred, "us-east-1", true),
+        (&inferred, "", false),
+        (&inferred, "custom-9", false),
+        (&inferred, "x/other-svc", false),
+        (&inferred, "US-EAST-1", false),
+        (&after, "custom-9", true),
+        (&after, label_64.as_str(), false),
+    ] {
+        let chain = format!("{seed}{suffix}");
+        let req = frame_request(chain.as_bytes(), b"x", 0, NOW);
+        let signed = eventstream::frame(&Reference, params, credential, req.as_bytes());
+        match signed {
+            Ok(reply) => {
+                assert!(signs, "{suffix:?} signed");
+                let next = record(&reply, auth::tag::FR_CHAIN_NEXT);
+                assert!(next.ends_with(suffix.as_bytes()), "{suffix:?} carried on");
+            }
+            Err(error) => {
+                assert!(!signs, "{suffix:?}: {}", error.text());
+                assert_eq!(error.code(), refused::R_INVALID, "{suffix:?}");
+            }
+        }
     }
 }

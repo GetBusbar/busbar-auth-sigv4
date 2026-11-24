@@ -28,9 +28,10 @@ use crate::text::{Page, Wide};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// A `sigv4` binding's settings: the service and, when the operator sets one, the region the
-/// signature is scoped to. With no region set, each signature is scoped to the region the request's
-/// own host names ([`region_of_host`]); with neither, nothing is signed. The content type the
-/// signature covers is the one the request is sent with, never a setting.
+/// signature is scoped to. With no region set, each signature is scoped to the region
+/// [`resolve_region`] finds (`region_after`, the request's own host ([`region_of_host`]), then
+/// `region_default`); with none, nothing is signed. The content type the signature covers is the
+/// one the request is sent with, never a setting.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SigV4Params {
     /// The AWS service name.
@@ -147,7 +148,8 @@ pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
 }
 
 /// The DNS label right after the first host label equal to one of `labels`; `None` when no label
-/// matches, nothing follows it, or the label is no `[a-z0-9-]{1,63}` label. `authority` may carry a port.
+/// matches, nothing follows it, or the label is no `[A-Za-z0-9-]{1,63}` label (labels match ASCII
+/// case-insensitively; the signer lowercases the region). `authority` may carry a port.
 fn label_after<'a>(authority: &'a str, labels: &[String]) -> Option<&'a str> {
     if authority.starts_with('[') {
         return None;
@@ -155,9 +157,14 @@ fn label_after<'a>(authority: &'a str, labels: &[String]) -> Option<&'a str> {
     let host = authority.split(':').next().unwrap_or(authority);
     let host = host.strip_suffix('.').unwrap_or(host);
     let mut parts = host.split('.');
-    parts.find(|p| labels.iter().any(|l| l == p))?;
+    // DNS is case-insensitive: the labels match whatever case the host is spelled in, and the
+    // region label is lowercased by the signer as `region_of_host`'s is.
+    parts.find(|p| labels.iter().any(|l| l.eq_ignore_ascii_case(p)))?;
     let next = parts.next()?;
-    (next.len() <= 63 && crate::settings_style::scope_shaped(next)).then_some(next)
+    (!next.is_empty()
+        && next.len() <= 63
+        && next.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    .then_some(next)
 }
 
 /// The region a signature is scoped to: the settings' own `region`; else, with `region_after` set,
@@ -180,20 +187,27 @@ fn resolve_region<'a>(
         return Ok(region);
     }
     if let Some(default) = params.region_default.as_deref() {
-        let hint = if params.region_after.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " (use a host whose label after one of {} is the region)",
-                params.region_after.join(", ")
-            )
-        };
-        env.note(
-            level::WARN,
-            &format!(
-                "could not derive the signing region from the provider host '{host}'; signing with the default region '{default}'{hint}"
-            ),
+        // Written into one stack line, as every other text on this path is.
+        let mut line = Wide::new();
+        let _ = write!(
+            line,
+            "could not derive the signing region from the provider host '{host}'; signing with the default region '{default}'"
         );
+        for (at, label) in params.region_after.iter().enumerate() {
+            let _ = write!(
+                line,
+                "{}{label}",
+                if at == 0 {
+                    " (use a host whose label after one of "
+                } else {
+                    ", "
+                }
+            );
+        }
+        if !params.region_after.is_empty() {
+            line.push_str(" is the region)");
+        }
+        env.note(level::WARN, line.as_str());
         return Ok(default);
     }
     region_of_host(host).ok_or(SignError::NoRegion)

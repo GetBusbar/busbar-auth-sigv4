@@ -11,7 +11,6 @@
 //! token). The day key and the signature's raw bytes live in [`Key32`] (wiped on drop), and the
 //! derivation seed in a [`Page`] (wiped).
 
-use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 use busbar_plugin_abi::host::{ct_eq, CryptoErr};
@@ -72,13 +71,15 @@ fn lower(name: &str) -> impl Iterator<Item = char> + '_ {
     name.chars().flat_map(char::to_lowercase)
 }
 
-/// Insert the line `name: value` after every line of an equal or lesser name, so `lines` stays
-/// ordered by lowercased name as it is built and a duplicate name keeps its values in request
-/// order. The lines are borrowed from the request: nothing is copied until the canonical request
-/// is written.
-fn insert_line<'a>(lines: &mut SmallVec<[(&'a str, &'a str); 24]>, name: &'a str, value: &'a str) {
-    let at = lines.partition_point(|line| lower(line.0).cmp(lower(name)) != Ordering::Greater);
-    lines.insert(at, (name, value));
+/// One header line of the canonical request, borrowed from the request: its position in the
+/// request (the order of a repeated name's values), its name and its value.
+type Line<'a> = (usize, &'a str, &'a str);
+
+/// Order `lines` by lowercased name, a repeated name's values kept in request order: one sort
+/// (`O(n log n)`; the inbound check runs this over lines a client chooses before any credential
+/// is known), nothing copied until the canonical request is written.
+fn order_lines(lines: &mut SmallVec<[Line<'_>; 24]>) {
+    lines.sort_unstable_by(|a, b| lower(a.1).cmp(lower(b.1)).then(a.0.cmp(&b.0)));
 }
 
 /// The string to sign for `r`; the `SignedHeaders` list is written to `signed_headers`. `token`
@@ -89,16 +90,17 @@ fn string_to_sign<H: AsRef<str>>(
     token: Option<&str>,
     signed_headers: &mut Page,
 ) -> Result<Wide, CryptoErr> {
-    let mut lines: SmallVec<[(&str, &str); 24]> = SmallVec::new();
+    let mut lines: SmallVec<[Line<'_>; 24]> = SmallVec::new();
     for (name, value) in r.headers {
         let name = name.as_ref();
         if token.is_none() || !name.eq_ignore_ascii_case(X_AMZ_SECURITY_TOKEN) {
-            insert_line(&mut lines, name, value.as_ref());
+            lines.push((lines.len(), name, value.as_ref()));
         }
     }
     if let Some(text) = token {
-        insert_line(&mut lines, X_AMZ_SECURITY_TOKEN, text);
+        lines.push((lines.len(), X_AMZ_SECURITY_TOKEN, text));
     }
+    order_lines(&mut lines);
     // The canonical request, written once: each header line straight into it, each name into the
     // `SignedHeaders` list beside it.
     let mut request = Canon::new();
@@ -113,7 +115,7 @@ fn string_to_sign<H: AsRef<str>>(
         request.push_str(part);
     }
     let mut previous: Option<&str> = None;
-    for &(name, value) in &lines {
+    for &(_, name, value) in &lines {
         if previous.is_some_and(|before| lower(before).eq(lower(name))) {
             request.push(',');
         } else {

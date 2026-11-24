@@ -5,9 +5,11 @@
 //! network, and never reads a credential: the credential is a secret handle the instance keeps,
 //! read through custody on each call (`instance`).
 //!
-//! The settings schema: `{service, region?}`, each trimmed and 1 to 64 of `[a-z0-9-]` (refused at
+//! The settings schema: `{service, region?, region_after?, region_default?}`; `service`, `region` and
+//! `region_default` each trimmed and 1 to 64 of `[a-z0-9-]`, `region_after` a list of 1 to 63 (refused at
 //! open otherwise, `settings.<key>: <reason>`). `service` is required; with no `region`, each
-//! signature is scoped to the region the request's own host names (`signing::region_of_host`).
+//! signature is scoped to the region `signing::resolve_region` finds (`region_after`, the host,
+//! `region_default`).
 //! The content type a signature covers is the one the request is sent with, never a setting. Any
 //! other key is refused by name (``settings: unknown key `<k>` ``), never ignored.
 //!

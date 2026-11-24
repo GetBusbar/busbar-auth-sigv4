@@ -277,6 +277,31 @@ fn region_after_label_found_is_the_region() {
     }
 }
 
+/// DNS is case-insensitive: a host spelled in capitals still names its region by `region_after`,
+/// signed lowercased and with no default and no log line.
+#[test]
+fn region_after_matches_the_host_in_any_dns_case() {
+    for (url, expected) in [
+        (
+            "https://Bedrock-Runtime.EU-West-1.amazonaws.com/p",
+            "eu-west-1",
+        ),
+        (
+            "https://BEDROCK-RUNTIME.eu-west-1.amazonaws.com/p",
+            "eu-west-1",
+        ),
+        (
+            "https://proxy.bedrock-runtime.Custom-9.example.com/p",
+            "custom-9",
+        ),
+    ] {
+        let _ = take_lines();
+        let reply = sign_to(BEDROCK, url).unwrap_or_else(|e| panic!("{url}: {}", e.text()));
+        assert_eq!(scope_region(&reply), expected, "{url}");
+        assert!(take_lines().is_empty(), "{url}: no default, no log line");
+    }
+}
+
 /// No such label (or nothing after it): the default region signs, with the exact log text per
 /// signature.
 #[test]
@@ -348,6 +373,11 @@ fn the_new_keys_are_checked_at_open() {
         ),
         (
             r#""region_after":[1]"#,
+            "settings.region_after: not a list of DNS labels",
+        ),
+        (
+            // A DNS label is at most 63 bytes.
+            r#""region_after":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]"#,
             "settings.region_after: not a list of DNS labels",
         ),
         (

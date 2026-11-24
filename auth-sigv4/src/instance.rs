@@ -178,6 +178,11 @@ fn split_url(url: &str) -> Option<(&str, &str, Option<&str>)> {
     let rest = url.split_once("://")?.1;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, rest) = rest.split_at(end);
+    // The `host` a request is sent with is `host[:port]`: any userinfo is never part of it
+    // (RFC 3986 §3.2, RFC 9110 §7.2), and is never signed or logged.
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     let rest = rest.split('#').next().unwrap_or("");
     let (path, query) = match rest.split_once('?') {
         Some((path, query)) => (path, Some(query)),

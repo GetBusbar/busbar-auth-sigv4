@@ -39,8 +39,8 @@ use crate::recipe::{self, Aws4Request};
 use crate::text::{Page, Wide};
 
 use crate::sigv4::{
-    push_canonical_query, push_canonical_uri, Hex64, SECS_PER_DAY, SECS_PER_HOUR,
-    SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
+    push_canonical_query, push_canonical_uri, Hex64, DAYS_PER_ERA, HEX_DIGEST_LEN, SECS_PER_DAY,
+    SECS_PER_HOUR, SIGNATURE_TERMINATION, SIGV4_ALGORITHM, UNIX_EPOCH_DAY_OFFSET,
 };
 
 /// The canonical lowercase name of the `x-amz-date` header.
@@ -267,7 +267,7 @@ fn parse_amz_date(amzdate: &str) -> Option<u64> {
     let year_of_era = year % 400;
     let day_of_era =
         year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + (153 * month + 2) / 5 + day - 1;
-    let days = year / 400 * 146_097 + day_of_era - 719_468;
+    let days = year / 400 * DAYS_PER_ERA + day_of_era - UNIX_EPOCH_DAY_OFFSET;
     Some(days * SECS_PER_DAY + hour * SECS_PER_HOUR + minute * 60 + second)
 }
 
@@ -650,13 +650,13 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
         return crypto_unavailable(env, parsed.access_key_id);
     };
     let actual = Hex64::of(&digest);
-    let mut declared = [0_u8; 64];
+    let mut declared = [0_u8; HEX_DIGEST_LEN];
     let declared_len_ok = payload_hash.len() == declared.len();
     if declared_len_ok {
         declared.copy_from_slice(payload_hash.as_bytes());
         declared.make_ascii_lowercase();
     }
-    if !(declared_len_ok && ct_eq(actual.as_str().as_bytes(), &declared)) {
+    if !(declared_len_ok && ct_eq(actual.as_bytes(), &declared)) {
         return reject(env, "payload hash mismatch");
     }
     let Some(amzdate) = signed_value(X_AMZ_DATE) else {

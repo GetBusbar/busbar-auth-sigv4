@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! AWS event-stream signing. Core owns the prior signature for one attempt. If the
-//! head inferred the region from its URL, the state also carries that DNS label,
+//! head inferred the region (from its URL or `region_default`), the state also carries it,
 //! since the frame request carries no URL. Neither form contains a signing key.
 
 use std::fmt::Write as _;
@@ -32,8 +32,9 @@ pub(super) fn put_chain(
     region: &str,
 ) -> Result<(), Fail> {
     let suffix = if params.region.is_none() { region } else { "" };
-    // A region inferred from an endpoint is a single DNS label.
-    if suffix.len() > 63 {
+    // An inferred region is a DNS label (at most 63) or `region_default` (at most 64, the
+    // `settings_style::scope_shaped` bound the settings were checked against).
+    if suffix.len() > 64 {
         return Err(invalid(BAD_CHAIN));
     }
     Ok(reply.put_parts(tag, &[signature.as_str().as_bytes(), suffix.as_bytes()])?)
@@ -112,8 +113,8 @@ pub(super) fn frame(
     let suffix = std::str::from_utf8(suffix).map_err(|_| invalid(BAD_CHAIN))?;
     let region = match params.region.as_deref() {
         Some(region) if suffix.is_empty() => region,
-        None if suffix.len() <= 63
-            && scope_shaped(suffix)
+        // `scope_shaped` bounds the suffix as `put_chain` and the settings do (1 to 64).
+        None if scope_shaped(suffix)
             && (is_region_code(suffix)
                 || !params.region_after.is_empty()
                 || params.region_default.is_some()) =>

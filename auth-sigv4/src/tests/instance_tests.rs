@@ -773,6 +773,41 @@ fn malformed_frame_inputs_are_refused() {
         frame_request(chain.as_bytes(), b"x", 0, u64::MAX),
         frame_request(b"short", b"x", 0, NOW),
         frame_request(&[b'G'; 64], b"x", 0, NOW),
+        // Uppercase hex is no signature this signer wrote.
+        frame_request(chain.to_ascii_uppercase().as_bytes(), b"x", 0, NOW),
+        // A clock past the event-stream millisecond range.
+        frame_request(chain.as_bytes(), b"x", 0, i64::MAX as u64),
+        // A nonzero reserved field, a second head, a second chain, a second payload, an unknown tag.
+        {
+            let mut req = Reply::new();
+            req.put_pod(auth::tag::FR_HEAD, &auth::FrameRec { flags: 0, _r: 1 })
+                .unwrap();
+            req.put(auth::tag::FR_CHAIN, chain.as_bytes()).unwrap();
+            req.put(auth::tag::FR_PAYLOAD, b"x").unwrap();
+            req.put_fact(auth::F_NOW_S, NOW).unwrap();
+            req
+        },
+        {
+            let mut req = frame_request(chain.as_bytes(), b"x", 0, NOW);
+            req.put_pod(auth::tag::FR_HEAD, &auth::FrameRec { flags: 0, _r: 0 })
+                .unwrap();
+            req
+        },
+        {
+            let mut req = frame_request(chain.as_bytes(), b"x", 0, NOW);
+            req.put(auth::tag::FR_CHAIN, chain.as_bytes()).unwrap();
+            req
+        },
+        {
+            let mut req = frame_request(chain.as_bytes(), b"x", 0, NOW);
+            req.put(auth::tag::FR_PAYLOAD, b"y").unwrap();
+            req
+        },
+        {
+            let mut req = frame_request(chain.as_bytes(), b"x", 0, NOW);
+            req.put(auth::tag::FR_OUT, b"x").unwrap();
+            req
+        },
     ] {
         let error = eventstream::frame(&Reference, &binding.params, credential, req.as_bytes())
             .err()
@@ -798,6 +833,7 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
         ..inferred.clone()
     };
     let label_64 = "a".repeat(64);
+    let label_65 = "a".repeat(65);
     for (params, suffix, signs) in [
         (&set, "", true),
         (&set, "us-east-1", false),
@@ -807,7 +843,9 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
         (&inferred, "x/other-svc", false),
         (&inferred, "US-EAST-1", false),
         (&after, "custom-9", true),
-        (&after, label_64.as_str(), false),
+        // `region_default` may be 64 long, so a 64-byte suffix chains; 65 never does.
+        (&after, label_64.as_str(), true),
+        (&after, label_65.as_str(), false),
     ] {
         let chain = format!("{seed}{suffix}");
         let req = frame_request(chain.as_bytes(), b"x", 0, NOW);

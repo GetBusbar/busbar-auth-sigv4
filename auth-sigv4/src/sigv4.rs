@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Public SigV4 path, query and time canonicalization, and the hex form of a digest. The
+//! The crate's SigV4 path, query and time canonicalization, and the hex form of a digest. The
 //! credential derivation and the signatures are `recipe`'s, over the host's crypto.
 
 use std::fmt::Write as _;
@@ -77,8 +77,8 @@ fn push_encoded(out: &mut Page, b: u8, keep_slash: bool) {
 }
 
 /// Append SigV4 URI-encoded `path`: every byte outside the unreserved set (`A-Z a-z 0-9 - _ . ~`)
-/// and `/` becomes `%XX` (uppercase hex). The inbound check derives the canonical URI with it
-/// over the received path.
+/// and `/` becomes `%XX` (uppercase hex): each segment [`push_normalized_encoded_path`] keeps,
+/// for the outbound signer and the inbound check alike.
 fn push_uri_encoded_path(out: &mut Page, path: &str) {
     // Each run of bytes that stay as they are is appended whole, not a byte at a time. A run
     // starts and ends at ASCII bytes, so it is a whole `str` (and is empty inside a multi-byte
@@ -123,12 +123,12 @@ pub(crate) fn push_canonical_uri(out: &mut Page, path: &str, service: &str) {
 /// Each kept segment is written encoded and a `..` truncates back to the last `/` written here: an
 /// encoded segment never holds a `/`, so the result is what encoding the normalized path gives.
 fn push_normalized_encoded_path(out: &mut Page, path: &str) {
-    let base = out.len();
+    let base = out.byte_len();
     for segment in path.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
-                if let Some(slash) = out[base..].rfind('/') {
+                if let Some(slash) = out.rfind_byte(base, b'/') {
                     out.truncate(base + slash);
                 }
             }
@@ -140,7 +140,7 @@ fn push_normalized_encoded_path(out: &mut Page, path: &str) {
     }
     let last = path.rsplit('/').next().unwrap_or("");
     let trailing = path.contains('/') && matches!(last, "" | "." | "..");
-    if out.len() == base || trailing {
+    if out.byte_len() == base || trailing {
         out.push('/');
     }
 }

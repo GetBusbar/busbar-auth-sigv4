@@ -11,8 +11,10 @@ use crate::signing::Field;
 
 /// The test fixture's day key, derived by the owner recipe over the reference crypto.
 pub(crate) fn signing_key(secret: &str, datestamp: &str, region: &str, service: &str) -> Key32 {
-    recipe::derive_day_key(&Reference, secret, datestamp, region, service)
-        .expect("the reference derives")
+    let mut key = Key32::empty();
+    recipe::derive_day_key(&Reference, secret, datestamp, region, service, &mut key)
+        .expect("the reference derives");
+    key
 }
 
 /// Compute the SigV4 signature hex + the `SignedHeaders` string through the owner recipe

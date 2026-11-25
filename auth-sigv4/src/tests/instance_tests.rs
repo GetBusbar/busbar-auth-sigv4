@@ -744,8 +744,9 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
         .expect("frame signed with the credential for this call");
         let day_key = crate::fixtures::signing_key(secret, "19731129", "us-east-1", "testservice");
         let input = vector.smithy_string_to_sign.replace(&smithy_prior, &prior);
-        let expected = Reference
-            .hmac_sha256(day_key.as_bytes(), input.as_bytes())
+        let mut expected = crate::crypto::Key32::empty();
+        Reference
+            .hmac_sha256(day_key.as_bytes(), input.as_bytes(), &mut expected)
             .expect("Smithy input HMAC");
         let next =
             std::str::from_utf8(record(&signed, auth::tag::FR_CHAIN_NEXT)).expect("hex signature");

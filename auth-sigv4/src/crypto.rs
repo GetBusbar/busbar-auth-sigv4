@@ -2,22 +2,41 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The seam between the SigV4 recipe and the host: every digest and HMAC a signature needs goes
-//! through the host's crypto (`Host::digest`, `Host::hmac`, IF §5.1), and every log line through
-//! `Host::log`. The recipe is written over [`Env`] so its unit tests can run over a
+//! through the host's crypto (`HostExt::digest_into`, `HostExt::hmac_into`, IF §5.1), and every log line
+//! through `Host::log`. The recipe is written over [`Env`] so its unit tests can run over a
 //! reference implementation (`ring`) with no host.
 //!
 //! Key material is held in values that wipe themselves on drop: a stack array ([`Key32`]) or a
-//! heap buffer ([`busbar_plugin_abi::secure::SecureVec`]).
+//! heap buffer ([`busbar_plugin_abi::secure::SecureVec`]). An HMAC is written once, in place, into the
+//! caller's [`Key32`] (DIGEST-INTO, INTERFACE-MOVE row 22): no function returns key material by value, so no
+//! moved copy of a key is left behind unwiped.
 
 use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
 
-/// A 32-byte HMAC result (a day key, a signature's raw bytes), wiped on drop.
+/// A 32-byte HMAC result (a day key, a signature's raw bytes), wiped on drop. Filled in place by
+/// [`Env::hmac_sha256`]; never returned by value.
 pub(crate) struct Key32([u8; 32]);
 
 impl Key32 {
+    /// No key yet (all zero): the holder a caller hands to [`Env::hmac_sha256`] to be filled.
+    pub(crate) const fn empty() -> Self {
+        Self([0; 32])
+    }
+
     /// The bytes.
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// Fills this key from `bytes` in place. Anything but 32 bytes is a host bug (`Rng`, as the SDK reads it)
+    /// and leaves the key zeroed.
+    fn fill_from(&mut self, bytes: &[u8]) -> Result<(), CryptoErr> {
+        if bytes.len() != self.0.len() {
+            self.0.fill(0);
+            return Err(CryptoErr::Rng);
+        }
+        self.0.copy_from_slice(bytes);
+        Ok(())
     }
 }
 
@@ -31,30 +50,27 @@ impl Drop for Key32 {
 
 /// What the recipe needs from its host: SHA-256, HMAC-SHA-256 and a log line.
 pub(crate) trait Env {
-    /// SHA-256 of `data`.
+    /// SHA-256 of `data` (public data: a request or payload hash, never key material).
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr>;
-    /// HMAC-SHA-256 of `data` under `key`.
-    fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> Result<Key32, CryptoErr>;
+    /// HMAC-SHA-256 of `data` under `key`, written in place into `out`. On Err `out` is zeroed.
+    fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr>;
     /// One log line at `level` (`host::level`).
     fn note(&self, level: u32, msg: &str);
-}
-
-/// A host digest of exactly 32 bytes; any other length is a host bug (`Rng`, as the SDK reads it).
-fn array32(d: &Digest) -> Result<[u8; 32], CryptoErr> {
-    <[u8; 32]>::try_from(d.as_slice()).map_err(|_| CryptoErr::Rng)
 }
 
 impl Env for Host {
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
         let mut d = Digest::empty();
         HostExt::digest_into(self, Hash::Sha256, data, &mut d)?;
-        array32(&d)
+        <[u8; 32]>::try_from(d.as_slice()).map_err(|_| CryptoErr::Rng)
     }
 
-    fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> Result<Key32, CryptoErr> {
+    fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
+        out.0.fill(0);
+        // The host writes the MAC into `d`, which is wiped on drop on every path, `?` included.
         let mut d = Digest::empty();
         HostExt::hmac_into(self, Hash::Sha256, key, data, &mut d)?;
-        Ok(Key32(array32(&d)?))
+        out.fill_from(d.as_slice())
     }
 
     fn note(&self, level: u32, msg: &str) {
@@ -92,12 +108,10 @@ pub(crate) mod reference {
             Ok(out)
         }
 
-        fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> Result<Key32, CryptoErr> {
+        fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
             let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
             let tag = ring::hmac::sign(&key, data);
-            let mut out = [0_u8; 32];
-            out.copy_from_slice(tag.as_ref());
-            Ok(Key32(out))
+            out.fill_from(tag.as_ref())
         }
 
         fn note(&self, level: u32, msg: &str) {

@@ -948,9 +948,9 @@ impl Env for TestCrypto {
         Reference.sha256(data)
     }
 
-    fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> Result<Key32, CryptoErr> {
+    fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
         self.hmac_calls.set(self.hmac_calls.get() + 1);
-        Reference.hmac_sha256(key, data)
+        Reference.hmac_sha256(key, data, out)
     }
 
     fn note(&self, level: u32, msg: &str) {

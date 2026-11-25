@@ -20,7 +20,9 @@ fn request(headers: &[(String, String)]) -> Aws4Request<'_> {
 }
 
 fn day_key(secret: &str, date: &str, region: &str, service: &str) -> Key32 {
-    derive_day_key(&Reference, secret, date, region, service).expect("derives")
+    let mut key = Key32::empty();
+    derive_day_key(&Reference, secret, date, region, service, &mut key).expect("derives");
+    key
 }
 
 #[test]

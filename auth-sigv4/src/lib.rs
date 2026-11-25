@@ -40,7 +40,7 @@
 //!   (`D_ISSUED_SHAPE`: `AKIA` then 16 of `[A-Z0-9]`, 20 in all, and a 40-character secret over
 //!   the base64 alphabet).
 //!
-//! All crypto is the host's (`Host::digest`, `Host::hmac`, IF §5.1); the plugin is
+//! All crypto is the host's (`HostExt::digest_into`, `HostExt::hmac_into`, IF §5.1); the plugin is
 //! `#![forbid(unsafe_code)]`, the one exported symbol is the sibling `-plugin` cdylib's, and the
 //! crate holds no process-global state.
 //!

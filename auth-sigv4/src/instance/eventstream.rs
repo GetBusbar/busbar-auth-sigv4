@@ -12,7 +12,7 @@ use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::records::{record_size, tag, FactRec, Full, Records, Reply, Writer};
 
 use super::invalid;
-use crate::crypto::Env;
+use crate::crypto::{Env, Key32};
 use crate::recipe::derive_day_key;
 use crate::settings_style::scope_shaped;
 use crate::signing::{is_region_code, CredentialView, SigV4Params};
@@ -139,8 +139,10 @@ pub(super) fn frame(
         Hex64::of(&env.sha256(&date_header)?).as_str(),
         Hex64::of(&env.sha256(payload)?).as_str(),
     );
-    let key = derive_day_key(env, credential.secret, &day, region, service)?;
-    let mac = env.hmac_sha256(key.as_bytes(), input.as_bytes())?;
+    let mut key = Key32::empty();
+    derive_day_key(env, credential.secret, &day, region, service, &mut key)?;
+    let mut mac = Key32::empty();
+    env.hmac_sha256(key.as_bytes(), input.as_bytes(), &mut mac)?;
     let mut reply = message(mac.as_bytes(), &date_header, payload, chain.len())?;
     put_chain(
         &mut reply,

@@ -42,27 +42,30 @@ pub(crate) struct Signature {
     pub signed_headers: String,
 }
 
-/// The day key for `date`, `region` and `service` under the secret access key `secret`.
+/// The day key for `date`, `region` and `service` under the secret access key `secret`, written in place into
+/// `out`. The chain (kDate, kRegion, kService, kSigning) runs through one pair of wiped holders, `out` and a
+/// local spare, taking turns: no key is returned or moved by value.
 ///
 /// # Errors
 ///
-/// The host's crypto error.
+/// The host's crypto error; `out` then holds no finished key (the caller drops it, wiped).
 pub(crate) fn derive_day_key(
     env: &impl Env,
     secret: &str,
     date: &str,
     region: &str,
     service: &str,
-) -> Result<Key32, CryptoErr> {
+    out: &mut Key32,
+) -> Result<(), CryptoErr> {
     // The seed is built on the stack and wiped when this returns: no heap for a secret under 252 bytes.
     let mut seed = Page::new();
     seed.push_str("AWS4");
     seed.push_str(secret);
-    let mut key = env.hmac_sha256(seed.as_bytes(), date.as_bytes())?;
-    for component in [region, service, SIGNATURE_TERMINATION] {
-        key = env.hmac_sha256(key.as_bytes(), component.as_bytes())?;
-    }
-    Ok(key)
+    let mut spare = Key32::empty();
+    env.hmac_sha256(seed.as_bytes(), date.as_bytes(), &mut spare)?;
+    env.hmac_sha256(spare.as_bytes(), region.as_bytes(), out)?;
+    env.hmac_sha256(out.as_bytes(), service.as_bytes(), &mut spare)?;
+    env.hmac_sha256(spare.as_bytes(), SIGNATURE_TERMINATION.as_bytes(), out)
 }
 
 /// `name` lowercased, a character at a time: the order and the identity of a canonical header
@@ -164,7 +167,8 @@ pub(crate) fn sign_into<H: AsRef<str>>(
     signed_headers: &mut Page,
 ) -> Result<Hex64, CryptoErr> {
     let text = string_to_sign(env, request, token, signed_headers)?;
-    let mac = env.hmac_sha256(key.as_bytes(), text.as_bytes())?;
+    let mut mac = Key32::empty();
+    env.hmac_sha256(key.as_bytes(), text.as_bytes(), &mut mac)?;
     Ok(Hex64::of(mac.as_bytes()))
 }
 
@@ -196,12 +200,14 @@ pub(crate) fn verify<H: AsRef<str>>(
     request: &Aws4Request<'_, H>,
     presented: &str,
 ) -> Result<bool, CryptoErr> {
-    let key = derive_day_key(
+    let mut key = Key32::empty();
+    derive_day_key(
         env,
         secret,
         request.datestamp,
         request.region,
         request.service,
+        &mut key,
     )?;
     let mut signed_headers = Page::new();
     let signature = sign_into(env, &key, request, None, &mut signed_headers)?;

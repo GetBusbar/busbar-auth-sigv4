@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use busbar_plugin_abi::host::{level, CryptoErr};
 use smallvec::SmallVec;
 
-use crate::crypto::Env;
+use crate::crypto::{Env, Key32};
 use crate::inbound::{AUTHORIZATION, X_AMZ_CONTENT_SHA256, X_AMZ_DATE, X_AMZ_SECURITY_TOKEN};
 use crate::recipe::{self, Aws4Request};
 use crate::sigv4::{self, Hex64};
@@ -363,7 +363,15 @@ pub(crate) fn with_fields<T>(
         amzdate: &amzdate,
         datestamp: &datestamp,
     };
-    let key = recipe::derive_day_key(env, credential.secret, &datestamp, region, service)?;
+    let mut key = Key32::empty();
+    recipe::derive_day_key(
+        env,
+        credential.secret,
+        &datestamp,
+        region,
+        service,
+        &mut key,
+    )?;
     let mut signed_headers = Page::new();
     let signature = recipe::sign_into(env, &key, &request, token, &mut signed_headers)?;
 

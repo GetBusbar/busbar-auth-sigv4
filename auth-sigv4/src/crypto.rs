@@ -46,16 +46,15 @@ fn array32(d: &Digest) -> Result<[u8; 32], CryptoErr> {
 
 impl Env for Host {
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
-        array32(&HostExt::digest(self, Hash::Sha256, data)?)
+        let mut d = Digest::empty();
+        HostExt::digest_into(self, Hash::Sha256, data, &mut d)?;
+        array32(&d)
     }
 
     fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> Result<Key32, CryptoErr> {
-        Ok(Key32(array32(&HostExt::hmac(
-            self,
-            Hash::Sha256,
-            key,
-            data,
-        )?)?))
+        let mut d = Digest::empty();
+        HostExt::hmac_into(self, Hash::Sha256, key, data, &mut d)?;
+        Ok(Key32(array32(&d)?))
     }
 
     fn note(&self, level: u32, msg: &str) {

@@ -31,7 +31,7 @@ edition = "2021"
 rust-version = "1.98"
 license = "Apache-2.0"
 publish = false
-repository = "https://github.com/GetBusbar/busbar.git-auth-sigv4"
+repository = "https://github.com/GetBusbar/busbar-auth-sigv4"
 
 # Test-only features the suite library is built without (ci/common.yml `.plugin-host`, plugin-checks 4).
 # This workspace has none: no member feature starts `test` or forwards to a busbar test feature.

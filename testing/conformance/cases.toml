@@ -1,0 +1,232 @@
+format = "busbar.conformance.cases/1"
+kind = "auth"
+
+[image]
+former_names = ["sigv4"]
+
+# Requests are signed by an independent fixture signer (openssl HMAC-SHA256, checked against the AWS IAM vector
+# 5d672d79...b5d7) at the fixed clock 20150830T123600Z (now_s 1440938160). The one live credential core issued is
+# AKID BBAKLIVE0000000000001 with the secret below; an issued_wanted expectation is the raw first verify call, a subject/rejected one
+# follows the lookup through the issued row.
+
+[[auth]]
+name = "signed requests are judged against the issued credential"
+settings = '{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}'
+[auth.needs]
+secrets = [{ pointer = "/credential", value = "AKIDEXAMPLE:live/secret+KEY0000000000000000000000000" }]
+issued = [{ kind = "sigv4", id = "BBAKLIVE0000000000001", value = "live/secret+KEY0000000000000000000000000" }]
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{"x":1}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=d0a9591ce922e499b1948aab7ecc3cc14bd7eaeeb1e00ae80871fc78e8949ef3"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "5041bf1f713df204784353e82f6a4a535931cb64f1f4b4a5aeaffcb720918b22"], ["x-amz-date", "20150830T123600Z"]]
+expect = { issued_wanted = "BBAKLIVE0000000000001" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKUNKNOWN00000000/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=b5be926054cf761fb10a2ca57e6c62c5c7204ad9aac25b2eb6d58f40a6087ea4"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"], ["x-amz-date", "20150830T123600Z"]]
+expect = { issued_wanted = "BBAKUNKNOWN00000000" }
+
+[[auth.cases]]
+method = "GET"
+path = "/model/vendor.model/converse"
+query = "a=1&b=2"
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = ""
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=5c8d4837e28d63de862550c61b81924e62449eecdfd195aa610f14ebf336292c"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"], ["x-amz-date", "20150830T123600Z"]]
+expect = { issued_wanted = "BBAKLIVE0000000000001" }
+
+[[auth.cases]]
+method = "GET"
+path = "/model/vendor.model/converse"
+query = "a=1&b=2"
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = ""
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=5c8d4837e28d63de862550c61b81924e62449eecdfd195aa610f14ebf336292c"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"], ["x-amz-date", "20150830T123600Z"]]
+expect = { subject = "BBAKLIVE0000000000001" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=b5be926054cf761fb10a2ca57e6c62c5c7204ad9aac25b2eb6d58f40a6087ea4"], ["x-amz-content-sha256", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"], ["x-amz-date", "20150830T123600Z"]]
+expect = { issued_wanted = "BBAKLIVE0000000000001" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=b5be926054cf761fb10a2ca57e6c62c5c7204ad9aac25b2eb6d58f40a6087ea4"], ["x-amz-content-sha256", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"], ["x-amz-date", "20150830T123600Z"]]
+expect = { subject = "BBAKLIVE0000000000001" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{"max_tokens":999999}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=abb8a481f463207119c79818ebd68653ccc4c80565b25abe7472500712e4d636"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "39325a1a96f6a762a573f9b8a23e18d10a76e74b24e714407b9ce092a871cdf8"], ["x-amz-date", "20150830T123600Z"]]
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=e002475945ecbf5f3ec838aa8e5bd5360d91e6c78c617d710ca5cbb50d72115f"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "UNSIGNED-PAYLOAD"], ["x-amz-date", "20150830T123600Z"]]
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{"x":1}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=d0a9591ce922e499b1948aab7ecc3cc14bd7eaeeb1e00ae80871fc78e8949ef3"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "5041bf1f713df204784353e82f6a4a535931cb64f1f4b4a5aeaffcb720918b22"], ["x-amz-date", "20150830T123600Z"]]
+expect = { subject = "BBAKLIVE0000000000001" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{"x":1}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=f4cf1c2616e6b74d01efae14d4aa4e97c82b12013ececf269ad49f07dda7c01c"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "5041bf1f713df204784353e82f6a4a535931cb64f1f4b4a5aeaffcb720918b22"], ["x-amz-date", "20150830T123600Z"]]
+expect = { issued_wanted = "BBAKLIVE0000000000001" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+query = ""
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+body = '''{"x":1}'''
+headers = [["authorization", "AWS4-HMAC-SHA256 Credential=BBAKLIVE0000000000001/20150830/us-east-1/svc/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=f4cf1c2616e6b74d01efae14d4aa4e97c82b12013ececf269ad49f07dda7c01c"], ["host", "svc.us-east-1.amazonaws.com"], ["x-amz-content-sha256", "5041bf1f713df204784353e82f6a4a535931cb64f1f4b4a5aeaffcb720918b22"], ["x-amz-date", "20150830T123600Z"]]
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+headers = [["authorization", "Bearer tok"]]
+expect = "not-mine"
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+headers = [["authorization", "Basic dXNlcjpwYXNz"]]
+expect = "not-mine"
+
+[[auth.cases]]
+method = "POST"
+path = "/model/vendor.model/converse"
+authority = "svc.us-east-1.amazonaws.com"
+peer = "203.0.113.9:4000"
+now_s = 1440938160
+headers = []
+expect = "not-mine"
+
+[[migrate]]
+name = "an outbound binding opens"
+bag = '{"style":"sigv4","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}'
+expect = { settled = {} }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "AKIDEXAMPLE:live/secret+KEY0000000000000000000000000" }]
+issued = [{ kind = "sigv4", id = "BBAKLIVE0000000000001", value = "live/secret+KEY0000000000000000000000000" }]
+
+# The 1.5.5 key region_unread is dropped on open and the canonical config is handed back; the canonical config is a fixed point.
+[[migrate]]
+name = "the legacy region_unread is dropped on open"
+bag = '{"style":"sigv4","settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}'
+expect = { settled = { config = '{"style":"sigv4","settings":{"service":"svc","region":"us-east-1"}}' } }
+
+[[migrate]]
+name = "the canonical config is a fixed point"
+bag = '{"style":"sigv4","settings":{"service":"svc","region":"us-east-1"}}'
+expect = { settled = {} }
+
+[[migrate]]
+name = "settling a stream binding preserves its style and credential reference"
+bag = '{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}'
+expect = { settled = { config = '{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}' } }
+[migrate.needs]
+secrets = [{ pointer = "/credential", value = "AKIDEXAMPLE:live/secret+KEY0000000000000000000000000" }]
+issued = [{ kind = "sigv4", id = "BBAKLIVE0000000000001", value = "live/secret+KEY0000000000000000000000000" }]
+
+[[migrate]]
+name = "refused: an array"
+bag = '[1]'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "refused: null"
+bag = 'null'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "refused: malformed json"
+bag = '{ not json'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "refused: a typo at the top level"
+bag = '{"regoin":"us-east-1"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "refused: no service"
+bag = '{"style":"sigv4","settings":{"region":"us-east-1"}}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "refused: a foreign key"
+bag = '{"style":"sigv4","settings":{"service":"s3","token_url":"https://idp.example/token"}}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "refused: an unknown style"
+bag = '{"style":"bearer","settings":{}}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "refused: a typo in settings"
+bag = '{"style":"sigv4","settings":{"service":"s3","region":"r","regoin":"x"}}'
+expect = { refused = "R_CONFIG" }

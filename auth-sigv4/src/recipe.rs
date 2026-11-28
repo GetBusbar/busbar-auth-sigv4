@@ -13,7 +13,7 @@
 
 use std::fmt::Write as _;
 
-use busbar_plugin_abi::host::{ct_eq, CryptoErr};
+use busbar_plugin_sdk::host::{ct_eq, CryptoErr};
 use smallvec::SmallVec;
 
 use crate::crypto::{Env, Key32};

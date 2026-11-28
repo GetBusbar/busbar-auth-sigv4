@@ -11,7 +11,7 @@
 use std::fmt;
 use std::ops::Deref;
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// Text whose first `N` bytes are held inline; always valid UTF-8.
 pub(crate) struct Text<const N: usize> {

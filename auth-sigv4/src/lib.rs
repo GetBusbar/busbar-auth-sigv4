@@ -153,7 +153,7 @@ const CONFIG_SCHEMA: &str = include_str!("../settings.schema.json");
 
 // The one `plugin!` line: this plugin's header, its stamp and its kind table. `former_names` is the
 // 1.5.5 `module:` word `sigv4` (IF §12.10 item 2).
-busbar_plugin_abi::plugin!(Auth, instance::SigV4, former_names: "sigv4");
+busbar_plugin_sdk::plugin!(Auth, instance::SigV4, former_names: "sigv4");
 
 #[cfg(test)]
 #[path = "tests/diagnostics.rs"]

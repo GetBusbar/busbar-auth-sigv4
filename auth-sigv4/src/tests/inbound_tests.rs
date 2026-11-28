@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 
-use busbar_plugin_abi::host::CryptoErr;
+use busbar_plugin_sdk::host::CryptoErr;
 
 use super::*;
 use crate::crypto::reference::{take_lines, Reference};

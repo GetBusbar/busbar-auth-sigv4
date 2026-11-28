@@ -7,9 +7,9 @@
 
 use std::fmt::Write as _;
 
-use busbar_plugin_abi::auth;
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::records::{record_size, tag, FactRec, Full, Records, Reply, Writer};
+use busbar_plugin_sdk::auth;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::records::{record_size, tag, FactRec, Full, Records, Reply, Writer};
 
 use super::invalid;
 use crate::crypto::{Env, Key32};

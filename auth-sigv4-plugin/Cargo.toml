@@ -31,7 +31,7 @@ busbar-auth-sigv4 = { path = "../auth-sigv4" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The independent fixture signer the suite cases are signed with.
+# The admission tests: hex and the sha256 of the downloaded harness (admission_host.rs).
 hex = { workspace = true }
 sha2 = { workspace = true }
 # Ephemeral release-fixture keys; never linked into the plugin image.

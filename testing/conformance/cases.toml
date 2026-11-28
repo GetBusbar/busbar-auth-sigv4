@@ -230,3 +230,22 @@ expect = { refused = "R_CONFIG" }
 name = "refused: a typo in settings"
 bag = '{"style":"sigv4","settings":{"service":"s3","region":"r","regoin":"x"}}'
 expect = { refused = "R_CONFIG" }
+
+# ---- open: settings the plugin accepts and refuses ----
+
+[[open]]
+name = "an outbound sigv4 binding opens"
+settings = { style = "sigv4", credential = { env = "AWS_SIGV4_CREDENTIAL" }, settings = { service = "svc", region = "us-east-1" } }
+expect = "ok"
+
+[open.needs]
+secrets = [{ pointer = "/credential", value = "literal-key-id:literal-secret" }]
+
+[[open]]
+name = "a binding that names no service is refused"
+settings = { style = "sigv4", settings = { region = "us-east-1" } }
+expect = "config"
+code = "R_CONFIG"
+
+# A well-formed request asks for its AccessKeyId on the first verify call. A tampered body, an unsigned payload,
+# or a date outside the five-minute window is refused before lookup.

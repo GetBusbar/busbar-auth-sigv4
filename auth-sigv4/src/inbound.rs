@@ -30,6 +30,9 @@ use std::fmt::{self, Write as _};
 
 use smallvec::SmallVec;
 
+// `x-amz-date` (`YYYYMMDDTHHMMSSZ`, basic ISO-8601 UTC) as Unix seconds, `None` for another shape, an
+// impossible date, a second of 60 or a date before 1970: the SDK's reader (lifted from this plugin).
+use busbar_plugin_sdk::date::parse_amz_date;
 use busbar_plugin_sdk::host::{ct_eq, level};
 
 use crate::crypto::Env;
@@ -37,8 +40,7 @@ use crate::recipe::{self, Aws4Request};
 use crate::text::{Page, Wide};
 
 use crate::sigv4::{
-    push_canonical_query, push_canonical_uri, Hex64, SECS_PER_DAY, SECS_PER_HOUR,
-    SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
+    push_canonical_query, push_canonical_uri, Hex64, SIGNATURE_TERMINATION, SIGV4_ALGORITHM,
 };
 
 /// The canonical lowercase name of the `x-amz-date` header.
@@ -226,47 +228,6 @@ pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>,
         signed_headers,
         signature,
     })
-}
-
-/// Parse an `x-amz-date` value (`YYYYMMDDTHHMMSSZ`, basic ISO-8601 UTC) into a Unix epoch (seconds).
-/// Returns `None` on an invalid shape or calendar date (a second of 60 included: no leap
-/// second is admitted), on a field that is not plain digits, and before the epoch. The inverse of
-/// `sigv4::amz_stamps` (days from a civil date, the same public-domain arithmetic). Used to bound
-/// the signature's age (clock-skew check).
-fn parse_amz_date(amzdate: &str) -> Option<u64> {
-    let b = amzdate.as_bytes();
-    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
-        return None;
-    }
-    // A field of plain digits, as a number.
-    let field = |at: std::ops::Range<usize>| {
-        b[at].iter().try_fold(0_u64, |n, &d| {
-            d.is_ascii_digit().then(|| n * 10 + u64::from(d - b'0'))
-        })
-    };
-    let (year, month, day) = (field(0..4)?, field(4..6)?, field(6..8)?);
-    let (hour, minute, second) = (field(9..11)?, field(11..13)?, field(13..15)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => 28 + u64::from(leap),
-        _ => return None,
-    };
-    if year < 1970 || day == 0 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    // The year as March-based (January and February close the year before), in 400-year eras.
-    let (year, month) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let year_of_era = year % 400;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + (153 * month + 2) / 5 + day - 1;
-    let days = year / 400 * 146_097 + day_of_era - 719_468;
-    Some(days * SECS_PER_DAY + hour * SECS_PER_HOUR + minute * 60 + second)
 }
 
 /// Validate the signed timestamp and scope date. The clock window includes both endpoints.

@@ -19,8 +19,8 @@ workspace = true
 crate-type = ["rlib"]
 
 [dependencies]
-# The one busbar crate this plugin names (IF 15 rule 1a), pinned to the rev in the repo's `.busbar-ref`.
-busbar-plugin-sdk = { workspace = true }
+# The one busbar crate this plugin names, pinned to the rev in the repo's `.busbar-ref`; its `date` feature is the x-amz-date reader and the civil-date maths.
+busbar-plugin-sdk = { workspace = true, features = ["date"] }
 # The config is parsed with sonic-rs (the sanctioned parser, AGREED 223) into serde types.
 serde = { workspace = true }
 sonic-rs = { workspace = true }

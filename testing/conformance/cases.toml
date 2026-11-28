@@ -13,7 +13,7 @@ former_names = ["sigv4"]
 name = "signed requests are judged against the issued credential"
 settings = '{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}'
 [auth.needs]
-secrets = [{ pointer = "/credential", value = "AKIDEXAMPLE:live/secret+KEY0000000000000000000000000" }]
+secrets = [{ pointer = "/credential", value = "literal-key-id:literal-secret" }]
 issued = [{ kind = "sigv4", id = "BBAKLIVE0000000000001", value = "live/secret+KEY0000000000000000000000000" }]
 
 [[auth.cases]]
@@ -169,7 +169,7 @@ name = "an outbound binding opens"
 bag = '{"style":"sigv4","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}'
 expect = { settled = {} }
 [migrate.needs]
-secrets = [{ pointer = "/credential", value = "AKIDEXAMPLE:live/secret+KEY0000000000000000000000000" }]
+secrets = [{ pointer = "/credential", value = "literal-key-id:literal-secret" }]
 issued = [{ kind = "sigv4", id = "BBAKLIVE0000000000001", value = "live/secret+KEY0000000000000000000000000" }]
 
 # The 1.5.5 key region_unread is dropped on open and the canonical config is handed back; the canonical config is a fixed point.
@@ -188,7 +188,7 @@ name = "settling a stream binding preserves its style and credential reference"
 bag = '{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}'
 expect = { settled = { config = '{"style":"sigv4-eventstream","credential":{"env":"AWS_SIGV4_CREDENTIAL"},"settings":{"service":"svc","region":"us-east-1"}}' } }
 [migrate.needs]
-secrets = [{ pointer = "/credential", value = "AKIDEXAMPLE:live/secret+KEY0000000000000000000000000" }]
+secrets = [{ pointer = "/credential", value = "literal-key-id:literal-secret" }]
 issued = [{ kind = "sigv4", id = "BBAKLIVE0000000000001", value = "live/secret+KEY0000000000000000000000000" }]
 
 [[migrate]]

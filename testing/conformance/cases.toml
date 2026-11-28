@@ -4,6 +4,14 @@ kind = "auth"
 [image]
 former_names = ["sigv4"]
 
+# R131: no unsafe or raw back door in any test-reachable file of the repository (was tests/abi_scan.rs).
+[source]
+dir = "../.."
+
+# The image states its credential carriers as D_CARRIER only, never the retired D_CRED_HEADER (0x0180).
+[describe]
+absent_items = [0x0180]
+
 # Requests are signed by an independent fixture signer (openssl HMAC-SHA256, checked against the AWS IAM vector
 # 5d672d79...b5d7) at the fixed clock 20150830T123600Z (now_s 1440938160). The one live credential core issued is
 # AKID BBAKLIVE0000000000001 with the secret below; an issued_wanted expectation is the raw first verify call, a subject/rejected one
@@ -249,3 +257,12 @@ code = "R_CONFIG"
 
 # A well-formed request asks for its AccessKeyId on the first verify call. A tampered body, an unsigned payload,
 # or a date outside the five-minute window is refused before lookup.
+
+# D_CARRIER: the instance's credential headers are exactly the carrier fields, in order (was the_image_states_its_carriers_as_d_carrier_only;
+# the scheme and proof columns of the carriers are not observable through the ABI).
+[[open]]
+name = "the credential headers are authorization and x-amz-security-token"
+settings = "{}"
+call = "open"
+expect = "ok"
+port = { cred_headers = ["authorization", "x-amz-security-token"] }

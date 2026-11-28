@@ -31,8 +31,6 @@ busbar-auth-sigv4 = { path = "../auth-sigv4" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The safe test host (host-driven proofs cases.toml cannot state: the D_CARRIER assertions).
-busbar-plugin-test = { workspace = true }
 # The admission tests: hex and the sha256 of the downloaded harness (admission_host.rs).
 hex = { workspace = true }
 sha2 = { workspace = true }

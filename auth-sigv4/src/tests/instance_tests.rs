@@ -4,12 +4,12 @@
 //! THE INSTANCE: the config judgement (`read`, the one `open` and `check` share, with the
 //! migration folded into it), the head `outbound` parses and the answer it writes, both credential
 //! modes, over the reference crypto. The whole call, custody read included, runs through the SDK
-//! auth suite in the plugin crate's `tests/suite.rs`.
+//! conformance cases in `testing/conformance/cases.toml`.
 
 use super::*;
 use crate::crypto::reference::Reference;
 use crate::inbound::parse_authorization_header;
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 const NOW: u64 = 1_440_938_160;
@@ -248,7 +248,7 @@ fn fields(reply: &Reply) -> (Fields, Vec<(u32, u64)>) {
                 String::from_utf8(value.to_vec()).expect("text"),
             ));
         } else if rec.tag == tag::FACT {
-            let fact: busbar_plugin_abi::records::FactRec = rec.pod().expect("a fact");
+            let fact: busbar_plugin_sdk::records::FactRec = rec.pod().expect("a fact");
             facts.push((fact.key, fact.value));
         }
     }

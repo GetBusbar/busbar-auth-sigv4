@@ -5,7 +5,7 @@
 //! reference environment keeps them in a thread-local, so a capture is the lines logged on this
 //! thread while its closure runs.
 
-use busbar_plugin_abi::host::level;
+use busbar_plugin_sdk::host::level;
 
 use crate::crypto::reference::take_lines;
 

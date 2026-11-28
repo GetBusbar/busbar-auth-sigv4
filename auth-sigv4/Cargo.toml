@@ -20,7 +20,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 # The one busbar crate this plugin names (IF 15 rule 1a), pinned to the rev in the repo's `.busbar-ref`.
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # The config is parsed with sonic-rs (the sanctioned parser, AGREED 223) into serde types.
 serde = { workspace = true }
 sonic-rs = { workspace = true }

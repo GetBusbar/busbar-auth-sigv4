@@ -30,7 +30,7 @@ use std::fmt::{self, Write as _};
 
 use smallvec::SmallVec;
 
-use busbar_plugin_abi::host::{ct_eq, level};
+use busbar_plugin_sdk::host::{ct_eq, level};
 
 use crate::crypto::Env;
 use crate::recipe::{self, Aws4Request};

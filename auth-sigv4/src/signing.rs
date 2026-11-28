@@ -16,7 +16,7 @@
 
 use std::fmt::Write as _;
 
-use busbar_plugin_abi::host::{level, CryptoErr};
+use busbar_plugin_sdk::host::{level, CryptoErr};
 use smallvec::SmallVec;
 
 use crate::crypto::{Env, Key32};
@@ -25,7 +25,7 @@ use crate::recipe::{self, Aws4Request};
 use crate::sigv4::{self, Hex64};
 use crate::text::{Page, Wide};
 #[cfg(test)]
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// A `sigv4` binding's settings: the service and, when the operator sets one, the region the
 /// signature is scoped to. With no region set, each signature is scoped to the region

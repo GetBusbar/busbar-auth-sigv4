@@ -14,13 +14,13 @@
 
 use std::fmt;
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::need::need as needs;
-use busbar_plugin_abi::need::{ChainBytes, SecretHandle};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, tag, Full, Out, Records, Reply, Writer};
-use busbar_plugin_abi::{auth, Auth};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::need::need as needs;
+use busbar_plugin_sdk::need::{ChainBytes, SecretHandle};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{settled, tag, Full, Out, Records, Reply, Writer};
+use busbar_plugin_sdk::{auth, Auth};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -455,7 +455,7 @@ fn issued_prefix() -> auth::IssuedShapeRec {
     }
 }
 
-fn issued_texts(w: &mut busbar_plugin_abi::records::Nested<'_>) -> Result<(), Full> {
+fn issued_texts(w: &mut busbar_plugin_sdk::records::Nested<'_>) -> Result<(), Full> {
     for text in [ISSUED_ID_PREFIX, ISSUED_ID_ALPHABET, ISSUED_SECRET_ALPHABET] {
         w.put_text(tag::TEXT, text)?;
     }

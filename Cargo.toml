@@ -37,7 +37,7 @@ repository = "https://github.com/GetBusbar/busbar-auth-sigv4"
 # Test-only features the suite library is built without (ci/common.yml `.plugin-host`, plugin-checks 4).
 # This workspace has none: no member feature starts `test` or forwards to a busbar test feature.
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["golden"]
 
 # The fleet clippy allowance (coordinator ruling (a), 2026-10-19) permits `..Type::ZERO` in ABI
 # literals for SDK records that expose `ZERO` (busbar #1207). Clippy reports needless_update when

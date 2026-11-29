@@ -31,6 +31,8 @@ busbar-auth-sigv4 = { path = "../auth-sigv4" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
+busbar-auth-sigv4 = { path = "../auth-sigv4", features = ["golden"] }
 # The admission tests: hex and the sha256 of the downloaded harness (admission_host.rs).
 hex = { workspace = true }
 sha2 = { workspace = true }

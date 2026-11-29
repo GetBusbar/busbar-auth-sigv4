@@ -9,7 +9,10 @@
 use super::*;
 use crate::crypto::reference::Reference;
 use crate::inbound::parse_authorization_header;
+use busbar_plugin_sdk::auth;
 use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
+use busbar_plugin_sdk::typed::auth::FrameRecord;
 
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 const NOW: u64 = 1_440_938_160;
@@ -78,64 +81,6 @@ fn a_config_in_no_known_shape_is_refused_without_echoing_it() {
     );
     let (_, text) = refusal(r#"{"style":"sigv4","settings":{}}"#);
     assert_eq!(text, "settings.service: required for sigv4 signing");
-}
-
-/// The body of the one record `write` puts.
-fn body_of(write: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Vec<u8> {
-    let mut out = Reply::new();
-    write(&mut out).expect("the record fits");
-    let record = Records::new(out.as_bytes()).next().expect("a record");
-    record.expect("well formed").body.to_vec()
-}
-
-/// The `D_ISSUED_SHAPE` body: the two lengths, then exactly three nested TEXT records (the id
-/// prefix, the id alphabet, the secret alphabet), byte-equal to the 1.5.5 marks.
-#[test]
-fn the_issued_shape_is_the_1_5_5_marks() {
-    let body = body_of(|out| {
-        out.put_pod_nested(auth::tag::D_ISSUED_SHAPE, &issued_prefix(), issued_texts)
-    });
-    assert_eq!(body[..4], 20_u32.to_le_bytes());
-    assert_eq!(body[4..8], 40_u32.to_le_bytes());
-    let texts: Vec<&str> = Records::new(&body[8..])
-        .map(|rec| {
-            let rec = rec.expect("a record");
-            assert_eq!(rec.tag, tag::TEXT);
-            rec.text().expect("text")
-        })
-        .collect();
-    assert_eq!(
-        texts,
-        [
-            "AKIA",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        ]
-    );
-}
-
-/// The `D_STYLE_FLAGS` body: `STYLE_PER_REQUEST`, then the style word.
-#[test]
-fn the_style_flags_say_per_request() {
-    let body = body_of(|out| {
-        out.put_parts(
-            auth::tag::D_STYLE_FLAGS,
-            &style_parts(settings_style::SIGV4),
-        )
-    });
-    assert_eq!(body[..8], auth::STYLE_PER_REQUEST.to_le_bytes());
-    assert_eq!(&body[8..], b"sigv4");
-    let body = body_of(|out| {
-        out.put_parts(
-            auth::tag::D_STYLE_FLAGS,
-            &style_parts(settings_style::EVENTSTREAM),
-        )
-    });
-    assert_eq!(
-        body[..8],
-        (auth::STYLE_PER_REQUEST | auth::STYLE_FRAME).to_le_bytes()
-    );
-    assert_eq!(&body[8..], b"sigv4-eventstream");
 }
 
 #[test]
@@ -218,6 +163,116 @@ fn bytes(r: &Request<'_>) -> Vec<u8> {
     }
     w.put_fact(auth::F_MIN_VALID_S, 60).expect("room");
     w.as_bytes().to_vec()
+}
+
+/// A parsed record list, as `parse_head` reads it from `OutboundIn` in the plugin.
+#[derive(Default)]
+struct Lines<'a> {
+    method: &'a str,
+    url: &'a str,
+    lines: Vec<(&'a str, &'a [u8])>,
+    body: Option<&'a [u8]>,
+    callers: Vec<(&'a str, &'a [u8])>,
+}
+
+impl<'a> Lent<'a> for Lines<'a> {
+    fn method(&self) -> &'a str {
+        self.method
+    }
+    fn url(&self) -> &'a str {
+        self.url
+    }
+    fn lines(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        self.lines.iter().copied()
+    }
+    fn body_sha256(&self) -> Option<&'a [u8]> {
+        self.body
+    }
+    fn callers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        self.callers.iter().copied()
+    }
+}
+
+/// `parse_head` over the records of one request.
+fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head<'a>, Fail> {
+    let mut lent = Lines::default();
+    for rec in Records::new(bytes) {
+        let rec = rec.map_err(Fail::from)?;
+        match rec.tag {
+            auth::tag::O_METHOD => lent.method = rec.text().map_err(Fail::from)?,
+            auth::tag::O_URL => lent.url = rec.text().map_err(Fail::from)?,
+            tag::PAIR => lent.lines.push(rec.pair().map_err(Fail::from)?),
+            auth::tag::O_BODY_SHA256 => lent.body = Some(rec.body),
+            auth::tag::O_CALLER_CRED => lent.callers.push(rec.pair().map_err(Fail::from)?),
+            _ => {}
+        }
+    }
+    super::parse_head(&lent, own)
+}
+
+/// `answer`, collected into the records an answer was.
+fn answer(
+    env: &impl crate::crypto::Env,
+    now: u64,
+    binding: &Binding,
+    head: &Head<'_>,
+    raw: &[u8],
+    who: Who,
+) -> Result<Reply, Fail> {
+    let mut reply = Reply::new();
+    super::answer(env, now, binding, head, raw, who, |put| match put {
+        Put::Header(name, value) => reply.put_pair(auth::tag::SET_HEADER, name, value),
+        Put::ChainSeed(seed) => reply.put(auth::tag::CHAIN_SEED, seed),
+        Put::CacheS(seconds) => reply.put_fact(auth::F_CACHE_S, seconds),
+    })?;
+    Ok(reply)
+}
+
+/// `eventstream::frame` over the records of one frame request, collected into the records an answer was.
+fn frame_of(
+    env: &impl crate::crypto::Env,
+    params: &SigV4Params,
+    credential: CredentialView<'_>,
+    bytes: &[u8],
+) -> Result<Reply, Fail> {
+    let records = Records::new(bytes).scan(false, |broken, rec| {
+        if *broken {
+            return None;
+        }
+        let Ok(rec) = rec else {
+            *broken = true;
+            return Some(FrameRecord::Malformed);
+        };
+        let judged = match rec.tag {
+            auth::tag::FR_HEAD => rec
+                .pod::<auth::FrameRec>()
+                .ok()
+                .map(|head| FrameRecord::Head {
+                    last: head.flags & auth::FRAME_LAST != 0,
+                    known: head.flags & !auth::FRAME_LAST == 0 && head._r == 0,
+                }),
+            auth::tag::FR_CHAIN => Some(FrameRecord::Chain(rec.body)),
+            auth::tag::FR_PAYLOAD => Some(FrameRecord::Payload(rec.body)),
+            tag::FACT => {
+                rec.pod::<busbar_plugin_sdk::records::FactRec>()
+                    .ok()
+                    .map(|fact| match fact.value {
+                        value if fact.key == auth::F_NOW_S => FrameRecord::Now(value),
+                        _ => FrameRecord::Fact,
+                    })
+            }
+            _ => Some(FrameRecord::Other),
+        };
+        *broken = judged.is_none();
+        Some(judged.unwrap_or(FrameRecord::Malformed))
+    });
+    let frame = eventstream::Frame::parse(records)?;
+    let mut reply = Reply::new();
+    eventstream::frame(env, params, credential, frame, |put| match put {
+        eventstream::Put::Out(parts) => reply.put_parts(auth::tag::FR_OUT, parts),
+        eventstream::Put::Next(state) => reply.put(auth::tag::FR_CHAIN_NEXT, state),
+    })?;
+    Ok(reply)
 }
 
 fn binding() -> Binding {
@@ -691,7 +746,7 @@ fn eventstream_head_three_frames_and_terminator_match_the_wire_vectors() {
             let payload = hex::decode(&frame.payload).expect("inner event");
             let flags = if frame.last { auth::FRAME_LAST } else { 0 };
             let req = frame_request(&chain, &payload, flags, frame.now);
-            let signed = eventstream::frame(
+            let signed = frame_of(
                 &Reference,
                 &binding.params,
                 CredentialView::parse(&raw).expect("credential"),
@@ -735,7 +790,7 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
     for secret in [SECRET, "rotated-secret"] {
         let req = frame_request(prior.as_bytes(), &payload, 0, vector.now);
         let raw = format!("AKIDEXAMPLE:{secret}");
-        let signed = eventstream::frame(
+        let signed = frame_of(
             &Reference,
             &params,
             CredentialView::parse(&raw).expect("credential"),
@@ -810,7 +865,7 @@ fn malformed_frame_inputs_are_refused() {
             req
         },
     ] {
-        let error = eventstream::frame(&Reference, &binding.params, credential, req.as_bytes())
+        let error = frame_of(&Reference, &binding.params, credential, req.as_bytes())
             .err()
             .expect("malformed request");
         assert_eq!(error.code(), refused::R_INVALID);
@@ -850,7 +905,7 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
     ] {
         let chain = format!("{seed}{suffix}");
         let req = frame_request(chain.as_bytes(), b"x", 0, NOW);
-        let signed = eventstream::frame(&Reference, params, credential, req.as_bytes());
+        let signed = frame_of(&Reference, params, credential, req.as_bytes());
         match signed {
             Ok(reply) => {
                 assert!(signs, "{suffix:?} signed");

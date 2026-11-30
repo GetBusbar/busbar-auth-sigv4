@@ -397,11 +397,9 @@ fn answer(
                 put(Put::Header(name, value))?;
             }
             if binding.eventstream {
-                put(Put::ChainSeed(&eventstream::chain_state(
-                    signature,
-                    &binding.params,
-                    region,
-                )?))?;
+                put(Put::ChainSeed(
+                    eventstream::chain_state(signature, &binding.params, region)?.as_bytes(),
+                ))?;
             }
             Ok::<(), Fail>(())
         },

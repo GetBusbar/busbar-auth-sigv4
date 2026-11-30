@@ -194,7 +194,7 @@ impl<'a> Lent<'a> for Lines<'a> {
 }
 
 /// `parse_head` over the records of one request.
-fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head<'a>, Fail> {
+pub(super) fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head<'a>, Fail> {
     let mut lent = Lines::default();
     for rec in Records::new(bytes) {
         let rec = rec.map_err(Fail::from)?;
@@ -211,7 +211,7 @@ fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head<'a>, Fail>
 }
 
 /// `answer`, collected into the records an answer was.
-fn answer(
+pub(super) fn answer(
     env: &impl crate::crypto::Env,
     now: u64,
     binding: &Binding,

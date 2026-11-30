@@ -23,19 +23,49 @@ const SIGNATURE_HEX_LEN: usize = 64;
 const BAD_CHAIN: &str = "sigv4-eventstream: invalid signature chain state";
 const BAD_FRAME: &str = "sigv4-eventstream: invalid frame records";
 
+/// The longest region suffix a chain state carries.
+const REGION_MAX: usize = 64;
+
+/// A held stream's chain state, on the stack: the signature as hex, then the inferred region (none when the
+/// settings set one).
+pub(super) struct ChainState {
+    bytes: [u8; SIGNATURE_HEX_LEN + REGION_MAX],
+    len: usize,
+}
+
+impl ChainState {
+    /// The state's bytes.
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or_default()
+    }
+}
+
 /// A held stream's chain state: the signature as hex, then the inferred region (none when the settings set one).
 pub(super) fn chain_state(
     signature: &Hex64,
     params: &SigV4Params,
     region: &str,
-) -> Result<Vec<u8>, Fail> {
+) -> Result<ChainState, Fail> {
     let suffix = if params.region.is_none() { region } else { "" };
     // An inferred region is a DNS label (at most 63) or `region_default` (at most 64, the
     // `settings_style::scope_shaped` bound the settings were checked against).
-    if suffix.len() > 64 {
+    if suffix.len() > REGION_MAX {
         return Err(invalid(BAD_CHAIN));
     }
-    Ok([signature.as_str().as_bytes(), suffix.as_bytes()].concat())
+    let mut state = ChainState {
+        bytes: [0; SIGNATURE_HEX_LEN + REGION_MAX],
+        len: 0,
+    };
+    for part in [signature.as_str().as_bytes(), suffix.as_bytes()] {
+        let end = state.len + part.len();
+        state
+            .bytes
+            .get_mut(state.len..end)
+            .ok_or_else(|| invalid(BAD_CHAIN))?
+            .copy_from_slice(part);
+        state.len = end;
+    }
+    Ok(state)
 }
 
 /// What a signed frame puts: the wrapped message (as parts), then the next chain state.
@@ -149,11 +179,9 @@ pub(super) fn frame(
     message(mac.as_bytes(), &date_header, payload, |parts| {
         put(Put::Out(parts))
     })?;
-    put(Put::Next(&chain_state(
-        &Hex64::of(mac.as_bytes()),
-        params,
-        region,
-    )?))?;
+    put(Put::Next(
+        chain_state(&Hex64::of(mac.as_bytes()), params, region)?.as_bytes(),
+    ))?;
     Ok(())
 }
 

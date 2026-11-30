@@ -9,8 +9,13 @@
 
 use super::*;
 use crate::crypto::reference::{take_lines, Reference};
+use busbar_plugin_sdk::auth;
 use busbar_plugin_sdk::fail::refused;
 use busbar_plugin_sdk::host::level;
+use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
+
+// The record-level `parse_head` and `answer` the instance tests drive the typed seam through.
+use super::tests::{answer, parse_head};
 
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 const NOW: u64 = 1_440_938_160;

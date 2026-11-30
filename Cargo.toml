@@ -163,8 +163,13 @@ time = { version = "0.3", default-features = false, features = ["std", "formatti
 ulid = "1"
 
 
-# The plugin parses its settings with registry sonic-rs (from_slice/to_string and the Value traits only; no
-# fork-only API). Heal renders core's [patch.crates-io] rows here only while the sdk's json or memio feature
-# is on; this plugin enables neither, so the table is empty.
+# The plugin parses its settings with sonic-rs directly (from_slice/to_string and the Value traits only). The
+# sdk's json feature is on, so heal renders core's [patch.crates-io] rows here and the plugin resolves the same
+# sonic-rs as core, core's fork. A [patch] takes effect only at the consuming workspace root.
 
 [patch.crates-io]
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
+# (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
+sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
+# END RENDERED by `busbar-release plugin heal`

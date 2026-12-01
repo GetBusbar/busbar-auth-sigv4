@@ -7,10 +7,10 @@ const TARGET_REFUSAL_OBSERVED: &str = "wrong-architecture harness refusal observ
 
 #[test]
 fn harness_architecture_is_checked() {
-    let wrong_machine = match env!("BUSBAR_TEST_TARGET") {
-        "x86_64-unknown-linux-gnu" => 183,
-        "aarch64-unknown-linux-gnu" => 62,
-        // The harness is published only for these two targets.
+    let x86_64 = match env!("BUSBAR_TEST_TARGET") {
+        "x86_64-unknown-linux-gnu" | "x86_64-apple-darwin" => true,
+        "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin" => false,
+        // The harness is published only for these targets.
         _ => return,
     };
     if let Some(work) = std::env::var_os("ADMISSION_TARGET_PROBE") {
@@ -31,9 +31,17 @@ fn harness_architecture_is_checked() {
         let work = std::env::temp_dir().join(format!("admission-target-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();
         let mut header = [0_u8; 64];
-        header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-        header[16] = 3;
-        header[18] = wrong_machine;
+        // A header of the host's native image format naming the other architecture.
+        if cfg!(target_os = "macos") {
+            header[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
+            let wrong_cpu: u32 = if x86_64 { 0x0100_000c } else { 0x0100_0007 };
+            header[4..8].copy_from_slice(&wrong_cpu.to_le_bytes());
+            header[12] = 2;
+        } else {
+            header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            header[16] = 3;
+            header[18] = if x86_64 { 183 } else { 62 };
+        }
         let binary = work.join("wrong-target");
         std::fs::write(&binary, header).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())

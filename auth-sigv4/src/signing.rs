@@ -19,6 +19,7 @@ use std::fmt::{self, Write as _};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use busbar_plugin_sdk::host::{ct_eq, level, CryptoErr};
+#[cfg(test)]
 use busbar_plugin_sdk::secure::SecureVec;
 use smallvec::SmallVec;
 

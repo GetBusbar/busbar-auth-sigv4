@@ -287,3 +287,57 @@ fn credential_ids_must_fit_in_the_authorization_scope() {
         Some("\ttoken/with,delimiters:and:colons ")
     );
 }
+
+/// The body of `struct Held { .. }` in `signing.rs` (the held day-key slot), or "" when there is none.
+fn held_slot(source: &str) -> &str {
+    source
+        .split_once("struct Held {")
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .map_or("", |(body, _)| body)
+}
+
+/// GUARD (W-ADV-SIGV4 H1): the held day-key slot matches the own credential by a SHA-256
+/// fingerprint of its secret, never by a copy of the secret, so the plugin holds no long-term secret
+/// between calls.
+#[test]
+fn the_day_key_slot_holds_a_fingerprint_never_the_secret() {
+    let held = held_slot(include_str!("../signing.rs"));
+    assert!(
+        held.contains("fingerprint: Key32,"),
+        "the slot must match by a wiping SHA-256 fingerprint of the secret: {held:?}"
+    );
+    assert!(
+        !held.contains("secret:") && !held.contains("SecureVec"),
+        "the slot must hold no copy of the secret: {held:?}"
+    );
+}
+
+/// GUARD (W-ADV-SIGV4 M1): the slot is refilled in place under its lock. A `Held` built on the
+/// stack and moved into an `Option` leaves the moved-from bytes of its key behind, unwiped.
+#[test]
+fn the_day_key_slot_is_refilled_in_place() {
+    let source = include_str!("../signing.rs");
+    assert!(
+        source.contains("held: Mutex<Held>,"),
+        "the slot is one Held, refilled in place"
+    );
+    assert!(
+        !source.contains("Mutex<Option<Held>>") && !source.contains("*held ="),
+        "no Held is built elsewhere and moved into the slot"
+    );
+}
+
+/// GUARD (W-ADV-SIGV4 M2): the crate's security paragraph states the one held day key, not the
+/// round-23 "no derived key and no cache" it no longer is.
+#[test]
+fn the_crate_doc_states_the_held_day_key() {
+    let lib = include_str!("../lib.rs");
+    assert!(
+        !lib.contains("no derived key and no cache"),
+        "lib.rs still claims no derived key and no cache"
+    );
+    assert!(
+        lib.contains("holds no secret between calls") && lib.contains("at most one UTC day"),
+        "lib.rs must state the held own-credential day key, its scope and its lifetime"
+    );
+}

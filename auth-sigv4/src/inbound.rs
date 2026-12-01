@@ -30,9 +30,7 @@ use std::fmt::{self, Write as _};
 
 use smallvec::SmallVec;
 
-// `x-amz-date` (`YYYYMMDDTHHMMSSZ`, basic ISO-8601 UTC) as Unix seconds, `None` for another shape, an
-// impossible date, a second of 60 or a date before 1970: the SDK's reader (lifted from this plugin).
-use busbar_plugin_sdk::date::parse_amz_date;
+use busbar_plugin_sdk::date::DateTime;
 use busbar_plugin_sdk::host::{ct_eq, level};
 
 use crate::crypto::Env;
@@ -228,6 +226,36 @@ pub fn parse_authorization_header(value: &str) -> Result<ParsedAuthHeader<&str>,
         signed_headers,
         signature,
     })
+}
+
+/// An `x-amz-date` (`YYYYMMDD'T'HHMMSS'Z'`, exactly 16 ASCII bytes, every field plain digits) as Unix
+/// seconds. `None` for any other shape, an impossible date, a second of 60, or a date before 1970. The
+/// plugin's own reader (core knows kinds: the SDK holds only the generic calendar, [`DateTime`]).
+fn parse_amz_date(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' || !text.is_ascii() {
+        return None;
+    }
+    let field = |from: usize, to: usize| -> Option<u32> {
+        let digits = text.get(from..to)?;
+        if digits.bytes().all(|c| c.is_ascii_digit()) {
+            digits.parse().ok()
+        } else {
+            None
+        }
+    };
+    let t = DateTime {
+        year: i64::from(field(0, 4)?),
+        month: field(4, 6)?,
+        day: field(6, 8)?,
+        hour: field(9, 11)?,
+        minute: field(11, 13)?,
+        second: field(13, 15)?,
+    };
+    if t.year < 1970 || !t.is_valid(false) {
+        return None;
+    }
+    u64::try_from(t.unix()).ok()
 }
 
 /// Validate the signed timestamp and scope date. The clock window includes both endpoints.

@@ -23,6 +23,11 @@ impl Key32 {
         Self([0; 32])
     }
 
+    /// Copies `other` into this key in place (both are wiped on drop).
+    pub(crate) fn copy_from(&mut self, other: &Self) {
+        self.0.copy_from_slice(&other.0);
+    }
+
     /// The bytes.
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
         &self.0

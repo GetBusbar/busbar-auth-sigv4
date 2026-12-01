@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 
-use busbar_plugin_abi::host::CryptoErr;
+use busbar_plugin_sdk::host::CryptoErr;
 
 use super::*;
 use crate::crypto::reference::{take_lines, Reference};
@@ -2685,4 +2685,60 @@ fn a_query_of_many_pairs_in_reverse_order_still_verifies() {
         judge_with(&req, &mut Fake::default()),
         Judgement::Identity(AKID)
     );
+}
+
+/// PT2a S5 golden: today's `x-amz-date` reader and writer at the calendar edges (epoch, leap day,
+/// a century that is no leap year, the last four-digit year and the first five-digit one). The SDK
+/// date helpers they move to must keep every value.
+#[test]
+fn amz_dates_at_the_calendar_edges_are_pinned() {
+    for (text, secs) in [
+        ("19700101T000000Z", 0_u64),
+        ("20000229T000000Z", 951_782_400),
+        ("20000301T000000Z", 951_868_800),
+        ("21000228T235959Z", 4_107_542_399),
+        ("99991231T235959Z", 253_402_300_799),
+    ] {
+        assert_eq!(parse_amz_date(text), Some(secs), "{text}");
+        assert_eq!(
+            format_amz_time(secs),
+            (text.to_string(), text[..8].to_string()),
+            "{secs}"
+        );
+    }
+    assert_eq!(
+        format_amz_time(253_402_300_800),
+        ("100000101T000000Z".to_string(), "100000101".to_string())
+    );
+    for refused in [
+        "19691231T235959Z",
+        "20260101T000060Z",
+        "20261301T000000Z",
+        "20260100T000000Z",
+        "21000229T000000Z",
+        "00990101T000000Z",
+        "20260101t000000Z",
+        "20260101T000000z",
+        "2026010T1000000Z",
+        "20260101T00000Z",
+        "20260101T0000000Z",
+        "+0260101T000000Z",
+        "2026\u{e9}101T00000Z",
+    ] {
+        assert_eq!(parse_amz_date(refused), None, "{refused}");
+    }
+}
+
+/// PT2a S5: the civil-date arithmetic is the SDK's (`busbar_plugin_sdk::date`), not a copy here.
+#[test]
+fn the_civil_date_arithmetic_is_the_sdks() {
+    for (file, source) in [
+        ("sigv4.rs", include_str!("../sigv4.rs")),
+        ("inbound.rs", include_str!("../inbound.rs")),
+    ] {
+        assert!(
+            !source.contains("719_468"),
+            "{file} keeps its own civil-date arithmetic: use busbar_plugin_sdk::date"
+        );
+    }
 }

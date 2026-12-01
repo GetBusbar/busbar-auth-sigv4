@@ -11,7 +11,7 @@
 //! the one the request's host names (`signing::region_of_host`). `open` hands the canonical config
 //! back through `Open::settled` only when something was dropped.
 
-use busbar_plugin_abi::host::level;
+use busbar_plugin_sdk::host::level;
 use serde::Serialize;
 
 use crate::crypto::Env;

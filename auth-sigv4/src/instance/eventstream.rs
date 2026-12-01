@@ -7,9 +7,8 @@
 
 use std::fmt::Write as _;
 
-use busbar_plugin_abi::auth;
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::records::{record_size, tag, FactRec, Full, Records, Reply, Writer};
+use busbar_plugin_sdk::typed::auth::FrameRecord;
+use busbar_plugin_sdk::typed::{refused, Fail, Full};
 
 use super::invalid;
 use crate::crypto::{Env, Key32};
@@ -24,49 +23,82 @@ const SIGNATURE_HEX_LEN: usize = 64;
 const BAD_CHAIN: &str = "sigv4-eventstream: invalid signature chain state";
 const BAD_FRAME: &str = "sigv4-eventstream: invalid frame records";
 
-pub(super) fn put_chain(
-    reply: &mut Reply,
-    tag: u16,
+/// The longest region suffix a chain state carries.
+const REGION_MAX: usize = 64;
+
+/// A held stream's chain state, on the stack: the signature as hex, then the inferred region (none when the
+/// settings set one).
+pub(super) struct ChainState {
+    bytes: [u8; SIGNATURE_HEX_LEN + REGION_MAX],
+    len: usize,
+}
+
+impl ChainState {
+    /// The state's bytes.
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or_default()
+    }
+}
+
+/// A held stream's chain state: the signature as hex, then the inferred region (none when the settings set one).
+pub(super) fn chain_state(
     signature: &Hex64,
     params: &SigV4Params,
     region: &str,
-) -> Result<(), Fail> {
+) -> Result<ChainState, Fail> {
     let suffix = if params.region.is_none() { region } else { "" };
     // An inferred region is a DNS label (at most 63) or `region_default` (at most 64, the
     // `settings_style::scope_shaped` bound the settings were checked against).
-    if suffix.len() > 64 {
+    if suffix.len() > REGION_MAX {
         return Err(invalid(BAD_CHAIN));
     }
-    Ok(reply.put_parts(tag, &[signature.as_str().as_bytes(), suffix.as_bytes()])?)
+    let mut state = ChainState {
+        bytes: [0; SIGNATURE_HEX_LEN + REGION_MAX],
+        len: 0,
+    };
+    for part in [signature.as_str().as_bytes(), suffix.as_bytes()] {
+        let end = state.len + part.len();
+        state
+            .bytes
+            .get_mut(state.len..end)
+            .ok_or_else(|| invalid(BAD_CHAIN))?
+            .copy_from_slice(part);
+        state.len = end;
+    }
+    Ok(state)
 }
 
-struct Frame<'a> {
+/// What a signed frame puts: the wrapped message (as parts), then the next chain state.
+pub(super) enum Put<'a> {
+    Out(&'a [&'a [u8]]),
+    Next(&'a [u8]),
+}
+
+/// One frame request, judged as the legacy parse judged it.
+#[derive(Clone, Copy)]
+pub(super) struct Frame<'a> {
     chain: &'a [u8],
     payload: &'a [u8],
     now: u64,
 }
 
 impl<'a> Frame<'a> {
-    fn parse(bytes: &'a [u8]) -> Result<Self, Fail> {
+    /// The frame head, chain, payload and clock, each once and in no other record: a head with a flag or reserved
+    /// bit core does not define, a repeated or unnamed record, or a missing one is `BAD_FRAME`; a broken framing
+    /// is `R_INVALID`; only the final frame has an empty payload.
+    pub(super) fn parse(records: impl Iterator<Item = FrameRecord<'a>>) -> Result<Self, Fail> {
         let (mut last, mut chain, mut payload, mut now) = (None, None, None, None);
-        for rec in Records::new(bytes) {
-            let rec = rec?;
-            match rec.tag {
-                auth::tag::FR_HEAD if last.is_none() => {
-                    let head = rec.pod::<auth::FrameRec>()?;
-                    if head.flags & !auth::FRAME_LAST != 0 || head._r != 0 {
-                        return Err(invalid(BAD_FRAME));
-                    }
-                    last = Some(head.flags == auth::FRAME_LAST);
-                }
-                auth::tag::FR_CHAIN if chain.is_none() => chain = Some(rec.body),
-                auth::tag::FR_PAYLOAD if payload.is_none() => payload = Some(rec.body),
-                tag::FACT => {
-                    let fact = rec.pod::<FactRec>()?;
-                    if fact.key == auth::F_NOW_S && now.replace(fact.value).is_some() {
-                        return Err(invalid(BAD_FRAME));
-                    }
-                }
+        for rec in records {
+            match rec {
+                FrameRecord::Head {
+                    last: l,
+                    known: true,
+                } if last.is_none() => last = Some(l),
+                FrameRecord::Chain(c) if chain.is_none() => chain = Some(c),
+                FrameRecord::Payload(p) if payload.is_none() => payload = Some(p),
+                FrameRecord::Now(n) if now.is_none() => now = Some(n),
+                FrameRecord::Fact => {}
+                FrameRecord::Malformed => return Err(Fail::refused(refused::R_INVALID)),
                 _ => return Err(invalid(BAD_FRAME)),
             }
         }
@@ -96,13 +128,14 @@ pub(super) fn frame(
     env: &impl Env,
     params: &SigV4Params,
     credential: CredentialView<'_>,
-    bytes: &[u8],
-) -> Result<Reply, Fail> {
+    frame: Frame<'_>,
+    mut put: impl FnMut(Put<'_>) -> Result<(), Full>,
+) -> Result<(), Fail> {
     let Frame {
         chain,
         payload,
         now,
-    } = Frame::parse(bytes)?;
+    } = frame;
     let (prior, suffix) = chain
         .split_at_checked(SIGNATURE_HEX_LEN)
         .ok_or_else(|| invalid(BAD_CHAIN))?;
@@ -143,25 +176,23 @@ pub(super) fn frame(
     derive_day_key(env, credential.secret, &day, region, service, &mut key)?;
     let mut mac = Key32::empty();
     env.hmac_sha256(key.as_bytes(), input.as_bytes(), &mut mac)?;
-    let mut reply = message(mac.as_bytes(), &date_header, payload, chain.len())?;
-    put_chain(
-        &mut reply,
-        auth::tag::FR_CHAIN_NEXT,
-        &Hex64::of(mac.as_bytes()),
-        params,
-        region,
-    )?;
-    Ok(reply)
+    message(mac.as_bytes(), &date_header, payload, |parts| {
+        put(Put::Out(parts))
+    })?;
+    put(Put::Next(
+        chain_state(&Hex64::of(mac.as_bytes()), params, region)?.as_bytes(),
+    ))?;
+    Ok(())
 }
 
-/// Write the wrapper directly to the reply. Hash the same borrowed slices that
+/// Write the wrapper from parts. Hash the same borrowed slices that
 /// go on the wire, including the prelude checksum in the final message checksum.
 fn message(
     mac: &[u8; 32],
     date_header: &[u8],
     payload: &[u8],
-    chain_len: usize,
-) -> Result<Reply, Fail> {
+    put: impl FnOnce(&[&[u8]]) -> Result<(), Full>,
+) -> Result<(), Fail> {
     let headers_len = MAC_HEADER.len() + mac.len() + date_header.len();
     // Two lengths and two CRCs, each a big-endian u32.
     let len = payload.len().checked_add(16 + headers_len).ok_or(Full)?;
@@ -184,10 +215,5 @@ fn message(
     }
     let message_crc = crc.finalize().to_be_bytes();
     parts[6] = &message_crc;
-    let capacity = record_size(len)
-        .and_then(|size| size.checked_add(record_size(chain_len)?))
-        .ok_or(Full)?;
-    let mut reply = Reply::with_capacity(capacity);
-    reply.put_parts(auth::tag::FR_OUT, &parts)?;
-    Ok(reply)
+    Ok(put(&parts)?)
 }

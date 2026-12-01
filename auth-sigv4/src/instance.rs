@@ -14,13 +14,14 @@
 
 use std::fmt;
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::need::need as needs;
-use busbar_plugin_abi::need::{ChainBytes, SecretHandle};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, tag, Full, Out, Records, Reply, Writer};
-use busbar_plugin_abi::{auth, Auth};
+use busbar_plugin_sdk::host::HostExt;
+use busbar_plugin_sdk::typed::auth::{
+    Answer, Auth, Deny, DescribeAuth, Facts, FrameIn, Framed, Input, Methods, Now, Outbound,
+    OutboundIn, Request, Style, Verdict,
+};
+use busbar_plugin_sdk::typed::{
+    refused, Ctx, Describe, Endpoints, Fail, Full, Plugin, SecretHandle, Settled,
+};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -205,55 +206,67 @@ fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
 }
 
-/// The head `outbound` was called with, read in request order: `O_METHOD`, `O_URL`, `PAIR*`,
-/// `O_BODY_SHA256?`, `O_CALLER_CRED*`; every other record (the facts, a scope, a grant) is not this
-/// style's.
-fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head<'a>, Fail> {
-    let mut method = "";
-    let mut url = "";
+/// The outbound request as `parse_head` reads it: the typed `OutboundIn` in the plugin, a parsed record
+/// list in the unit tests.
+pub(crate) trait Lent<'a> {
+    fn method(&self) -> &'a str;
+    fn url(&self) -> &'a str;
+    /// The request lines core built, in request order.
+    fn lines(&self) -> impl Iterator<Item = (&'a str, &'a [u8])>;
+    fn body_sha256(&self) -> Option<&'a [u8]>;
+    /// The caller's credential lines core lent: the header it came in and its raw value.
+    fn callers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])>;
+}
+
+impl<'a> Lent<'a> for OutboundIn<'a> {
+    fn method(&self) -> &'a str {
+        OutboundIn::method(self)
+    }
+    fn url(&self) -> &'a str {
+        OutboundIn::url(self)
+    }
+    fn lines(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        self.headers().map(|line| (line.name, line.value))
+    }
+    fn body_sha256(&self) -> Option<&'a [u8]> {
+        OutboundIn::body_sha256(self)
+    }
+    fn callers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        self.caller_credentials()
+            .map(|line| (line.name, line.value))
+    }
+}
+
+/// The head `outbound` was called with: the method, the URL, the request lines, the body hash and the
+/// caller's credential; every other fact (a scope, a grant) is not this style's.
+fn parse_head<'a>(req: &impl Lent<'a>, own: Option<&[u8]>) -> Result<Head<'a>, Fail> {
+    let (method, url) = (req.method(), req.url());
     let mut signed = SmallVec::new();
     let mut replaces_token = false;
-    let mut body_sha256 = None;
-    let mut caller = None;
-    let mut records = Records::new(bytes);
-    while let Some(next) = records.next_rec() {
-        let rec = next.map_err(Fail::from)?;
-        match rec.tag {
-            auth::tag::O_METHOD => method = rec.text().map_err(Fail::from)?,
-            auth::tag::O_URL => url = rec.text().map_err(Fail::from)?,
-            tag::PAIR => {
-                let (name, value) = rec.pair().map_err(Fail::from)?;
-                if name.eq_ignore_ascii_case(inbound::X_AMZ_DATE)
-                    || name.eq_ignore_ascii_case(inbound::X_AMZ_CONTENT_SHA256)
-                {
-                    continue;
-                }
-                let not_utf8 = if name.eq_ignore_ascii_case("content-type") {
-                    CONTENT_TYPE_NOT_UTF8
-                } else if is_amz(name) {
-                    AMZ_NOT_UTF8
-                } else {
-                    continue;
-                };
-                match std::str::from_utf8(value) {
-                    Ok(value) => signed.push((name, value)),
-                    Err(_)
-                        if name.eq_ignore_ascii_case(inbound::X_AMZ_SECURITY_TOKEN)
-                            && (replaces_token || has_replacement_token(records, caller, own)) =>
-                    {
-                        replaces_token = true;
-                    }
-                    Err(_) => return Err(invalid(not_utf8)),
-                }
+    let body_sha256 = req.body_sha256().and_then(|b| <[u8; 32]>::try_from(b).ok());
+    let caller = req.callers().last().map(|(h, v)| caller_token(h, v));
+    for (name, value) in req.lines() {
+        if name.eq_ignore_ascii_case(inbound::X_AMZ_DATE)
+            || name.eq_ignore_ascii_case(inbound::X_AMZ_CONTENT_SHA256)
+        {
+            continue;
+        }
+        let not_utf8 = if name.eq_ignore_ascii_case("content-type") {
+            CONTENT_TYPE_NOT_UTF8
+        } else if is_amz(name) {
+            AMZ_NOT_UTF8
+        } else {
+            continue;
+        };
+        match std::str::from_utf8(value) {
+            Ok(value) => signed.push((name, value)),
+            Err(_)
+                if name.eq_ignore_ascii_case(inbound::X_AMZ_SECURITY_TOKEN)
+                    && (replaces_token || has_replacement_token(caller, own)) =>
+            {
+                replaces_token = true;
             }
-            auth::tag::O_BODY_SHA256 => {
-                body_sha256 = <[u8; 32]>::try_from(rec.body).ok();
-            }
-            auth::tag::O_CALLER_CRED => {
-                let (header, value) = rec.pair().map_err(Fail::from)?;
-                caller = Some(caller_token(header, value));
-            }
-            _ => {}
+            Err(_) => return Err(invalid(not_utf8)),
         }
     }
     if method.is_empty() {
@@ -290,22 +303,9 @@ fn caller_token<'a>(header: &str, value: &'a [u8]) -> &'a [u8] {
     value
 }
 
-/// Look ahead only for an unreadable security token. The last caller credential in the head, or
-/// the own credential if none was lent, must provide a usable replacement.
-fn has_replacement_token<'a>(
-    records: Records<'a>,
-    mut caller: Option<&'a [u8]>,
-    own: Option<&[u8]>,
-) -> bool {
-    for rec in records
-        .flatten()
-        .filter(|rec| rec.tag == auth::tag::O_CALLER_CRED)
-    {
-        let Ok((header, value)) = rec.pair() else {
-            return false;
-        };
-        caller = Some(caller_token(header, value));
-    }
+/// Whether the credential an unreadable security token is replaced by (the last caller credential in the head, or
+/// the own credential if none was lent) carries a usable one.
+fn has_replacement_token(caller: Option<&[u8]>, own: Option<&[u8]>) -> bool {
     caller
         .or(own)
         .and_then(|raw| std::str::from_utf8(raw).ok())
@@ -353,6 +353,13 @@ fn credential(raw: &[u8], who: Who) -> Result<CredentialView<'_>, Fail> {
         .map_err(|findings| who.refusal(cold::refusal(prefix, sep, findings)))
 }
 
+/// What a signed head puts, in order: the fields to set, a held stream's first chain state, then the cache fact.
+pub(crate) enum Put<'a> {
+    Header(&'a str, &'a [u8]),
+    ChainSeed(&'a [u8]),
+    CacheS(u64),
+}
+
 /// Sign the head and, for a held stream, seed its first frame.
 fn answer(
     env: &impl Env,
@@ -361,7 +368,8 @@ fn answer(
     head: &Head<'_>,
     raw: &[u8],
     who: Who,
-) -> Result<Reply, Fail> {
+    mut put: impl FnMut(Put<'_>) -> Result<(), Full>,
+) -> Result<(), Fail> {
     let credential = credential(raw, who)?;
     let hash;
     let payload_hash = if binding.eventstream {
@@ -379,7 +387,6 @@ fn answer(
         payload_hash,
         timestamp_epoch: now,
     };
-    let mut reply = Reply::new();
     signing::with_fields(
         env,
         &binding.params,
@@ -387,16 +394,12 @@ fn answer(
         &facts,
         |fields, signature, region| {
             for (name, value) in fields {
-                reply.put_pair(auth::tag::SET_HEADER, name, value)?;
+                put(Put::Header(name, value))?;
             }
             if binding.eventstream {
-                eventstream::put_chain(
-                    &mut reply,
-                    auth::tag::CHAIN_SEED,
-                    signature,
-                    &binding.params,
-                    region,
-                )?;
+                put(Put::ChainSeed(
+                    eventstream::chain_state(signature, &binding.params, region)?.as_bytes(),
+                ))?;
             }
             Ok::<(), Fail>(())
         },
@@ -409,22 +412,8 @@ fn answer(
         SignError::Crypto(e) => Fail::from(e),
     })??;
     // A per-request credential is never cached (`STYLE_PER_REQUEST`): core ignores the fact.
-    reply.put_fact(auth::F_CACHE_S, 0)?;
-    Ok(reply)
-}
-
-/// Borrowed STYLE_PER_REQUEST prefix and style word for the terminal description record.
-fn style_parts(style: &'static str) -> [&'static [u8]; 2] {
-    const REQUEST: [u8; 8] = auth::STYLE_PER_REQUEST.to_le_bytes();
-    const FRAMED: [u8; 8] = (auth::STYLE_PER_REQUEST | auth::STYLE_FRAME).to_le_bytes();
-    [
-        if style == settings_style::EVENTSTREAM {
-            &FRAMED
-        } else {
-            &REQUEST
-        },
-        style.as_bytes(),
-    ]
+    put(Put::CacheS(0))?;
+    Ok(())
 }
 
 /// The id prefix of a credential this plugin's `D_ISSUED_KIND` issues (the AWS long-term key shape).
@@ -439,105 +428,95 @@ pub(crate) const ISSUED_SECRET_LEN: u32 = 40;
 pub(crate) const ISSUED_SECRET_ALPHABET: &str =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// The head of one D_CARRIER item: a request header that carries the credential itself (no proof flag).
-fn header_carrier() -> auth::CarrierRec {
-    auth::CarrierRec {
-        place: auth::CF_HEADER,
-        flags: 0,
-    }
-}
+impl Plugin for SigV4 {
+    const SCHEMA: &'static str = crate::CONFIG_SCHEMA;
 
-/// The existing fixed prefix, followed directly by its three nested TEXT records.
-fn issued_prefix() -> auth::IssuedShapeRec {
-    auth::IssuedShapeRec {
-        id_len: ISSUED_ID_LEN,
-        secret_len: ISSUED_SECRET_LEN,
-    }
-}
-
-fn issued_texts(w: &mut busbar_plugin_abi::records::Nested<'_>) -> Result<(), Full> {
-    for text in [ISSUED_ID_PREFIX, ISSUED_ID_ALPHABET, ISSUED_SECRET_ALPHABET] {
-        w.put_text(tag::TEXT, text)?;
-    }
-    Ok(())
-}
-
-impl Open for SigV4 {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        config.with(|bytes| read(h, bytes, true))
+    fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        read(cx.services(), settings, true)
     }
 
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    fn settled(&self, out: &mut Settled<'_, '_>) -> Result<(), Full> {
         match &self.canonical {
-            Some(bag) => settled::config(w, bag.as_bytes()),
+            Some(bag) => out.config(bag.as_bytes()),
             None => Ok(()),
         }
     }
 
     /// Judge the config only. This plugin names no endpoint: it never opens or fetches anything.
-    fn check(h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        read(h, config, false).map(|_| ())
+    fn check(cx: Ctx<'static>, settings: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        read(cx.services(), settings, false).map(|_| ())
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(auth::M_VERIFY | auth::M_OUTBOUND | auth::M_FRAME)
-            .facts(auth::FB_NEEDS_BODY | auth::FB_NEEDS_BODY_HASH | auth::FB_PASSTHROUGH)
-            .schema(crate::CONFIG_SCHEMA)
-            .secret_path("/credential");
-        // The credential lines `verify` reads (D_CARRIER): core strips them upstream whatever the verdict.
-        d.item_pod_nested(auth::tag::D_CARRIER, &header_carrier(), |carrier| {
-            carrier.put_text(auth::tag::DC_FIELD, inbound::AUTHORIZATION)?;
-            carrier.put_text(auth::tag::DC_SCHEME, crate::sigv4::SIGV4_ALGORITHM)
-        });
-        d.item_pod_nested(auth::tag::D_CARRIER, &header_carrier(), |carrier| {
-            carrier.put_text(auth::tag::DC_FIELD, inbound::X_AMZ_SECURITY_TOKEN)
-        });
-        // The credential core issues for this plugin, and its shape.
-        d.item_text(auth::tag::D_ISSUED_KIND, inbound::CREDENTIAL_KIND);
-        d.item_pod_nested(auth::tag::D_ISSUED_SHAPE, &issued_prefix(), issued_texts);
+        // The credential lines `verify` reads: core strips them upstream whatever the verdict.
+        d.secret_path("/credential")
+            .carrier(
+                inbound::AUTHORIZATION,
+                Some(crate::sigv4::SIGV4_ALGORITHM),
+                false,
+            )
+            .carrier(inbound::X_AMZ_SECURITY_TOKEN, None, false)
+            // The credential core issues for this plugin, and its shape.
+            .issued(
+                inbound::CREDENTIAL_KIND,
+                ISSUED_ID_LEN,
+                ISSUED_SECRET_LEN,
+                [ISSUED_ID_PREFIX, ISSUED_ID_ALPHABET, ISSUED_SECRET_ALPHABET],
+            );
         for style in [settings_style::SIGV4, settings_style::EVENTSTREAM] {
-            d.item_text(auth::tag::D_OUTBOUND_STYLE, style);
-            d.item_parts(auth::tag::D_STYLE_FLAGS, &style_parts(style));
+            let framed = style == settings_style::EVENTSTREAM;
+            let flags = if framed {
+                Style::PER_REQUEST.and(Style::FRAME)
+            } else {
+                Style::PER_REQUEST
+            };
+            d.outbound_style(style).style_flags(style, flags);
         }
     }
 }
 
 impl Auth for SigV4 {
+    const METHODS: Methods = Methods::VERIFY.and(Methods::OUTBOUND).and(Methods::FRAME);
+    const FACTS: Facts = Facts::NEEDS_BODY
+        .and(Facts::NEEDS_BODY_HASH)
+        .and(Facts::PASSTHROUGH);
+
     /// The inbound SigV4 check (`inbound::judge`), in its order. Once the request is well formed
     /// the plugin asks core for the credential it issued under the AccessKeyId (`ISSUED_WANTED`)
     /// and is called again with it; the verdict is never cached and carries no replay claim.
-    fn verify(&self, h: &Host, req: &auth::AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn verify<'w>(
+        &self,
+        cx: Ctx<'_>,
+        req: &Request<'_>,
+        v: Verdict<'w, Now<'_>>,
+    ) -> Result<Answer<'w>, Fail> {
         // The lines as the check reads them, borrowed: on the stack for a request of up to 32.
         let mut lines = SmallVec::new();
-        for pair in req.headers.get() {
-            lines.push((pair.name.get().as_bytes(), pair.value.get()));
+        for line in req.headers() {
+            lines.push((line.name.as_bytes(), line.value));
         }
-        let query = req.query.get();
         let request = inbound::Request {
-            method: req.method.get().as_bytes(),
-            path: req.path.get().as_bytes(),
-            query: (!query.is_empty()).then_some(query.as_bytes()),
+            method: req.method.as_bytes(),
+            path: req.path.as_bytes(),
+            query: (!req.query.is_empty()).then_some(req.query.as_bytes()),
             lines,
-            body: Some(req.body.get()),
+            body: Some(req.body),
             now: req.now_s,
-            authority: req.authority.get().as_bytes(),
+            authority: req.authority.as_bytes(),
         };
-        let issued = if req.flags & auth::REQ_ISSUED_LOOKED_UP != 0 {
-            Issued::Looked(req.issued.get())
+        let issued = if req.looked_up {
+            Issued::Looked(req.issued)
         } else {
             Issued::Asked
         };
-        match inbound::judge(h, &request, issued) {
-            Judgement::Pass => Err(Fail::refused(auth::NOT_MINE)),
-            Judgement::Reject => Err(Fail::refused(auth::BAD_CREDENTIAL)),
-            Judgement::Wanted(id) => {
-                out.put_text(auth::tag::ISSUED_WANTED, id)?;
-                Ok(())
-            }
+        match inbound::judge(cx.services(), &request, issued) {
+            Judgement::Pass => Err(Deny::NotMine.into()),
+            Judgement::Reject => Err(Deny::BadCredential.into()),
+            Judgement::Wanted(id) => v.lookup(id),
             Judgement::Identity(subject) => {
-                out.put_text(tag::ID_SUBJECT, subject)?;
-                out.put_fact(auth::F_CACHE_S, 0)?;
-                Ok(())
+                let mut id = v.allow(subject)?;
+                id.cache_s(0)?;
+                Ok(id.done())
             }
         }
     }
@@ -545,16 +524,19 @@ impl Auth for SigV4 {
     /// THE ONE PER-REQUEST CALL, both credential modes: a caller's credential lent with the call
     /// signs the request at once; otherwise the own credential is read through custody and signs
     /// it. A credential that cannot sign refuses the call, never sends the request unsigned.
-    async fn outbound(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+    async fn outbound(
+        &self,
+        cx: Ctx<'static>,
+        req: Input<OutboundIn<'_>>,
+        out: &mut Outbound<'_>,
+    ) -> Result<(), Fail> {
         let Some(binding) = &self.binding else {
             return Err(Fail::refused_because(refused::R_CONFIG, NOT_A_BINDING));
         };
-        // The head is lent only inside `with`, and the own credential is read across an await: so
+        // The head is lent only inside `read`, and the own credential is read across an await: so
         // the first look only asks whether a caller's credential was lent, and the head is parsed
         // once, by the call that signs it.
-        let lent = req.with(|bytes| {
-            Records::new(bytes).any(|rec| rec.is_ok_and(|r| r.tag == auth::tag::O_CALLER_CRED))
-        });
+        let lent = req.read(|r| r.caller_credentials().next().is_some());
         if binding.eventstream && lent {
             return Err(invalid(
                 "sigv4-eventstream requires the binding's own credential",
@@ -562,7 +544,7 @@ impl Auth for SigV4 {
         }
         let own = match binding.secret {
             _ if lent => None,
-            Some(handle) => Some(needs::secret(handle).await.map_err(Fail::from)?),
+            Some(handle) => Some(cx.need(handle).await?),
             None => {
                 return Err(Fail::refused_because(
                     refused::R_CONFIG,
@@ -570,11 +552,21 @@ impl Auth for SigV4 {
                 ))
             }
         };
-        req.with(|bytes| {
-            let head = parse_head(bytes, own.as_deref())?;
+        let h = cx.services();
+        let mut put = |put: Put<'_>| match put {
+            Put::Header(name, value) => out.header(name, value),
+            Put::ChainSeed(seed) => out.chain_seed(seed),
+            Put::CacheS(seconds) => out.cache_s(seconds),
+        };
+        req.read(|r| {
+            let head = parse_head(&r, own.as_deref())?;
             match (head.caller, &own) {
-                (Some(caller), _) => answer(h, h.now_s(), binding, &head, caller, Who::Caller),
-                (None, Some(secret)) => answer(h, h.now_s(), binding, &head, secret, Who::Own),
+                (Some(caller), _) => {
+                    answer(h, h.now_s(), binding, &head, caller, Who::Caller, &mut put)
+                }
+                (None, Some(secret)) => {
+                    answer(h, h.now_s(), binding, &head, secret, Who::Own, &mut put)
+                }
                 (None, None) => Err(Fail::refused_because(
                     refused::R_CONFIG,
                     signing::NO_OWN_CREDENTIAL,
@@ -583,7 +575,12 @@ impl Auth for SigV4 {
         })
     }
 
-    async fn frame(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+    async fn frame(
+        &self,
+        cx: Ctx<'static>,
+        req: Input<FrameIn<'_>>,
+        out: &mut Framed<'_>,
+    ) -> Result<(), Fail> {
         let binding = self
             .binding
             .as_ref()
@@ -592,9 +589,16 @@ impl Auth for SigV4 {
         let handle = binding
             .secret
             .ok_or_else(|| Fail::refused_because(refused::R_CONFIG, signing::NO_OWN_CREDENTIAL))?;
-        let secret = needs::secret(handle).await?;
+        let secret = cx.need(handle).await?;
         let credential = credential(&secret, Who::Own)?;
-        req.with(|bytes| eventstream::frame(h, &binding.params, credential, bytes))
+        let mut put = |put: eventstream::Put<'_>| match put {
+            eventstream::Put::Out(parts) => out.out(parts),
+            eventstream::Put::Next(state) => out.chain_next(state),
+        };
+        req.read(|r| {
+            let frame = eventstream::Frame::parse(r.records())?;
+            eventstream::frame(cx.services(), &binding.params, credential, frame, &mut put)
+        })
     }
 }
 

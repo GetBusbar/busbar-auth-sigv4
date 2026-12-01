@@ -8,6 +8,8 @@ use std::fmt::Write as _;
 
 use smallvec::SmallVec;
 
+use busbar_plugin_sdk::date;
+
 use crate::text::{Page, Stamp};
 
 /// The seconds in a day: the one constant the date arithmetic and the day-key schedule share.
@@ -246,22 +248,14 @@ pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
 }
 
 /// Convert seconds since the epoch (1970-01-01 UTC) to (amzdate `YYYYMMDDTHHMMSSZ`, datestamp
-/// `YYYYMMDD`). Pure UTC, no external date crate (a public-domain civil-from-days algorithm).
+/// `YYYYMMDD`). Pure UTC: the civil date is the SDK's (`busbar_plugin_sdk::date::civil_from_days`) over
+/// the whole days, which are computed here in `u64` so every input formats as before.
 pub(crate) fn amz_stamps(epoch_secs: u64) -> (Stamp, Stamp) {
     let days = (epoch_secs / SECS_PER_DAY) as i64;
     let sod = epoch_secs % SECS_PER_DAY;
     let (h, mi, s) = (sod / SECS_PER_HOUR, (sod % SECS_PER_HOUR) / 60, sod % 60);
 
-    let z = days + 719_468;
-    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
+    let (year, month, day) = date::civil_from_days(days);
 
     let mut amzdate = Stamp::new();
     let mut datestamp = Stamp::new();

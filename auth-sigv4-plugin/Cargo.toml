@@ -28,12 +28,12 @@ dropped-in = []
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-auth-sigv4 = { path = "../auth-sigv4" }
 # `export!` is busbar-ffi's, re-exported by the SDK: the cdylib's only busbar edge besides the logic crate.
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The one busbar dev-dependency (rule 1b): the safe test host, MemIo, FakeNeeds and the auth suites.
-busbar-plugin-test = { workspace = true }
-# The independent fixture signer the suite cases are signed with.
+# The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
+busbar-auth-sigv4 = { path = "../auth-sigv4", features = ["golden"] }
+# The admission tests: hex and the sha256 of the downloaded harness (admission_host.rs).
 hex = { workspace = true }
 sha2 = { workspace = true }
 # Ephemeral release-fixture keys; never linked into the plugin image.

@@ -63,34 +63,57 @@ fn revision() -> &'static str {
 
 fn target_arch() -> &'static str {
     match env!("BUSBAR_TEST_TARGET") {
-        "x86_64-unknown-linux-gnu" => "x86_64",
-        "aarch64-unknown-linux-gnu" => "aarch64",
-        target => panic!("no published Linux harness contract for {target}"),
+        "x86_64-unknown-linux-gnu" | "x86_64-apple-darwin" => "x86_64",
+        "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin" => "aarch64",
+        target => panic!("no published harness contract for {target}"),
+    }
+}
+
+/// The CPU architecture of the host's native 64-bit executable image: ELF64 on Linux, Mach-O 64
+/// on macOS.
+fn image_arch(header: &[u8; 64]) -> &'static str {
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            &header[..4],
+            b"\xcf\xfa\xed\xfe",
+            "the macOS harness is a little-endian Mach-O 64 image"
+        );
+        assert_eq!(
+            u32::from_le_bytes([header[12], header[13], header[14], header[15]]),
+            2,
+            "the harness is an executable Mach-O image"
+        );
+        match u32::from_le_bytes([header[4], header[5], header[6], header[7]]) {
+            0x0100_0007 => "x86_64",
+            0x0100_000c => "aarch64",
+            cpu => panic!("unsupported harness Mach-O cpu type {cpu:#x}"),
+        }
+    } else {
+        assert_eq!(
+            &header[..7],
+            b"\x7fELF\x02\x01\x01",
+            "the published Linux harness is little-endian ELF64"
+        );
+        assert!(
+            matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3),
+            "the harness is an executable ELF image"
+        );
+        match u16::from_le_bytes([header[18], header[19]]) {
+            62 => "x86_64",
+            183 => "aarch64",
+            machine => panic!("unsupported harness ELF machine {machine}"),
+        }
     }
 }
 
 fn verify_target(path: &Path) {
     let mut header = [0_u8; 64];
     std::fs::File::open(path)
-        .expect("read the harness ELF header")
+        .expect("read the harness image header")
         .read_exact(&mut header)
-        .expect("the harness has a complete ELF64 header");
+        .expect("the harness has a complete 64-bit image header");
     assert_eq!(
-        &header[..7],
-        b"\x7fELF\x02\x01\x01",
-        "the published Linux harness is little-endian ELF64"
-    );
-    assert!(
-        matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3),
-        "the harness is an executable ELF image"
-    );
-    let actual = match u16::from_le_bytes([header[18], header[19]]) {
-        62 => "x86_64",
-        183 => "aarch64",
-        machine => panic!("unsupported harness ELF machine {machine}"),
-    };
-    assert_eq!(
-        actual,
+        image_arch(&header),
         target_arch(),
         "the harness bytes must match the plugin's compiled target"
     );
@@ -104,7 +127,7 @@ pub fn executable(work: &Path) -> PathBuf {
             "BUSBAR_TEST_HARNESS_BIN must name the existing absolute harness binary"
         );
         // Shared plugin CI verifies SHA256SUMS before exporting this path. Keep the SDK pin
-        // and actual ELF target checks here too, including for explicitly supplied local hosts.
+        // and actual image target checks here too, including for explicitly supplied local hosts.
         if std::env::var_os("CI_API_V4_URL").is_some() {
             revision();
         }

@@ -212,6 +212,18 @@ fn the_wire_is_the_recorded_golden() {
     ];
     let mut wire = inbound();
     wire += &golden::auth(plugin, fixed, &calls, secret(OWN));
+    // Login (each step) and refresh are not served: each is refused as unsupported.
+    wire += &golden::auth(
+        plugin,
+        fixed,
+        &[
+            AuthCall::Login(aw::LOGIN_CREDENTIAL, Vec::new()),
+            AuthCall::Login(aw::LOGIN_BEGIN, Vec::new()),
+            AuthCall::Login(aw::LOGIN_COMPLETE, Vec::new()),
+            AuthCall::Refresh,
+        ],
+        secret(OWN),
+    );
     wire += &golden::auth(plugin, fixed, &calls[..1], secret(OWN_TOKEN));
     wire += &golden::auth(plugin, fixed, &calls[..1], secret("nocolon"));
     wire += &golden::auth(plugin, fixed, &calls[..1], secret("\u{ff}"));

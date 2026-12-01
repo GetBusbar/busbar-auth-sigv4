@@ -5,9 +5,9 @@
 //!
 //! A binding's config is `{style, credential: {"$secret": n}, settings}`. The instance keeps the
 //! style's params and the credential's HANDLE, never the credential: the own credential is read
-//! through custody on every call (a rotation applies at once), so the instance holds no secret of
-//! its own; its one cache is the own credential's day key ([`crate::signing::DayKeys`]). A config
-//! with no `style` is an inbound verifier (`verify` only).
+//! through custody on every call (a rotation applies at once), so the instance holds no secret.
+//! Its one cache is the own credential's day key, matched by the secret's SHA-256 fingerprint
+//! ([`crate::signing::DayKeys`]). A config with no `style` is an inbound verifier (`verify` only).
 //!
 //! `open` is the migration (round 31): [`read`] judges the config on every load path, drops the
 //! 1.5.5 settings keys the style does not hold ([`crate::migrate`]) and `settled` hands the canonical

@@ -57,6 +57,9 @@ impl Drop for Key32 {
 pub(crate) trait Env {
     /// SHA-256 of `data` (public data: a request or payload hash, never key material).
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr>;
+    /// SHA-256 of secret `data` (a secret's fingerprint), written in place into `out` as an HMAC
+    /// is: never returned by value, so no moved copy is left behind. On Err `out` is zeroed.
+    fn sha256_into(&self, data: &[u8], out: &mut Key32) -> Result<(), CryptoErr>;
     /// HMAC-SHA-256 of `data` under `key`, written in place into `out`. On Err `out` is zeroed.
     fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr>;
     /// One log line at `level` (`host::level`).
@@ -68,6 +71,14 @@ impl<H: HostExt> Env for H {
         let mut d = Digest::empty();
         HostExt::digest_into(self, Hash::Sha256, data, &mut d)?;
         <[u8; 32]>::try_from(d.as_slice()).map_err(|_| CryptoErr::Rng)
+    }
+
+    fn sha256_into(&self, data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
+        out.0.fill(0);
+        // The host writes the digest into `d`, which is wiped on drop on every path, `?` included.
+        let mut d = Digest::empty();
+        HostExt::digest_into(self, Hash::Sha256, data, &mut d)?;
+        out.fill_from(d.as_slice())
     }
 
     fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
@@ -111,6 +122,10 @@ pub(crate) mod reference {
             let mut out = [0_u8; 32];
             out.copy_from_slice(d.as_ref());
             Ok(out)
+        }
+
+        fn sha256_into(&self, data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
+            out.fill_from(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
         }
 
         fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {

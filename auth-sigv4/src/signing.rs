@@ -6,16 +6,17 @@
 //! never appended, and the `Authorization` value and field order are fixed.
 //!
 //! The credential is read through custody on every call (a rotation applies at once). The operator's
-//! own credential's day key is held between calls in [`DayKeys`] (one slot, wiped on rollover,
-//! rotation and drop); a lent credential's is derived for its one request and wiped. The same code
-//! signs with the operator's own credential and with the credential a caller lent for the call.
+//! own credential's day key is held between calls in [`DayKeys`] (one slot, matched by the secret's
+//! SHA-256 fingerprint, never the secret; wiped on rollover, rotation and drop); a lent
+//! credential's is derived for its one request and wiped. The same code signs with the
+//! operator's own credential and with the credential a caller lent for the call.
 //!
 //! The request it signs: the method, the query and the content type are the walked request's own,
 //! as the head lends them; the canonical URI is `sigv4::push_canonical_uri`'s for the configured
 //! service (the wire path encoded once more, or for an S3 signing name encoded once).
 
 use std::fmt::{self, Write as _};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use busbar_plugin_sdk::host::{ct_eq, level, CryptoErr};
 use busbar_plugin_sdk::secure::SecureVec;
@@ -308,17 +309,24 @@ impl<'a> CredentialView<'a> {
 }
 
 /// The day key of the binding's own credential, held between calls so a same-day request derives
-/// nothing (the AWS SDKs' own practice). One slot, in memory only: the key and the secret it was
-/// derived from live in wiping buffers, are matched by the secret's bytes (constant time) and by
-/// date, region and service, and are replaced and wiped when any of them differs (a rollover, a
-/// rotated secret) and when the instance drops. It is never logged, printed or serialized.
+/// nothing (the AWS SDKs' own practice). One slot, in memory only, refilled in place under its lock.
+/// It holds the day key and what the key was derived for: the secret's SHA-256 fingerprint (never
+/// the secret: the plugin holds no long-term secret between calls), the date, the region and the
+/// service. A request matches it by the fingerprint (constant time) and by date, region and service;
+/// any difference (a rollover, a rotated secret, another region or service) overwrites it, so a
+/// held key signs for at most one UTC day. Every byte of it is wiped when overwritten and when the
+/// instance drops. It is never logged, printed or serialized, and a lent credential never touches it.
 pub(crate) struct DayKeys {
-    held: Mutex<Option<Held>>,
+    held: Mutex<Held>,
 }
 
-/// The one held day key, and what it was derived from.
+/// The one held day key, and what it was derived for. Only ever refilled in place
+/// ([`Held::refill`]): no key is built elsewhere and moved in, so no moved copy is left unwiped.
 struct Held {
-    secret: SecureVec,
+    /// Whether `key` is a derived key: false while empty and while a refill is under way.
+    filled: bool,
+    /// SHA-256 of the secret the key was derived from (wiped on drop).
+    fingerprint: Key32,
     date: Stamp,
     region: Page,
     service: Page,
@@ -327,24 +335,62 @@ struct Held {
 
 impl Held {
     /// Whether this key is the one for exactly these inputs.
-    fn is_for(&self, secret: &str, date: &str, region: &str, service: &str) -> bool {
-        self.date.as_str() == date
+    fn is_for(&self, fingerprint: &Key32, date: &str, region: &str, service: &str) -> bool {
+        self.filled
+            && self.date.as_str() == date
             && self.region.as_str() == region
             && self.service.as_str() == service
-            && ct_eq(self.secret.as_slice(), secret.as_bytes())
+            && ct_eq(self.fingerprint.as_bytes(), fingerprint.as_bytes())
+    }
+
+    /// Overwrite the slot in place with `key` for these inputs; the old bytes are wiped as they
+    /// are overwritten (a cut text tail is wiped, a key is overwritten whole). A panic part way
+    /// (an allocation failure in a text that outgrew its inline room) leaves `filled` false.
+    fn refill(
+        &mut self,
+        fingerprint: &Key32,
+        date: &str,
+        region: &str,
+        service: &str,
+        key: &Key32,
+    ) {
+        self.filled = false;
+        self.fingerprint.copy_from(fingerprint);
+        self.date.truncate(0);
+        self.date.push_str(date);
+        self.region.truncate(0);
+        self.region.push_str(region);
+        self.service.truncate(0);
+        self.service.push_str(service);
+        self.key.copy_from(key);
+        self.filled = true;
     }
 }
 
 impl DayKeys {
     /// An empty slot.
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            held: Mutex::new(None),
+            held: Mutex::new(Held {
+                filled: false,
+                fingerprint: Key32::empty(),
+                date: Stamp::new(),
+                region: Page::new(),
+                service: Page::new(),
+                key: Key32::empty(),
+            }),
         }
     }
 
+    /// The slot, locked. A poisoned lock is taken as is: a refill sets `filled` last, so a slot a
+    /// panic interrupted is simply empty, and is wiped by the next refill or the drop.
+    fn slot(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The day key for these inputs, written to `out`: the held one on a match, else derived
-    /// (and, with `keys`, held in place of the old one). With no `keys` it is always derived.
+    /// (and, with `keys`, held in place of the old one). With no `keys` it is always derived. The
+    /// lock is never held across a host call.
     ///
     /// # Errors
     ///
@@ -361,32 +407,17 @@ impl DayKeys {
         let Some(keys) = keys else {
             return recipe::derive_day_key(env, secret, date, region, service, out);
         };
-        if let Ok(held) = keys.held.lock() {
-            if let Some(held) = held
-                .as_ref()
-                .filter(|h| h.is_for(secret, date, region, service))
-            {
+        let mut fingerprint = Key32::empty();
+        env.sha256_into(secret.as_bytes(), &mut fingerprint)?;
+        {
+            let held = keys.slot();
+            if held.is_for(&fingerprint, date, region, service) {
                 out.copy_from(&held.key);
                 return Ok(());
             }
         }
         recipe::derive_day_key(env, secret, date, region, service, out)?;
-        // A poisoned slot only means no key is held; the derived one is still good.
-        if let Ok(mut held) = keys.held.lock() {
-            let mut next = Held {
-                secret: SecureVec::new(),
-                date: Stamp::new(),
-                region: Page::new(),
-                service: Page::new(),
-                key: Key32::empty(),
-            };
-            next.secret.extend_from_slice(secret.as_bytes());
-            next.date.push_str(date);
-            next.region.push_str(region);
-            next.service.push_str(service);
-            next.key.copy_from(out);
-            *held = Some(next);
-        }
+        keys.slot().refill(&fingerprint, date, region, service, out);
         Ok(())
     }
 }

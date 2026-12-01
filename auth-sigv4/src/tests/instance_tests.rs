@@ -919,3 +919,71 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
         }
     }
 }
+
+use crate::crypto::Env as _;
+
+/// The reference crypto, counting its HMAC calls: the day key is four of them, the signature one.
+#[derive(Default)]
+struct CountingEnv {
+    hmacs: std::cell::Cell<usize>,
+}
+
+impl crate::crypto::Env for CountingEnv {
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], busbar_plugin_sdk::host::CryptoErr> {
+        Reference.sha256(data)
+    }
+
+    fn hmac_sha256(
+        &self,
+        key: &[u8],
+        data: &[u8],
+        out: &mut crate::crypto::Key32,
+    ) -> Result<(), busbar_plugin_sdk::host::CryptoErr> {
+        self.hmacs.set(self.hmacs.get() + 1);
+        Reference.hmac_sha256(key, data, out)
+    }
+
+    fn note(&self, level: u32, msg: &str) {
+        Reference.note(level, msg);
+    }
+}
+
+/// One own-credential signature of `url` at `at` under `secret`: its reply bytes and the HMAC
+/// calls it made.
+fn own_signature(
+    binding: &Binding,
+    env: &CountingEnv,
+    url: &str,
+    at: u64,
+    secret: &str,
+) -> (Vec<u8>, usize) {
+    let mut r = request();
+    r.url = url;
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded, None).expect("parses");
+    let before = env.hmacs.get();
+    let reply = answer(
+        env,
+        at,
+        binding,
+        &head,
+        format!("AKIDEXAMPLE:{secret}").as_bytes(),
+        Who::Own,
+    )
+    .expect("signs");
+    (reply.as_bytes().to_vec(), env.hmacs.get() - before)
+}
+
+/// GUARD: the own credential's day key is derived once per (secret, date, region, service), not
+/// once per request. A request is the day key's four HMACs plus the signature's one; a same-day
+/// repeat makes the one.
+#[test]
+fn the_own_day_key_is_derived_once_per_day() {
+    const URL: &str = "https://svc.us-east-1.amazonaws.com/p/q";
+    let binding = binding();
+    let env = CountingEnv::default();
+    let (_, first) = own_signature(&binding, &env, URL, NOW, SECRET);
+    let (_, second) = own_signature(&binding, &env, URL, NOW + 1, SECRET);
+    eprintln!("day-key guard: hmac calls per request, first={first} same-day repeat={second}");
+    assert_eq!(second + 4, first, "a same-day repeat reuses the day key");
+}

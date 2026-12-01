@@ -2742,3 +2742,14 @@ fn the_civil_date_arithmetic_is_the_sdks() {
         );
     }
 }
+
+/// Core knows kinds (PM ruling A3 (1)): SigV4's `x-amz-date` reader is this plugin's, not the SDK's, so the
+/// SDK can drop its AWS helpers. The verifier reads the stamp with [`parse_amz_date`] defined in `inbound.rs`.
+#[test]
+fn the_x_amz_date_reader_is_the_plugins_own() {
+    let source = include_str!("../inbound.rs");
+    assert!(
+        !source.contains("date::parse_amz_date") && source.contains("fn parse_amz_date("),
+        "inbound.rs must define its own parse_amz_date, not import the SDK's"
+    );
+}

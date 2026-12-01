@@ -268,10 +268,17 @@ fn frame_of(
     });
     let frame = eventstream::Frame::parse(records)?;
     let mut reply = Reply::new();
-    eventstream::frame(env, params, credential, frame, |put| match put {
-        eventstream::Put::Out(parts) => reply.put_parts(auth::tag::FR_OUT, parts),
-        eventstream::Put::Next(state) => reply.put(auth::tag::FR_CHAIN_NEXT, state),
-    })?;
+    eventstream::frame(
+        env,
+        params,
+        credential,
+        &DayKeys::new(),
+        frame,
+        |put| match put {
+            eventstream::Put::Out(parts) => reply.put_parts(auth::tag::FR_OUT, parts),
+            eventstream::Put::Next(state) => reply.put(auth::tag::FR_CHAIN_NEXT, state),
+        },
+    )?;
     Ok(reply)
 }
 
@@ -284,6 +291,7 @@ fn binding() -> Binding {
             ..SigV4Params::default()
         },
         secret: Some(SecretHandle(1)),
+        keys: DayKeys::new(),
     }
 }
 
@@ -750,6 +758,7 @@ fn eventstream_head_three_frames_and_terminator_match_the_wire_vectors() {
                 &Reference,
                 &binding.params,
                 CredentialView::parse(&raw).expect("credential"),
+                &binding.keys,
                 req.as_bytes(),
             )
             .expect("signed frame");
@@ -787,6 +796,7 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
     let smithy_prior = hex::encode(sha256(b"last message sts"));
     let mut prior = smithy_prior.clone();
     let payload = hex::decode(&vector.frames[0].payload).expect("Smithy inner event");
+    let keys = DayKeys::new();
     for secret in [SECRET, "rotated-secret"] {
         let req = frame_request(prior.as_bytes(), &payload, 0, vector.now);
         let raw = format!("AKIDEXAMPLE:{secret}");
@@ -794,6 +804,7 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
             &Reference,
             &params,
             CredentialView::parse(&raw).expect("credential"),
+            &keys,
             req.as_bytes(),
         )
         .expect("frame signed with the credential for this call");
@@ -986,4 +997,100 @@ fn the_own_day_key_is_derived_once_per_day() {
     let (_, second) = own_signature(&binding, &env, URL, NOW + 1, SECRET);
     eprintln!("day-key guard: hmac calls per request, first={first} same-day repeat={second}");
     assert_eq!(second + 4, first, "a same-day repeat reuses the day key");
+}
+
+/// GOLDEN: a binding that keeps its day key signs byte-for-byte what a binding with no kept key
+/// signs, across a same-day repeat, a day rollover, a rotated secret, another region and another
+/// service. (Passes before and after the cache.)
+#[test]
+fn a_kept_day_key_signs_what_a_fresh_derivation_signs() {
+    const ROTATED: &str = "rotatedSECRETrotatedSECRETrotatedSECRET0";
+    const DAY: u64 = 86_400;
+    let env = CountingEnv::default();
+    let mut kept = binding();
+    kept.params.region = None;
+    let steps: [(&str, u64, &str, &str); 9] = [
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW + 5,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW + DAY,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW + DAY,
+            ROTATED,
+            "svc",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW + DAY,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.eu-west-1.amazonaws.com/p/q",
+            NOW + DAY,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.eu-west-1.amazonaws.com/p/q",
+            NOW + DAY,
+            SECRET,
+            "other",
+        ),
+        (
+            "https://svc.eu-west-1.amazonaws.com/p/q",
+            NOW,
+            SECRET,
+            "other",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW,
+            SECRET,
+            "svc",
+        ),
+    ];
+    for (at, (url, now, secret, service)) in steps.into_iter().enumerate() {
+        kept.params.service = service.into();
+        let mut fresh = binding();
+        fresh.params.region = None;
+        fresh.params.service = service.into();
+        let (want, _) = own_signature(&fresh, &env, url, now, secret);
+        let (got, _) = own_signature(&kept, &env, url, now, secret);
+        assert_eq!(got, want, "step {at}: {url} at {now} service {service}");
+    }
+}
+
+/// A lent (caller) credential's day key is never kept: a repeat derives it again.
+#[test]
+fn a_lent_credentials_day_key_is_never_kept() {
+    let mut r = request();
+    r.caller = Some(("authorization", b"Bearer CALLERID:calleR/secret"));
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded, None).expect("parses");
+    let lent = head.caller.expect("a caller credential");
+    let binding = binding();
+    let env = CountingEnv::default();
+    let mut per_request = [0; 2];
+    for calls in &mut per_request {
+        let before = env.hmacs.get();
+        answer(&env, NOW, &binding, &head, lent, Who::Caller).expect("signs");
+        *calls = env.hmacs.get() - before;
+    }
+    assert_eq!(per_request[0], per_request[1]);
 }

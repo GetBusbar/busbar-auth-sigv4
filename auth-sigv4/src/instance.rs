@@ -5,8 +5,9 @@
 //!
 //! A binding's config is `{style, credential: {"$secret": n}, settings}`. The instance keeps the
 //! style's params and the credential's HANDLE, never the credential: the own credential is read
-//! through custody on every call (a rotation applies at once), so the instance holds no secret, no
-//! derived key and no cache. A config with no `style` is an inbound verifier (`verify` only).
+//! through custody on every call (a rotation applies at once), so the instance holds no secret of
+//! its own; its one cache is the own credential's day key ([`crate::signing::DayKeys`]). A config
+//! with no `style` is an inbound verifier (`verify` only).
 //!
 //! `open` is the migration (round 31): [`read`] judges the config on every load path, drops the
 //! 1.5.5 settings keys the style does not hold ([`crate::migrate`]) and `settled` hands the canonical
@@ -28,7 +29,7 @@ use smallvec::SmallVec;
 use crate::crypto::Env;
 use crate::inbound::{self, Issued, Judgement};
 use crate::settings_style::{self, Bag, Refusal};
-use crate::signing::{self, CredentialView, SigV4Params, SignError, SignFacts};
+use crate::signing::{self, CredentialView, DayKeys, SigV4Params, SignError, SignFacts};
 use crate::sigv4::Hex64;
 use crate::{cold, migrate};
 
@@ -89,6 +90,7 @@ pub(crate) struct Binding {
     eventstream: bool,
     params: SigV4Params,
     secret: Option<SecretHandle>,
+    keys: DayKeys,
 }
 
 /// One plugin instance: what its config comes to. The binding (none for an inbound verifier) and,
@@ -147,6 +149,7 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
             eventstream,
             params,
             secret: parsed.credential.map(|c| SecretHandle(c.n)),
+            keys: DayKeys::new(),
         }),
         canonical,
     })
@@ -392,6 +395,7 @@ fn answer(
         &binding.params,
         credential,
         &facts,
+        (who == Who::Own).then_some(&binding.keys),
         |fields, signature, region| {
             for (name, value) in fields {
                 put(Put::Header(name, value))?;
@@ -597,7 +601,14 @@ impl Auth for SigV4 {
         };
         req.read(|r| {
             let frame = eventstream::Frame::parse(r.records())?;
-            eventstream::frame(cx.services(), &binding.params, credential, frame, &mut put)
+            eventstream::frame(
+                cx.services(),
+                &binding.params,
+                credential,
+                &binding.keys,
+                frame,
+                &mut put,
+            )
         })
     }
 }

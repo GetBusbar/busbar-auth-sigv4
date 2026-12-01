@@ -233,6 +233,7 @@ fn frame_of(
     env: &impl crate::crypto::Env,
     params: &SigV4Params,
     credential: CredentialView<'_>,
+    keys: &DayKeys,
     bytes: &[u8],
 ) -> Result<Reply, Fail> {
     let records = Records::new(bytes).scan(false, |broken, rec| {
@@ -268,17 +269,10 @@ fn frame_of(
     });
     let frame = eventstream::Frame::parse(records)?;
     let mut reply = Reply::new();
-    eventstream::frame(
-        env,
-        params,
-        credential,
-        &DayKeys::new(),
-        frame,
-        |put| match put {
-            eventstream::Put::Out(parts) => reply.put_parts(auth::tag::FR_OUT, parts),
-            eventstream::Put::Next(state) => reply.put(auth::tag::FR_CHAIN_NEXT, state),
-        },
-    )?;
+    eventstream::frame(env, params, credential, keys, frame, |put| match put {
+        eventstream::Put::Out(parts) => reply.put_parts(auth::tag::FR_OUT, parts),
+        eventstream::Put::Next(state) => reply.put(auth::tag::FR_CHAIN_NEXT, state),
+    })?;
     Ok(reply)
 }
 
@@ -876,9 +870,15 @@ fn malformed_frame_inputs_are_refused() {
             req
         },
     ] {
-        let error = frame_of(&Reference, &binding.params, credential, req.as_bytes())
-            .err()
-            .expect("malformed request");
+        let error = frame_of(
+            &Reference,
+            &binding.params,
+            credential,
+            &binding.keys,
+            req.as_bytes(),
+        )
+        .err()
+        .expect("malformed request");
         assert_eq!(error.code(), refused::R_INVALID);
     }
 }
@@ -916,7 +916,13 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
     ] {
         let chain = format!("{seed}{suffix}");
         let req = frame_request(chain.as_bytes(), b"x", 0, NOW);
-        let signed = frame_of(&Reference, params, credential, req.as_bytes());
+        let signed = frame_of(
+            &Reference,
+            params,
+            credential,
+            &DayKeys::new(),
+            req.as_bytes(),
+        );
         match signed {
             Ok(reply) => {
                 assert!(signs, "{suffix:?} signed");
@@ -930,8 +936,6 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
         }
     }
 }
-
-use crate::crypto::Env as _;
 
 /// The reference crypto, counting its HMAC calls: the day key is four of them, the signature one.
 #[derive(Default)]

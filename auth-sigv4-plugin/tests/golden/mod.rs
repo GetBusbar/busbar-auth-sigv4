@@ -169,6 +169,10 @@ pub enum AuthCall<'a> {
     /// An async method over its request records, as core encodes them.
     Outbound(Vec<u8>),
     Frame(Vec<u8>),
+    /// The async `login` at a step, over its request records, as core encodes them.
+    Login(u32, Vec<u8>),
+    /// The async `refresh`.
+    Refresh,
 }
 
 /// An auth image's transcript: describe; check, then open, with `settings`; then each of `calls`, answering each
@@ -225,7 +229,7 @@ pub fn auth(
     let inst = open("open", 0, &mut log, &mut answer);
     let Some(inst) = inst else { return log };
     for (n, call) in calls.iter().enumerate() {
-        let (label, slot, request) = match call {
+        let (label, slot, request, step) = match call {
             AuthCall::Verify {
                 method: verb,
                 path,
@@ -265,8 +269,10 @@ pub fn auth(
                 );
                 continue;
             }
-            AuthCall::Outbound(r) => ("outbound", aw::slot::outbound, r.clone()),
-            AuthCall::Frame(r) => ("frame", aw::slot::frame, r.clone()),
+            AuthCall::Outbound(r) => ("outbound", aw::slot::outbound, r.clone(), 0),
+            AuthCall::Frame(r) => ("frame", aw::slot::frame, r.clone(), 0),
+            AuthCall::Login(step, r) => ("login", aw::slot::login, r.clone(), *step),
+            AuthCall::Refresh => ("refresh", aw::slot::refresh, Vec::new(), 0),
         };
         let mut bufs = ChainBufs::new();
         let at = bufs.push(request);
@@ -274,6 +280,8 @@ pub fn auth(
         let mut need = cross(&mut log, &format!("{label}.{n}"), method(slot), |lease| {
             let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| match call {
                 AuthCall::Outbound(_) => aw::pack::outbound(0, b.get(at), |c| f(c)),
+                AuthCall::Login(..) => aw::pack::login(0, step, b.get(at), |c| f(c)),
+                AuthCall::Refresh => aw::pack::refresh(0, |c| f(c)),
                 _ => aw::pack::frame(0, b.get(at), |c| f(c)),
             };
             match inst.start(slot, bufs, pack, lease) {

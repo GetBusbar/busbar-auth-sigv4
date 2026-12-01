@@ -5,27 +5,29 @@
 //! `ACCESS_KEY_ID:SECRET[:SESSION_TOKEN]`. The checks run before signing, the signed set is SET
 //! never appended, and the `Authorization` value and field order are fixed.
 //!
-//! The credential is read through custody on every call (a rotation applies at once) and signs
-//! with a day key derived for that one request: the plugin keeps no secret, no derived key and no
-//! cache (IF §8.3, round 23). The same code signs with the operator's own credential and with the
-//! credential a caller lent for the call.
+//! The credential is read through custody on every call (a rotation applies at once). The operator's
+//! own credential's day key is held between calls in [`DayKeys`] (one slot, matched by the secret's
+//! SHA-256 fingerprint, never the secret; wiped on rollover, rotation and drop); a lent
+//! credential's is derived for its one request and wiped. The same code signs with the
+//! operator's own credential and with the credential a caller lent for the call.
 //!
 //! The request it signs: the method, the query and the content type are the walked request's own,
 //! as the head lends them; the canonical URI is `sigv4::push_canonical_uri`'s for the configured
 //! service (the wire path encoded once more, or for an S3 signing name encoded once).
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use busbar_plugin_sdk::host::{level, CryptoErr};
+use busbar_plugin_sdk::host::{ct_eq, level, CryptoErr};
+#[cfg(test)]
+use busbar_plugin_sdk::secure::SecureVec;
 use smallvec::SmallVec;
 
 use crate::crypto::{Env, Key32};
 use crate::inbound::{AUTHORIZATION, X_AMZ_CONTENT_SHA256, X_AMZ_DATE, X_AMZ_SECURITY_TOKEN};
 use crate::recipe::{self, Aws4Request};
 use crate::sigv4::{self, Hex64};
-use crate::text::{Page, Wide};
-#[cfg(test)]
-use busbar_plugin_sdk::secure::SecureVec;
+use crate::text::{Page, Stamp, Wide};
 
 /// A `sigv4` binding's settings: the service and, when the operator sets one, the region the
 /// signature is scoped to. With no region set, each signature is scoped to the region
@@ -307,8 +309,129 @@ impl<'a> CredentialView<'a> {
     }
 }
 
+/// The day key of the binding's own credential, held between calls so a same-day request derives
+/// nothing (the AWS SDKs' own practice). One slot, in memory only, refilled in place under its lock.
+/// It holds the day key and what the key was derived for: the secret's SHA-256 fingerprint (never
+/// the secret: the plugin holds no long-term secret between calls), the date, the region and the
+/// service. A request matches it by the fingerprint (constant time) and by date, region and service;
+/// any difference (a rollover, a rotated secret, another region or service) overwrites it, so a
+/// held key signs for at most one UTC day. Every byte of it is wiped when overwritten and when the
+/// instance drops. It is never logged, printed or serialized, and a lent credential never touches it.
+pub(crate) struct DayKeys {
+    held: Mutex<Held>,
+}
+
+/// The one held day key, and what it was derived for. Only ever refilled in place
+/// ([`Held::refill`]): no key is built elsewhere and moved in, so no moved copy is left unwiped.
+struct Held {
+    /// Whether `key` is a derived key: false while empty and while a refill is under way.
+    filled: bool,
+    /// SHA-256 of the secret the key was derived from (wiped on drop).
+    fingerprint: Key32,
+    date: Stamp,
+    region: Page,
+    service: Page,
+    key: Key32,
+}
+
+impl Held {
+    /// Whether this key is the one for exactly these inputs.
+    fn is_for(&self, fingerprint: &Key32, date: &str, region: &str, service: &str) -> bool {
+        self.filled
+            && self.date.as_str() == date
+            && self.region.as_str() == region
+            && self.service.as_str() == service
+            && ct_eq(self.fingerprint.as_bytes(), fingerprint.as_bytes())
+    }
+
+    /// Overwrite the slot in place with `key` for these inputs; the old bytes are wiped as they
+    /// are overwritten (a cut text tail is wiped, a key is overwritten whole). A panic part way
+    /// (an allocation failure in a text that outgrew its inline room) leaves `filled` false.
+    fn refill(
+        &mut self,
+        fingerprint: &Key32,
+        date: &str,
+        region: &str,
+        service: &str,
+        key: &Key32,
+    ) {
+        self.filled = false;
+        self.fingerprint.copy_from(fingerprint);
+        self.date.truncate(0);
+        self.date.push_str(date);
+        self.region.truncate(0);
+        self.region.push_str(region);
+        self.service.truncate(0);
+        self.service.push_str(service);
+        self.key.copy_from(key);
+        self.filled = true;
+    }
+}
+
+impl DayKeys {
+    /// An empty slot.
+    pub(crate) fn new() -> Self {
+        Self {
+            held: Mutex::new(Held {
+                filled: false,
+                fingerprint: Key32::empty(),
+                date: Stamp::new(),
+                region: Page::new(),
+                service: Page::new(),
+                key: Key32::empty(),
+            }),
+        }
+    }
+
+    /// The slot, locked. A poisoned lock is taken as is: a refill sets `filled` last, so a slot a
+    /// panic interrupted is simply empty, and is wiped by the next refill or the drop.
+    fn slot(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The day key for these inputs, written to `out`: the held one on a match, else derived
+    /// (and, with `keys`, held in place of the old one). With no `keys` it is always derived. The
+    /// lock is never held across a host call.
+    ///
+    /// # Errors
+    ///
+    /// The host's crypto error; nothing is held then.
+    pub(crate) fn derive(
+        keys: Option<&Self>,
+        env: &impl Env,
+        secret: &str,
+        date: &str,
+        region: &str,
+        service: &str,
+        out: &mut Key32,
+    ) -> Result<(), CryptoErr> {
+        let Some(keys) = keys else {
+            return recipe::derive_day_key(env, secret, date, region, service, out);
+        };
+        let mut fingerprint = Key32::empty();
+        env.sha256_into(secret.as_bytes(), &mut fingerprint)?;
+        {
+            let held = keys.slot();
+            if held.is_for(&fingerprint, date, region, service) {
+                out.copy_from(&held.key);
+                return Ok(());
+            }
+        }
+        recipe::derive_day_key(env, secret, date, region, service, out)?;
+        keys.slot().refill(&fingerprint, date, region, service, out);
+        Ok(())
+    }
+}
+
+impl fmt::Debug for DayKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DayKeys").finish_non_exhaustive()
+    }
+}
+
 /// Sign one request with `credential` under `params`: the fields to set, in order. The day key is
-/// derived for this request and wiped when it returns.
+/// the one `keys` holds for this secret, date, region and service, else derived and wiped when it
+/// returns (`keys` is `None` for a lent credential: nothing of it is kept).
 ///
 /// # Errors
 ///
@@ -320,6 +443,7 @@ pub(crate) fn with_fields<T>(
     params: &SigV4Params,
     credential: CredentialView<'_>,
     facts: &SignFacts<'_>,
+    keys: Option<&DayKeys>,
     emit: impl FnOnce(&[(&'static str, &[u8])], &Hex64, &str) -> T,
 ) -> Result<T, SignError> {
     let region = resolve_region(env, params, facts.host)?;
@@ -364,7 +488,8 @@ pub(crate) fn with_fields<T>(
         datestamp: &datestamp,
     };
     let mut key = Key32::empty();
-    recipe::derive_day_key(
+    DayKeys::derive(
+        keys,
         env,
         credential.secret,
         &datestamp,
@@ -415,7 +540,7 @@ pub(crate) fn sign(
     credential: CredentialView<'_>,
     facts: &SignFacts<'_>,
 ) -> Result<Vec<Field>, SignError> {
-    with_fields(env, params, credential, facts, |fields, _, _| {
+    with_fields(env, params, credential, facts, None, |fields, _, _| {
         fields
             .iter()
             .map(|(name, value)| (*name, SecureVec::from(*value)))

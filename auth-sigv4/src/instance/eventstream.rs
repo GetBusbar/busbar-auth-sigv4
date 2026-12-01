@@ -12,9 +12,8 @@ use busbar_plugin_sdk::typed::{refused, Fail, Full};
 
 use super::invalid;
 use crate::crypto::{Env, Key32};
-use crate::recipe::derive_day_key;
 use crate::settings_style::scope_shaped;
-use crate::signing::{is_region_code, CredentialView, SigV4Params};
+use crate::signing::{is_region_code, CredentialView, DayKeys, SigV4Params};
 use crate::sigv4::{amz_stamps, Hex64, SIGNATURE_TERMINATION};
 use crate::text::Wide;
 
@@ -128,6 +127,7 @@ pub(super) fn frame(
     env: &impl Env,
     params: &SigV4Params,
     credential: CredentialView<'_>,
+    keys: &DayKeys,
     frame: Frame<'_>,
     mut put: impl FnMut(Put<'_>) -> Result<(), Full>,
 ) -> Result<(), Fail> {
@@ -173,7 +173,15 @@ pub(super) fn frame(
         Hex64::of(&env.sha256(payload)?).as_str(),
     );
     let mut key = Key32::empty();
-    derive_day_key(env, credential.secret, &day, region, service, &mut key)?;
+    DayKeys::derive(
+        Some(keys),
+        env,
+        credential.secret,
+        &day,
+        region,
+        service,
+        &mut key,
+    )?;
     let mut mac = Key32::empty();
     env.hmac_sha256(key.as_bytes(), input.as_bytes(), &mut mac)?;
     message(mac.as_bytes(), &date_header, payload, |parts| {

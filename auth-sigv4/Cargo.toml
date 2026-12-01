@@ -18,9 +18,14 @@ workspace = true
 # (same repo), which exports the same header as `busbar_plugin`.
 crate-type = ["rlib"]
 
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
-# The one busbar crate this plugin names (IF 15 rule 1a), pinned to the rev in the repo's `.busbar-ref`.
-busbar-plugin-abi = { workspace = true }
+# The one busbar crate this plugin names, pinned to the rev in the repo's `.busbar-ref`; its `date` feature is the x-amz-date reader and the civil-date maths.
+busbar-plugin-sdk = { workspace = true, features = ["date"] }
 # The config is parsed with sonic-rs (the sanctioned parser, AGREED 223) into serde types.
 serde = { workspace = true }
 sonic-rs = { workspace = true }

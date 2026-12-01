@@ -7,11 +7,11 @@
 //! reference implementation (`ring`) with no host.
 //!
 //! Key material is held in values that wipe themselves on drop: a stack array ([`Key32`]) or a
-//! heap buffer ([`busbar_plugin_abi::secure::SecureVec`]). An HMAC is written once, in place, into the
+//! heap buffer ([`busbar_plugin_sdk::secure::SecureVec`]). An HMAC is written once, in place, into the
 //! caller's [`Key32`] (DIGEST-INTO, INTERFACE-MOVE row 22): no function returns key material by value, so no
 //! moved copy of a key is left behind unwiped.
 
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt};
 
 /// A 32-byte HMAC result (a day key, a signature's raw bytes), wiped on drop. Filled in place by
 /// [`Env::hmac_sha256`]; never returned by value.
@@ -58,7 +58,7 @@ pub(crate) trait Env {
     fn note(&self, level: u32, msg: &str);
 }
 
-impl Env for Host {
+impl<H: HostExt> Env for H {
     fn sha256(&self, data: &[u8]) -> Result<[u8; 32], CryptoErr> {
         let mut d = Digest::empty();
         HostExt::digest_into(self, Hash::Sha256, data, &mut d)?;

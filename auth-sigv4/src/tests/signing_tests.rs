@@ -258,7 +258,7 @@ fn a_long_session_token_keeps_shared_secure_custody() {
     let raw = format!("AKIDEXAMPLE:{SECRET}:{token}");
     let credential = CredentialView::parse(&raw).expect("credential");
     let hash = sigv4::sha256_hex(b"body");
-    let fields: Vec<(&str, busbar_plugin_abi::secure::SecureVec)> =
+    let fields: Vec<(&str, busbar_plugin_sdk::secure::SecureVec)> =
         sign(&Reference, &params(), credential, &facts(&hash)).expect("signs");
     assert_eq!(fields.len(), 4);
     assert_eq!(fields[3].0, X_AMZ_SECURITY_TOKEN);

@@ -10,4 +10,4 @@
 #![deny(missing_docs)]
 
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_auth_sigv4::PLUGIN);
+busbar_plugin_sdk::export!(busbar_auth_sigv4::PLUGIN);

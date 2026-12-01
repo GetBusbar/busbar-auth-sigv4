@@ -17,10 +17,16 @@
 //!   operator's own credential, read through custody on every call, and the caller's verified
 //!   credential core lends with `O_CALLER_CRED` (`FB_PASSTHROUGH`); a credential source is not a
 //!   mechanism, so there is no separate style. The style declares `STYLE_PER_REQUEST`: a signature
-//!   is bound to one request, so core never caches or shares it, and the plugin keeps no secret,
-//!   no derived key and no cache (round 23). A credential that cannot sign, a request the head
-//!   makes unsignable and a signature no header may carry each REFUSE the call with the reason:
-//!   the request is never sent unsigned.
+//!   is bound to one request, so core never caches or shares it.
+//!   The plugin holds no secret between calls and caches no signature. What it holds is one
+//!   day key: the operator's own credential's (`signing::DayKeys`; this replaces round 23's
+//!   "no cache"). The key is scoped to one date, region and service and is matched by a SHA-256
+//!   fingerprint of the secret, never a copy of it. It signs for at most one UTC day, and it is
+//!   wiped when a request for another day, a rotated secret, or another region or service
+//!   replaces it, and when the instance drops. A lent credential's day key is derived for its
+//!   one request and never held. A credential that cannot sign, a request the head makes
+//!   unsignable and a signature no header may carry each REFUSE the call with the reason: the
+//!   request is never sent unsigned.
 //! * **Held stream** (`sigv4-eventstream`): the opening signature seeds the chain. Each
 //!   `frame` reads the binding's credential and signs the inner event, or an empty terminator
 //!   at orderly close, using the date from the kernel's frame clock.
@@ -54,6 +60,22 @@
 
 // The cold sibling of the marked modules (LR-157): refusal and diagnostic text only.
 mod cold;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod crypto;
 // busbar:request-path
 #[cfg_attr(
@@ -144,6 +166,22 @@ mod signing;
     )
 )]
 mod sigv4;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod text;
 
 /// JSON Schema of the instance config (`{style, credential, settings}`, or `{}` for an inbound

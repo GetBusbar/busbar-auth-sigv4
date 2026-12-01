@@ -233,6 +233,7 @@ fn frame_of(
     env: &impl crate::crypto::Env,
     params: &SigV4Params,
     credential: CredentialView<'_>,
+    keys: &DayKeys,
     bytes: &[u8],
 ) -> Result<Reply, Fail> {
     let records = Records::new(bytes).scan(false, |broken, rec| {
@@ -268,7 +269,7 @@ fn frame_of(
     });
     let frame = eventstream::Frame::parse(records)?;
     let mut reply = Reply::new();
-    eventstream::frame(env, params, credential, frame, |put| match put {
+    eventstream::frame(env, params, credential, keys, frame, |put| match put {
         eventstream::Put::Out(parts) => reply.put_parts(auth::tag::FR_OUT, parts),
         eventstream::Put::Next(state) => reply.put(auth::tag::FR_CHAIN_NEXT, state),
     })?;
@@ -284,6 +285,7 @@ fn binding() -> Binding {
             ..SigV4Params::default()
         },
         secret: Some(SecretHandle(1)),
+        keys: DayKeys::new(),
     }
 }
 
@@ -750,6 +752,7 @@ fn eventstream_head_three_frames_and_terminator_match_the_wire_vectors() {
                 &Reference,
                 &binding.params,
                 CredentialView::parse(&raw).expect("credential"),
+                &binding.keys,
                 req.as_bytes(),
             )
             .expect("signed frame");
@@ -787,6 +790,7 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
     let smithy_prior = hex::encode(sha256(b"last message sts"));
     let mut prior = smithy_prior.clone();
     let payload = hex::decode(&vector.frames[0].payload).expect("Smithy inner event");
+    let keys = DayKeys::new();
     for secret in [SECRET, "rotated-secret"] {
         let req = frame_request(prior.as_bytes(), &payload, 0, vector.now);
         let raw = format!("AKIDEXAMPLE:{secret}");
@@ -794,6 +798,7 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
             &Reference,
             &params,
             CredentialView::parse(&raw).expect("credential"),
+            &keys,
             req.as_bytes(),
         )
         .expect("frame signed with the credential for this call");
@@ -865,9 +870,15 @@ fn malformed_frame_inputs_are_refused() {
             req
         },
     ] {
-        let error = frame_of(&Reference, &binding.params, credential, req.as_bytes())
-            .err()
-            .expect("malformed request");
+        let error = frame_of(
+            &Reference,
+            &binding.params,
+            credential,
+            &binding.keys,
+            req.as_bytes(),
+        )
+        .err()
+        .expect("malformed request");
         assert_eq!(error.code(), refused::R_INVALID);
     }
 }
@@ -905,7 +916,13 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
     ] {
         let chain = format!("{seed}{suffix}");
         let req = frame_request(chain.as_bytes(), b"x", 0, NOW);
-        let signed = frame_of(&Reference, params, credential, req.as_bytes());
+        let signed = frame_of(
+            &Reference,
+            params,
+            credential,
+            &DayKeys::new(),
+            req.as_bytes(),
+        );
         match signed {
             Ok(reply) => {
                 assert!(signs, "{suffix:?} signed");
@@ -918,4 +935,193 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
             }
         }
     }
+}
+
+/// The reference crypto, counting its HMAC calls: the day key is four of them, the signature one.
+#[derive(Default)]
+struct CountingEnv {
+    hmacs: std::cell::Cell<usize>,
+}
+
+impl crate::crypto::Env for CountingEnv {
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], busbar_plugin_sdk::host::CryptoErr> {
+        Reference.sha256(data)
+    }
+
+    fn sha256_into(
+        &self,
+        data: &[u8],
+        out: &mut crate::crypto::Key32,
+    ) -> Result<(), busbar_plugin_sdk::host::CryptoErr> {
+        Reference.sha256_into(data, out)
+    }
+
+    fn hmac_sha256(
+        &self,
+        key: &[u8],
+        data: &[u8],
+        out: &mut crate::crypto::Key32,
+    ) -> Result<(), busbar_plugin_sdk::host::CryptoErr> {
+        self.hmacs.set(self.hmacs.get() + 1);
+        Reference.hmac_sha256(key, data, out)
+    }
+
+    fn note(&self, level: u32, msg: &str) {
+        Reference.note(level, msg);
+    }
+}
+
+/// One own-credential signature of `url` at `at` under `secret`: its reply bytes and the HMAC
+/// calls it made.
+fn own_signature(
+    binding: &Binding,
+    env: &CountingEnv,
+    url: &str,
+    at: u64,
+    secret: &str,
+) -> (Vec<u8>, usize) {
+    let mut r = request();
+    r.url = url;
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded, None).expect("parses");
+    let before = env.hmacs.get();
+    let reply = answer(
+        env,
+        at,
+        binding,
+        &head,
+        format!("AKIDEXAMPLE:{secret}").as_bytes(),
+        Who::Own,
+    )
+    .expect("signs");
+    (reply.as_bytes().to_vec(), env.hmacs.get() - before)
+}
+
+/// GUARD: the own credential's day key is derived once per (secret, date, region, service), not
+/// once per request. A request is the day key's four HMACs plus the signature's one; a same-day
+/// repeat makes the one.
+#[test]
+fn the_own_day_key_is_derived_once_per_day() {
+    const URL: &str = "https://svc.us-east-1.amazonaws.com/p/q";
+    let binding = binding();
+    let env = CountingEnv::default();
+    let (_, first) = own_signature(&binding, &env, URL, NOW, SECRET);
+    let (_, second) = own_signature(&binding, &env, URL, NOW + 1, SECRET);
+    eprintln!("day-key guard: hmac calls per request, first={first} same-day repeat={second}");
+    assert_eq!(second + 4, first, "a same-day repeat reuses the day key");
+}
+
+/// GOLDEN: a binding that keeps its day key signs byte-for-byte what a binding with no kept key
+/// signs, across a same-day repeat, a day rollover, a rotated secret, another region and another
+/// service. (Passes before and after the cache.)
+#[test]
+fn a_kept_day_key_signs_what_a_fresh_derivation_signs() {
+    const ROTATED: &str = "rotatedSECRETrotatedSECRETrotatedSECRET0";
+    const DAY: u64 = 86_400;
+    let env = CountingEnv::default();
+    let mut kept = binding();
+    kept.params.region = None;
+    let steps: [(&str, u64, &str, &str); 9] = [
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW + 5,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW + DAY,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW + DAY,
+            ROTATED,
+            "svc",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW + DAY,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.eu-west-1.amazonaws.com/p/q",
+            NOW + DAY,
+            SECRET,
+            "svc",
+        ),
+        (
+            "https://svc.eu-west-1.amazonaws.com/p/q",
+            NOW + DAY,
+            SECRET,
+            "other",
+        ),
+        (
+            "https://svc.eu-west-1.amazonaws.com/p/q",
+            NOW,
+            SECRET,
+            "other",
+        ),
+        (
+            "https://svc.us-east-1.amazonaws.com/p/q",
+            NOW,
+            SECRET,
+            "svc",
+        ),
+    ];
+    for (at, (url, now, secret, service)) in steps.into_iter().enumerate() {
+        kept.params.service = service.into();
+        let mut fresh = binding();
+        fresh.params.region = None;
+        fresh.params.service = service.into();
+        let (want, _) = own_signature(&fresh, &env, url, now, secret);
+        let (got, _) = own_signature(&kept, &env, url, now, secret);
+        assert_eq!(got, want, "step {at}: {url} at {now} service {service}");
+    }
+}
+
+/// A lent (caller) credential's day key is never kept, and a lent call neither reads nor evicts the
+/// own credential's held key (W-ADV-SIGV4 L6). Every lent call makes the day key's four HMACs plus
+/// the signature's one, even when it lends the very secret the own key was derived from, and an own
+/// call after the lent ones is still a same-day hit (the signature's one HMAC).
+#[test]
+fn a_lent_credentials_day_key_is_never_kept() {
+    const URL: &str = "https://svc.us-east-1.amazonaws.com/p/q";
+    let lent_same = format!("Bearer CALLERID:{SECRET}");
+    let binding = binding();
+    let env = CountingEnv::default();
+    let (_, own_first) = own_signature(&binding, &env, URL, NOW, SECRET);
+    assert_eq!(own_first, 5, "the own day key is derived on the first call");
+    for (call, lent) in [
+        b"Bearer CALLERID:calleR/secret".as_slice(),
+        b"Bearer CALLERID:calleR/secret".as_slice(),
+        lent_same.as_bytes(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = request();
+        r.url = URL;
+        r.caller = Some(("authorization", lent));
+        let encoded = bytes(&r);
+        let head = parse_head(&encoded, None).expect("parses");
+        let token = head.caller.expect("a caller credential");
+        let before = env.hmacs.get();
+        answer(&env, NOW, &binding, &head, token, Who::Caller).expect("signs");
+        assert_eq!(
+            env.hmacs.get() - before,
+            5,
+            "lent call {call} derives its own day key and keeps nothing"
+        );
+    }
+    let (_, own_again) = own_signature(&binding, &env, URL, NOW + 1, SECRET);
+    assert_eq!(own_again, 1, "a lent call does not evict the own day key");
 }

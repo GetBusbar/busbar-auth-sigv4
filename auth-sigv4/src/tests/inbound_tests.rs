@@ -363,6 +363,38 @@ fn test_parse_amz_date_componentwise_boundaries() {
     }
 }
 
+/// The plugin's own `x-amz-date` reader refuses what a hand-written parser most easily lets
+/// through (W-ADV-SIGV4 L1): every one is 16 bytes with `T` at 8 and `Z` at 15, so each is refused
+/// by the digit, ASCII, case or 1970 rule alone. `str::parse` would read a sign or take a field
+/// it should not; the all-digits guard is what refuses them.
+#[test]
+fn test_parse_amz_date_refuses_signs_spaces_non_ascii_case_and_pre_1970() {
+    for (bad, why) in [
+        ("+0150830T123600Z", "a plus sign in the year"),
+        ("-0150830T123600Z", "a minus sign in the year"),
+        ("2015+830T123600Z", "a plus sign in the month"),
+        ("201508+1T123600Z", "a plus sign in the day"),
+        ("20150830T+23600Z", "a plus sign in the hour"),
+        ("20150830T12+600Z", "a plus sign in the minute"),
+        ("20150830T1236+0Z", "a plus sign in the second"),
+        ("20150830T12360-Z", "a minus sign in the second"),
+        ("2015083 T123600Z", "a space in the day"),
+        (" 0150830T123600Z", "a leading space"),
+        ("20150830T12 600Z", "a space in the minute"),
+        ("201508\u{e9}T123600Z", "a two-byte character in the date"),
+        ("20150830T1236\u{e9}Z", "a two-byte character in the time"),
+        ("\u{ff12}01508T123600Z", "a three-byte fullwidth digit"),
+        ("20150830t123600Z", "a lowercase t"),
+        ("20150830T123600z", "a lowercase z"),
+        ("19691231T235959Z", "the last second before 1970"),
+        ("00000101T000000Z", "year zero"),
+    ] {
+        assert_eq!(bad.len(), 16, "{why}: the case must be 16 bytes: {bad:?}");
+        assert_eq!(parse_amz_date(bad), None, "{why}: {bad:?} must be rejected");
+    }
+    assert_eq!(parse_amz_date("19700101T000000Z"), Some(0), "1970 begins");
+}
+
 #[test]
 fn test_verify_inbound_sigv4_roundtrip_accepts() {
     let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
@@ -946,6 +978,14 @@ impl Env for TestCrypto {
             return Err(CryptoErr::Rng);
         }
         Reference.sha256(data)
+    }
+
+    fn sha256_into(&self, data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
+        self.sha_calls.set(self.sha_calls.get() + 1);
+        if self.fail_sha256 {
+            return Err(CryptoErr::Rng);
+        }
+        Reference.sha256_into(data, out)
     }
 
     fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
@@ -2741,4 +2781,15 @@ fn the_civil_date_arithmetic_is_the_sdks() {
             "{file} keeps its own civil-date arithmetic: use busbar_plugin_sdk::date"
         );
     }
+}
+
+/// Core knows kinds (PM ruling A3 (1)): SigV4's `x-amz-date` reader is this plugin's, not the SDK's, so the
+/// SDK can drop its AWS helpers. The verifier reads the stamp with [`parse_amz_date`] defined in `inbound.rs`.
+#[test]
+fn the_x_amz_date_reader_is_the_plugins_own() {
+    let source = include_str!("../inbound.rs");
+    assert!(
+        !source.contains("date::parse_amz_date") && source.contains("fn parse_amz_date("),
+        "inbound.rs must define its own parse_amz_date, not import the SDK's"
+    );
 }

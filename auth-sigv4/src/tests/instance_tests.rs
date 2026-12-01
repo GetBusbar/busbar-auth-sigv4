@@ -948,6 +948,14 @@ impl crate::crypto::Env for CountingEnv {
         Reference.sha256(data)
     }
 
+    fn sha256_into(
+        &self,
+        data: &[u8],
+        out: &mut crate::crypto::Key32,
+    ) -> Result<(), busbar_plugin_sdk::host::CryptoErr> {
+        Reference.sha256_into(data, out)
+    }
+
     fn hmac_sha256(
         &self,
         key: &[u8],
@@ -1080,21 +1088,40 @@ fn a_kept_day_key_signs_what_a_fresh_derivation_signs() {
     }
 }
 
-/// A lent (caller) credential's day key is never kept: a repeat derives it again.
+/// A lent (caller) credential's day key is never kept, and a lent call neither reads nor evicts the
+/// own credential's held key (W-ADV-SIGV4 L6). Every lent call makes the day key's four HMACs plus
+/// the signature's one, even when it lends the very secret the own key was derived from, and an own
+/// call after the lent ones is still a same-day hit (the signature's one HMAC).
 #[test]
 fn a_lent_credentials_day_key_is_never_kept() {
-    let mut r = request();
-    r.caller = Some(("authorization", b"Bearer CALLERID:calleR/secret"));
-    let encoded = bytes(&r);
-    let head = parse_head(&encoded, None).expect("parses");
-    let lent = head.caller.expect("a caller credential");
+    const URL: &str = "https://svc.us-east-1.amazonaws.com/p/q";
+    let lent_same = format!("Bearer CALLERID:{SECRET}");
     let binding = binding();
     let env = CountingEnv::default();
-    let mut per_request = [0; 2];
-    for calls in &mut per_request {
+    let (_, own_first) = own_signature(&binding, &env, URL, NOW, SECRET);
+    assert_eq!(own_first, 5, "the own day key is derived on the first call");
+    for (call, lent) in [
+        b"Bearer CALLERID:calleR/secret".as_slice(),
+        b"Bearer CALLERID:calleR/secret".as_slice(),
+        lent_same.as_bytes(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = request();
+        r.url = URL;
+        r.caller = Some(("authorization", lent));
+        let encoded = bytes(&r);
+        let head = parse_head(&encoded, None).expect("parses");
+        let token = head.caller.expect("a caller credential");
         let before = env.hmacs.get();
-        answer(&env, NOW, &binding, &head, lent, Who::Caller).expect("signs");
-        *calls = env.hmacs.get() - before;
+        answer(&env, NOW, &binding, &head, token, Who::Caller).expect("signs");
+        assert_eq!(
+            env.hmacs.get() - before,
+            5,
+            "lent call {call} derives its own day key and keeps nothing"
+        );
     }
-    assert_eq!(per_request[0], per_request[1]);
+    let (_, own_again) = own_signature(&binding, &env, URL, NOW + 1, SECRET);
+    assert_eq!(own_again, 1, "a lent call does not evict the own day key");
 }

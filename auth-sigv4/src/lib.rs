@@ -56,6 +56,7 @@
 //! scoped to the region the request's own host (`O_URL`) names; with neither, the call is refused.
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
 // The cold sibling of the marked modules (LR-157): refusal and diagnostic text only.

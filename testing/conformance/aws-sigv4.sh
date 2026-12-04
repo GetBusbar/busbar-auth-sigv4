@@ -15,6 +15,11 @@ suite="aws-c-auth-$AWS_SIGV4_REVISION/tests/aws-signing-test-suite/v4"
 tar -xzf "$archive" -C "$scratch" "$suite"
 export AWS_SIGV4_VECTORS="$scratch/$suite"
 
-"${BUSBAR_CARGO:-cargo}" test --locked -p busbar-auth-sigv4 --lib \
-    inbound::aws_vectors::aws_sigv4_vectors -- --exact --ignored --nocapture
-test -s "$CONFORMANCE_OUT/report.json"
+if "${BUSBAR_CARGO:-cargo}" test --locked -p busbar-auth-sigv4 --lib \
+    inbound::aws_vectors::aws_sigv4_vectors -- --exact --ignored --nocapture &&
+    test -s "$CONFORMANCE_OUT/report.json"; then
+    printf '%s\n' '{"status":"pass"}' > "$CONFORMANCE_OUT/verdict.json"
+else
+    printf '%s\n' '{"status":"fail"}' > "$CONFORMANCE_OUT/verdict.json"
+    exit 1
+fi

@@ -775,3 +775,7 @@ fn crypto_unavailable(env: &impl Env, access_key_id: Option<&str>) -> Judgement<
 #[cfg(test)]
 #[path = "tests/inbound_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/aws_vectors.rs"]
+mod aws_vectors;

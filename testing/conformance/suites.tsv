@@ -1,0 +1,1 @@
+aws-sig-v4-test-suite	sh testing/conformance/aws-sigv4.sh

@@ -1125,3 +1125,7 @@ fn a_lent_credentials_day_key_is_never_kept() {
     let (_, own_again) = own_signature(&binding, &env, URL, NOW + 1, SECRET);
     assert_eq!(own_again, 1, "a lent call does not evict the own day key");
 }
+
+// The rc1 promise suite (busbar-release signoff/suite) tests over this harness.
+#[path = "rc1_promises.rs"]
+mod rc1_promises;

@@ -6,15 +6,9 @@
 //! is never sent unsigned, no `Authorization` or any other header is written) and never echoes the request.
 //! (`content_type` is never a setting: `style_tests::an_unknown_settings_key_is_refused_by_name`.)
 
-#[allow(
-    dead_code,
-    reason = "the shared golden recorder serves several test files; this one drives only outbound"
-)]
-mod golden;
-
+use super::golden::AuthCall;
 use busbar_plugin_sdk::auth::{self as aw, tag as atag};
 use busbar_plugin_sdk::records::{tag, Reply, Writer};
-use golden::AuthCall;
 
 const NOW: u64 = 1_700_000_000;
 const URL: &str = "https://s3.eu-west-1.amazonaws.com/bucket/key";
@@ -53,7 +47,7 @@ fn line(wire: &str, label: &str) -> (u32, Vec<u8>) {
 
 #[test]
 fn a_keyless_binding_refuses_to_sign_with_its_own_credential_and_never_sends_unsigned() {
-    let wire = golden::auth(&busbar_auth_sigv4::PLUGIN, KEYLESS, &[request()], |_| {
+    let wire = super::golden::auth(&busbar_auth_sigv4::PLUGIN, KEYLESS, &[request()], |_| {
         Vec::new()
     });
     let (open_status, _) = line(&wire, "open");

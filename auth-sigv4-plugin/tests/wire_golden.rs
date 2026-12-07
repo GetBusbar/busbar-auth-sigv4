@@ -15,6 +15,9 @@ use busbar_plugin_sdk::need::{need_status, op};
 use busbar_plugin_sdk::records::{tag, Reply, Writer};
 use golden::{need_res, AuthCall};
 
+// GAP-021-08: the keyless-binding contract shares this file's golden recorder.
+mod rc1_contract;
+
 const NOW: u64 = 1_700_000_000;
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 const OWN: &str = "XKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";

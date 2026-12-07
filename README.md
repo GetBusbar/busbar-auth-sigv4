@@ -153,7 +153,7 @@ BUSBAR_TEST_HARNESS_BIN=/absolute/path/to/busbar-testharness \
   cargo test --release --workspace --all-features --locked
 ```
 
-The kind conformance cases (`testing/conformance/cases.toml`) run through `busbar-plugin-conformance --kind auth` against the built image. The admission test packages the
+The kind conformance cases (`testing/conformance/cases.toml`) run through `busbar-plugin-conformance --kind auth` (busbar-release's plugin conformance runner, published with its release tools) against the built image. The admission test packages the
 built library, signs it with a fixture key, and checks that the core harness admits it. No live
 backend is needed.
 

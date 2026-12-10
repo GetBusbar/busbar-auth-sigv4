@@ -571,3 +571,40 @@ fn the_sigv4_percent_codec_is_pinned_byte_for_byte() {
         );
     }
 }
+
+/// Literal query names and values (every byte in the RFC 3986 unreserved set) emit identically
+/// through `Page::push_str` as through `push_canonical_query_component`, both inline and past
+/// `Page`'s 256-byte spill threshold.
+#[test]
+fn canonical_query_literal_fast_path_matches_bytewise_encoder() {
+    const UNRESERVED: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
+    let mut reference = Page::new();
+    push_canonical_query_component(&mut reference, UNRESERVED);
+    assert_eq!(reference.as_str(), UNRESERVED);
+
+    let long_literal = UNRESERVED.repeat(5);
+    let long_query = format!(
+        "z={long_literal}&a%2Fb=plain&plain=a%2fb&bare&&=val&{UNRESERVED}={UNRESERVED}&mid=1+2"
+    );
+    let expected = format!(
+        "=val&{UNRESERVED}={UNRESERVED}&a%2Fb=plain&bare=&mid=1%2B2&plain=a%2Fb&z={long_literal}"
+    );
+    assert_eq!(canonical_query(Some(&long_query)), expected);
+
+    // Every single ASCII byte as a 1-byte name and 1-byte value matches the canonical byte iterator.
+    for b in 0u8..0x80 {
+        if b == b'&' || b == b'=' {
+            continue;
+        }
+        let byte = [b];
+        let s = std::str::from_utf8(&byte).expect("ASCII");
+        let mut expected_comp = Page::new();
+        push_canonical_query_component(&mut expected_comp, s);
+        let q = format!("{s}={s}");
+        assert_eq!(
+            canonical_query(Some(&q)),
+            format!("{}={}", expected_comp.as_str(), expected_comp.as_str()),
+            "ASCII byte 0x{b:02x}"
+        );
+    }
+}

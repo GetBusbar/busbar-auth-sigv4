@@ -138,9 +138,9 @@ pub(crate) fn unserved_style(style: &str) -> Refusal {
     ))
 }
 
-/// The style's params, or EVERY finding against them: an unknown key, a missing `service`, then
-/// each invalid scope setting. An absent (or null) `region` is no finding: each signature is then
-/// scoped to the region the request's host names.
+/// The style's params, or EVERY finding against them: an unknown key, a missing `service`, an
+/// invalid `region_after`, then each invalid `service`, `region` and `region_default`. An absent (or
+/// null) `region` is no finding: each signature is then scoped to the region the request's host names.
 ///
 /// # Errors
 ///

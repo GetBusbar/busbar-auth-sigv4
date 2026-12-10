@@ -146,7 +146,7 @@ pub(super) fn frame(
     let suffix = std::str::from_utf8(suffix).map_err(|_| invalid(BAD_CHAIN))?;
     let region = match params.region.as_deref() {
         Some(region) if suffix.is_empty() => region,
-        // `scope_shaped` bounds the suffix as `put_chain` and the settings do (1 to 64).
+        // `scope_shaped` bounds the suffix as `chain_state` and the settings do (1 to 64).
         None if scope_shaped(suffix)
             && (is_region_code(suffix)
                 || !params.region_after.is_empty()

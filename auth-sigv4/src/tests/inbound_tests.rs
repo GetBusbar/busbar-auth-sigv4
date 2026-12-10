@@ -208,6 +208,22 @@ fn test_parse_authorization_header_rejections() {
 }
 
 #[test]
+fn test_parse_authorization_header_guard_cases_are_refused() {
+    for bad in [
+        "AWS4-HMAC-SHA256 Credential=AKID/20150830/us-east-1/acme-svc/aws4_request/extra, SignedHeaders=host, Signature=x",
+        "AWS4-HMAC-SHA256 Credential=AKID/20150830//acme-svc/aws4_request, SignedHeaders=host, Signature=x",
+        "AWS4-HMAC-SHA256 Credential=AKID/20150830/us-east-1//aws4_request, SignedHeaders=host, Signature=x",
+        "AWS4-HMAC-SHA256 Credential=AKID/20150830/us-east-1/acme-svc/aws4_request, SignedHeaders=host, Signature=x, NoEquals",
+    ] {
+        assert_eq!(
+            parse_authorization_header(bad),
+            Err(VerifyError::MalformedAuthorization),
+            "must be malformed: {bad}"
+        );
+    }
+}
+
+#[test]
 fn repeated_authorization_sections_are_ambiguous_and_refused() {
     let valid = "AWS4-HMAC-SHA256 Credential=AKID/20150830/us-east-1/svc/aws4_request, SignedHeaders=host, Signature=abc123";
     for repeated in [
@@ -867,6 +883,14 @@ fn test_canonical_query_string_decodes_and_reencodes_each_name_and_value() {
     );
 }
 
+#[test]
+fn canonical_query_sorts_by_encoded_bytes_so_a_dot_precedes_a_tilde() {
+    assert_eq!(
+        crate::sigv4::canonical_query(Some("a%7E=1&a.=2")),
+        "a.=2&a~=1"
+    );
+}
+
 /// The AWS SigV4 test suite's `get-vanilla-query-order-key-case` (`GET
 /// /?Param2=value2&Param1=value1`) and `get-vanilla-utf8-query` (`GET /?ሴ=bar`) verify at AWS's
 /// published signatures over the query exactly as the suite sends it.
@@ -967,6 +991,7 @@ impl Fake {
 #[derive(Default)]
 struct TestCrypto {
     fail_sha256: bool,
+    fail_hmac: bool,
     sha_calls: Cell<usize>,
     hmac_calls: Cell<usize>,
 }
@@ -990,6 +1015,9 @@ impl Env for TestCrypto {
 
     fn hmac_sha256(&self, key: &[u8], data: &[u8], out: &mut Key32) -> Result<(), CryptoErr> {
         self.hmac_calls.set(self.hmac_calls.get() + 1);
+        if self.fail_hmac {
+            return Err(CryptoErr::Rng);
+        }
         Reference.hmac_sha256(key, data, out)
     }
 
@@ -1546,6 +1574,35 @@ fn a_body_hash_crypto_failure_is_warned_without_an_access_key_id() {
     assert!(message.contains("reason=crypto"), "{message}");
     assert!(!message.contains("access_key_id="), "{message}");
     assert!(!message.contains(AKID), "{message}");
+}
+
+#[test]
+fn a_host_crypto_hmac_failure_rejects_a_request_that_otherwise_verifies() {
+    let s = sign(SECRET, AKID, None, b"", None);
+    let req = request_from_lines(&s.lines, None, Some(b""), b"");
+    let ok = TestCrypto::default();
+    assert_eq!(
+        judge_with_env(&ok, &req, &mut Fake::default()),
+        Judgement::Identity(AKID)
+    );
+
+    let crypto = TestCrypto {
+        fail_hmac: true,
+        ..TestCrypto::default()
+    };
+    let _ = take_lines();
+    assert_eq!(
+        judge_with_env(&crypto, &req, &mut Fake::default()),
+        Judgement::Reject
+    );
+    let logged = take_lines();
+
+    assert!(crypto.hmac_calls.get() >= 1);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let (at, message) = &logged[0];
+    assert_eq!(*at, level::WARN, "{message}");
+    assert!(message.contains("reason=crypto"), "{message}");
+    assert!(message.contains(AKID), "{message}");
 }
 
 #[test]

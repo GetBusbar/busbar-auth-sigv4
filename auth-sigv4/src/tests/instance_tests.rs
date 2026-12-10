@@ -113,6 +113,8 @@ fn a_url_splits_into_authority_path_and_query() {
         Some(("svc.example:8443", "/p", Some("x=1")))
     );
     assert_eq!(split_url("https://user@/p"), None);
+    // A `#` before the `?` ends the URL there: the `?` is fragment text, not a query.
+    assert_eq!(split_url("https://h/p#frag?x=1"), Some(("h", "/p", None)));
 }
 
 #[test]
@@ -838,6 +840,38 @@ fn malformed_frame_inputs_are_refused() {
         frame_request(chain.to_ascii_uppercase().as_bytes(), b"x", 0, NOW),
         // A clock past the event-stream millisecond range.
         frame_request(chain.as_bytes(), b"x", 0, i64::MAX as u64),
+        // A frame missing exactly one of its head, chain, payload or clock record.
+        {
+            let mut req = Reply::new();
+            req.put(auth::tag::FR_CHAIN, chain.as_bytes()).unwrap();
+            req.put(auth::tag::FR_PAYLOAD, b"x").unwrap();
+            req.put_fact(auth::F_NOW_S, NOW).unwrap();
+            req
+        },
+        {
+            let mut req = Reply::new();
+            req.put_pod(auth::tag::FR_HEAD, &auth::FrameRec { flags: 0, _r: 0 })
+                .unwrap();
+            req.put(auth::tag::FR_PAYLOAD, b"x").unwrap();
+            req.put_fact(auth::F_NOW_S, NOW).unwrap();
+            req
+        },
+        {
+            let mut req = Reply::new();
+            req.put_pod(auth::tag::FR_HEAD, &auth::FrameRec { flags: 0, _r: 0 })
+                .unwrap();
+            req.put(auth::tag::FR_CHAIN, chain.as_bytes()).unwrap();
+            req.put_fact(auth::F_NOW_S, NOW).unwrap();
+            req
+        },
+        {
+            let mut req = Reply::new();
+            req.put_pod(auth::tag::FR_HEAD, &auth::FrameRec { flags: 0, _r: 0 })
+                .unwrap();
+            req.put(auth::tag::FR_CHAIN, chain.as_bytes()).unwrap();
+            req.put(auth::tag::FR_PAYLOAD, b"x").unwrap();
+            req
+        },
         // A nonzero reserved field, a second head, a second chain, a second payload, an unknown tag.
         {
             let mut req = Reply::new();

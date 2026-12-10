@@ -364,6 +364,19 @@ fn neither_key_is_unchanged_and_silent() {
     assert!(take_lines().is_empty());
 }
 
+/// A 63-byte label is the longest a `region_after` entry may be (the existing 64-byte case below
+/// is the first refused): it opens, and names the region after it in a host.
+#[test]
+fn a_63_byte_region_after_label_is_accepted() {
+    let label = "a".repeat(63);
+    let config = format!(
+        r#"{{"style":"sigv4","credential":{{"$secret":1}},"settings":{{"service":"svc","region_after":["{label}"]}}}}"#
+    );
+    let url = format!("https://{label}.us-west-2.example.com/p");
+    let reply = sign_to(&config, &url).unwrap_or_else(|e| panic!("{}", e.text()));
+    assert_eq!(scope_region(&reply), "us-west-2");
+}
+
 /// The new keys are checked at open: a list of labels, a region-shaped default.
 #[test]
 fn the_new_keys_are_checked_at_open() {

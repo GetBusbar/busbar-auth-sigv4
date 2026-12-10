@@ -260,9 +260,17 @@ pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
         if i > 0 {
             out.push('&');
         }
-        push_canonical_query_component(out, pair.name);
+        if pair.name_literal {
+            out.push_str(pair.name);
+        } else {
+            push_canonical_query_component(out, pair.name);
+        }
         out.push('=');
-        push_canonical_query_component(out, pair.value);
+        if pair.value_literal {
+            out.push_str(pair.value);
+        } else {
+            push_canonical_query_component(out, pair.value);
+        }
     }
 }
 

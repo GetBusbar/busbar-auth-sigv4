@@ -4,7 +4,7 @@
 //! The crate's SigV4 path, query and time canonicalization, and the hex form of a digest. The
 //! credential derivation and the signatures are `recipe`'s, over the host's crypto.
 
-use std::fmt::Write as _;
+use std::{cmp::Ordering, fmt::Write as _};
 
 use smallvec::SmallVec;
 
@@ -209,6 +209,21 @@ fn push_canonical_query_component(out: &mut Page, raw: &str) {
     }
 }
 
+fn compare_query_components(a: &str, b: &str, both_literal: bool) -> Ordering {
+    if both_literal {
+        a.as_bytes().cmp(b.as_bytes())
+    } else {
+        canonical_query_bytes(a).cmp(canonical_query_bytes(b))
+    }
+}
+
+struct QueryPair<'a> {
+    name: &'a str,
+    value: &'a str,
+    name_literal: bool,
+    value_literal: bool,
+}
+
 /// Append the CANONICAL QUERY STRING an outbound request is signed over, from the query as it will
 /// be sent (without `?`): each `name=value` pair (a bare name has the empty value) with its name
 /// and value in canonical form ([`canonical_query_bytes`]), sorted by name then value, joined with
@@ -225,25 +240,29 @@ pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
     let Some(q) = query.filter(|q| !q.is_empty()) else {
         return;
     };
-    let mut pairs: SmallVec<[(&str, &str); 16]> = SmallVec::new();
-    pairs.extend(
-        q.split('&')
-            .filter(|p| !p.is_empty())
-            .map(|pair| pair.split_once('=').unwrap_or((pair, ""))),
-    );
+    let mut pairs: SmallVec<[QueryPair<'_>; 16]> = SmallVec::new();
+    pairs.extend(q.split('&').filter(|p| !p.is_empty()).map(|pair| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        QueryPair {
+            name,
+            value,
+            name_literal: name.bytes().all(unreserved),
+            value_literal: value.bytes().all(unreserved),
+        }
+    }));
     // By canonical bytes of name then value; equal pairs encode alike, so no tie order matters.
     pairs.sort_unstable_by(|a, b| {
-        canonical_query_bytes(a.0)
-            .cmp(canonical_query_bytes(b.0))
-            .then_with(|| canonical_query_bytes(a.1).cmp(canonical_query_bytes(b.1)))
+        compare_query_components(a.name, b.name, a.name_literal && b.name_literal).then_with(|| {
+            compare_query_components(a.value, b.value, a.value_literal && b.value_literal)
+        })
     });
-    for (i, (k, v)) in pairs.iter().enumerate() {
+    for (i, pair) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');
         }
-        push_canonical_query_component(out, k);
+        push_canonical_query_component(out, pair.name);
         out.push('=');
-        push_canonical_query_component(out, v);
+        push_canonical_query_component(out, pair.value);
     }
 }
 

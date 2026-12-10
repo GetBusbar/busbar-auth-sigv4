@@ -320,7 +320,7 @@ pub struct InboundRequest<'a, H = String> {
 
 /// Verify an inbound SigV4 signature against a candidate `secret`, at wall-clock `now` (Unix seconds).
 ///
-/// This is the SECURITY-CRITICAL core. It:
+/// This is the validating entry point for callers that supply unchecked inputs. It:
 ///   1. validates `x-amz-date` is within ±`CLOCK_SKEW_SECS` of `now` (replay/skew bound),
 ///   2. confirms the Credential's `datestamp` agrees with `x-amz-date`'s date (a signer always
 ///      derives the scope datestamp from the same timestamp),
@@ -337,6 +337,7 @@ pub struct InboundRequest<'a, H = String> {
 /// # Errors
 ///
 /// The [`VerifyError`] that rejected the request (never surfaced past this module).
+#[cfg(test)]
 pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
     env: &impl Env,
     parsed: &ParsedAuthHeader<S>,
@@ -345,8 +346,19 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
     now: u64,
 ) -> Result<(), VerifyError> {
     verify_amz_date(req.amzdate, parsed.datestamp.as_ref(), now)?;
+    validate_signed_headers(parsed.signed_headers.as_ref(), |_| {})?;
+    verify_checked_inbound_sigv4(env, parsed, req, secret)
+}
+
+/// Verify an inbound SigV4 signature whose timestamp (`x-amz-date` vs `now` and `datestamp`) and
+/// `SignedHeaders` list have already been validated by the caller.
+fn verify_checked_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
+    env: &impl Env,
+    parsed: &ParsedAuthHeader<S>,
+    req: &InboundRequest<'_, H>,
+    secret: &str,
+) -> Result<(), VerifyError> {
     let signed_headers = parsed.signed_headers.as_ref();
-    validate_signed_headers(signed_headers, |_| {})?;
 
     // The request's lines by lowercased name (ties in request order), so each signed name is a
     // binary search: never a scan of every line per signed name, whose cost an unauthenticated
@@ -736,7 +748,7 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     };
     let live = !secret.is_empty();
     let (text, utf8) = verification_text(secret, live);
-    let checked = verify_inbound_sigv4(env, &parsed, &inbound, text, req.now);
+    let checked = verify_checked_inbound_sigv4(env, &parsed, &inbound, text);
     let verified = checked.is_ok();
 
     if std::hint::black_box(u8::from(verified) & u8::from(live) & u8::from(utf8)) == 1 {

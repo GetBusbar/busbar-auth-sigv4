@@ -2862,3 +2862,63 @@ fn the_looked_up_secret_never_reaches_a_debug_rendering() {
     assert!(shown.contains("Looked"), "{shown}");
     assert_eq!(format!("{:?}", Issued::Asked), "Asked");
 }
+
+#[test]
+fn judge_second_pass_does_not_repeat_date_and_signed_header_validation() {
+    let source = include_str!("../inbound.rs");
+    let (_, after_judge) = source
+        .split_once("pub(crate) fn judge<")
+        .expect("inbound.rs defines judge");
+    let (judge_body, _) = after_judge
+        .split_once("\n/// Log a verification decline")
+        .expect("judge body ends before reject_with_id");
+    assert!(
+        !judge_body.contains("verify_inbound_sigv4("),
+        "judge must pass checked inputs to an internal verification step instead of re-running verify_inbound_sigv4"
+    );
+
+    // The validating entry point still checks unchecked inputs.
+    let (_, after_verify) = source
+        .split_once("pub(crate) fn verify_inbound_sigv4<")
+        .expect("inbound.rs retains verify_inbound_sigv4");
+    let (verify_body, _) = after_verify
+        .split_once("\n/// `a` against `b`")
+        .expect("verify_inbound_sigv4 body ends before cmp_ascii_ci");
+    assert!(verify_body.contains("verify_amz_date("));
+    assert!(verify_body.contains("validate_signed_headers("));
+
+    // Behavioral check: judge's second pass still admits valid signed requests, and
+    // verify_inbound_sigv4 still validates unchecked dates and signed headers.
+    let s = sign(SECRET, AKID, None, b"", None);
+    let req = post_of(&s.lines);
+    assert_eq!(
+        judge(&Reference, &req, Issued::Looked(SECRET.as_bytes())),
+        Judgement::Identity(AKID)
+    );
+
+    let amzdate = "20150830T123600Z";
+    let now = parse_amz_date(amzdate).unwrap();
+    let (mut parsed, headers, ph) =
+        signed_fixture(SECRET, "us-east-1", "acme-svc", amzdate, "20150830");
+    assert_eq!(
+        verify_inbound_sigv4(
+            &Reference,
+            &parsed,
+            &inbound(&headers, &ph, amzdate),
+            SECRET,
+            now + CLOCK_SKEW_SECS + 1
+        ),
+        Err(VerifyError::Expired)
+    );
+    parsed.signed_headers = "x-amz-date;host".to_string();
+    assert_eq!(
+        verify_inbound_sigv4(
+            &Reference,
+            &parsed,
+            &inbound(&headers, &ph, amzdate),
+            SECRET,
+            now
+        ),
+        Err(VerifyError::SignedHeadersMismatch)
+    );
+}

@@ -2793,3 +2793,15 @@ fn the_x_amz_date_reader_is_the_plugins_own() {
         "inbound.rs must define its own parse_amz_date, not import the SDK's"
     );
 }
+
+#[test]
+fn the_looked_up_secret_never_reaches_a_debug_rendering() {
+    let secret = b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    let shown = format!("{:?} {:#?}", Issued::Looked(secret), Issued::Looked(secret));
+    assert!(
+        !shown.contains("wJalr") && !shown.contains("119, 74"),
+        "{shown}"
+    );
+    assert!(shown.contains("Looked"), "{shown}");
+    assert_eq!(format!("{:?}", Issued::Asked), "Asked");
+}

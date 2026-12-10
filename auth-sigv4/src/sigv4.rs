@@ -12,7 +12,7 @@ use busbar_plugin_sdk::date;
 
 use crate::text::{Page, Stamp};
 
-/// The seconds in a day: the one constant the date arithmetic and the day-key schedule share.
+/// The seconds in a day: used by the epoch-to-date arithmetic.
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
 /// The seconds in an hour.
 pub(crate) const SECS_PER_HOUR: u64 = 3_600;

@@ -53,7 +53,9 @@
 //! `open` is the migration (round 31): it judges the config on every load path and drops the
 //! 1.5.5 settings key the style does not hold (`region_unread`) with one report line, handing the
 //! canonical config back through `Open::settled`. With no `region` setting, each signature is
-//! scoped to the region the request's own host (`O_URL`) names; with neither, the call is refused.
+//! scoped to the region the request's own host (`O_URL`) names: by the `region_after` rule when one is
+//! set, else by the standard AWS endpoint rule. Failing that, `region_default` applies, and after it (with
+//! `region_after` set) the standard AWS endpoint rule; with none of these, the call is refused.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]

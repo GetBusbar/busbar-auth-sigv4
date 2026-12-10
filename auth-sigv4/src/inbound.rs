@@ -496,13 +496,23 @@ fn sigv4_line<'r>(req: &'r Request<'_>) -> Option<&'r [u8]> {
 
 /// What the issued-credential lookup has answered so far (IF §8.3 `ISSUED_WANTED`): core looks the
 /// secret up under this plugin's `D_ISSUED_KIND` and calls `verify` again with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Issued<'a> {
     /// The first call: nothing looked up. The check runs up to the lookup and asks for it.
     Asked,
     /// The second call: the secret access key core holds under the AccessKeyId. Empty when core
     /// holds none for it (an unknown id, a disabled or revoked key).
     Looked(&'a [u8]),
+}
+
+/// Never the secret: a `Looked` key renders as its length alone.
+impl fmt::Debug for Issued<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Asked => f.write_str("Asked"),
+            Self::Looked(secret) => write!(f, "Looked(<{} bytes redacted>)", secret.len()),
+        }
+    }
 }
 
 /// The check's answer for one request.

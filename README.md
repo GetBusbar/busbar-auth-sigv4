@@ -69,10 +69,12 @@ Unicode whitespace, so it can be read intact from the `Authorization` header. Ea
 binding's own credential is reported on its own `credential: ...` line. Caller credential findings
 use `caller credential: ...` and are joined on one line. Both omit the credential's bytes.
 
-The credential is read through custody on every call, so a rotation applies at once and the plugin holds
-no secret and derives no key it keeps. A `sigv4` binding without a credential is passthrough-only: it signs
-only with a caller's credential, and a request asked to sign with the operator's own fails (it is
-never sent unsigned).
+The credential is read through custody on every call, so a rotation applies at once and the plugin keeps
+no secret. The one thing it holds between calls is the operator credential's signing key for the
+current day, region and service, with a SHA-256 fingerprint of the secret. A change to any of these
+replaces it and wipes the old key; it is also wiped on drop. A `sigv4` binding without a credential
+is passthrough-only: it signs only with a caller's credential, and a request asked to sign with the
+operator's own fails (it is never sent unsigned).
 
 ### What is signed
 

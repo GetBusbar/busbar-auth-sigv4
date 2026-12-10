@@ -329,6 +329,17 @@ fn canonical_query_encodes_each_name_and_value() {
     );
 }
 
+#[test]
+fn canonical_query_sorts_literal_and_escaped_names_and_tied_values_together() {
+    let query = "common-z=0&common=%7e&common=~&comm%6fn=%41&common=a&common=-&\
+                 common=+&common=%&common&common%2fz=é&&common-a&commo%6e=A";
+    let expected = "common=&common=%25&common=%2B&common=-&common=A&common=A&\
+                    common=a&common=~&common=~&common%2Fz=%C3%A9&common-a=&common-z=0";
+    assert_eq!(canonical_query(Some(query)), expected);
+    let reversed = query.rsplit('&').collect::<Vec<_>>().join("&");
+    assert_eq!(canonical_query(Some(&reversed)), expected);
+}
+
 /// THE AWS SIGV4 TEST SUITE (aws-sig-v4-test-suite: credential AKIDEXAMPLE /
 /// wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY, us-east-1, service `service`, 20150830T123600Z, the
 /// signed set `host;x-amz-date`, an empty body): each request, path and query exactly as the suite

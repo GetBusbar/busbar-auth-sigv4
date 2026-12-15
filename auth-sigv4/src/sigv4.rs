@@ -4,9 +4,7 @@
 //! The crate's SigV4 path, query and time canonicalization, and the hex form of a digest. The
 //! credential derivation and the signatures are `recipe`'s, over the host's crypto.
 
-use std::{cmp::Ordering, fmt::Write as _};
-
-use smallvec::SmallVec;
+use std::{cmp::Ordering, collections::BTreeSet, fmt::Write as _};
 
 use busbar_plugin_sdk::date;
 
@@ -222,7 +220,40 @@ struct QueryPair<'a> {
     value: &'a str,
     name_literal: bool,
     value_literal: bool,
+    position: usize,
 }
+
+impl Ord for QueryPair<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_query_components(
+            self.name,
+            other.name,
+            self.name_literal && other.name_literal,
+        )
+        .then_with(|| {
+            compare_query_components(
+                self.value,
+                other.value,
+                self.value_literal && other.value_literal,
+            )
+        })
+        .then(self.position.cmp(&other.position))
+    }
+}
+
+impl PartialOrd for QueryPair<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for QueryPair<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for QueryPair<'_> {}
 
 /// Append the CANONICAL QUERY STRING an outbound request is signed over, from the query as it will
 /// be sent (without `?`): each `name=value` pair (a bare name has the empty value) with its name
@@ -231,32 +262,25 @@ struct QueryPair<'a> {
 /// reserved byte sent raw (`:`, `/`), a lowercase escape or an escaped unreserved byte signs as AWS
 /// checks it. The inbound check recomputes a client's canonical query with it too.
 ///
-/// The pairs are sorted as the raw `(name, value)` slices, compared through their canonical bytes,
-/// so no canonical copy of any pair is held: equal pairs encode alike, and the order of two of
-/// them is immaterial. They are sorted once, after they are all read (`O(n log n)`): the inbound
-/// check runs this over a client's query before any credential is known, so the cost of the
-/// order must not grow with the square of the pairs it sends.
+/// The ordered set stores borrowed `(name, value)` slices, compared through their canonical bytes.
+/// Position distinguishes pairs that encode alike, so each occurrence is emitted. Inserting all
+/// pairs takes `O(n log n)` comparisons.
 pub(crate) fn push_canonical_query(out: &mut Page, query: Option<&str>) {
     let Some(q) = query.filter(|q| !q.is_empty()) else {
         return;
     };
-    let mut pairs: SmallVec<[QueryPair<'_>; 16]> = SmallVec::new();
-    pairs.extend(q.split('&').filter(|p| !p.is_empty()).map(|pair| {
+    let mut pairs = BTreeSet::new();
+    for (position, pair) in q.split('&').filter(|p| !p.is_empty()).enumerate() {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        QueryPair {
+        pairs.insert(QueryPair {
             name,
             value,
             name_literal: name.bytes().all(unreserved),
             value_literal: value.bytes().all(unreserved),
-        }
-    }));
-    // By canonical bytes of name then value; equal pairs encode alike, so no tie order matters.
-    pairs.sort_unstable_by(|a, b| {
-        compare_query_components(a.name, b.name, a.name_literal && b.name_literal).then_with(|| {
-            compare_query_components(a.value, b.value, a.value_literal && b.value_literal)
-        })
-    });
-    for (i, pair) in pairs.iter().enumerate() {
+            position,
+        });
+    }
+    for (i, pair) in pairs.into_iter().enumerate() {
         if i > 0 {
             out.push('&');
         }

@@ -78,13 +78,13 @@ operator's own fails (it is never sent unsigned).
 
 ### What is signed
 
-The method, the canonical URI, the canonical query, every content type value the request is sent with,
-`host`, every `x-amz-*` header the request is sent with, `x-amz-date`, `x-amz-content-sha256` (the
-SHA-256 of the body) and, for a temporary credential, `x-amz-security-token`. The canonical URI is
-the path normalized (`//` collapsed, `.` and `..` resolved) and encoded twice, except for the S3 signing
-names `s3`, `s3-outposts`, `s3-object-lambda` and `s3express` (exactly these, as the AWS SDKs sign
-them), whose path is encoded once and never normalized. The canonical query is each name and value
-decoded and re-encoded (uppercase hex), sorted by name then value.
+The method, the canonical URI, the canonical query, every `content-type` and `content-md5` value
+the request is sent with, `host`, every `x-amz-*` header the request is sent with, `x-amz-date`,
+`x-amz-content-sha256` (the SHA-256 of the body) and, for a temporary credential, `x-amz-security-token`.
+The canonical URI is the path normalized (`//` collapsed, `.` and `..` resolved) and encoded twice,
+except for the S3 signing names `s3`, `s3-outposts`, `s3-object-lambda` and `s3express` (exactly
+these, as the AWS SDKs sign them), whose path is encoded once and never normalized. The canonical
+query is each name and value decoded and re-encoded (uppercase hex), sorted by name then value.
 
 ### Signing a held stream
 

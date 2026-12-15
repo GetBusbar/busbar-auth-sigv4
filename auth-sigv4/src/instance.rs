@@ -161,6 +161,7 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
 const NO_METHOD: &str = "sigv4 cannot sign: the host lent no method";
 const NO_AUTHORITY: &str = "sigv4 cannot sign: the host lent no authority";
 const CONTENT_TYPE_NOT_UTF8: &str = "sigv4 cannot sign: the content-type value is not UTF-8";
+const CONTENT_MD5_NOT_UTF8: &str = "sigv4 cannot sign: the content-md5 value is not UTF-8";
 const AMZ_NOT_UTF8: &str = "sigv4 cannot sign: an x-amz-* line's value is not UTF-8";
 const NO_BODY_HASH: &str = "sigv4 cannot sign: the host lent no body hash";
 
@@ -256,6 +257,8 @@ fn parse_head<'a>(req: &impl Lent<'a>, own: Option<&[u8]>) -> Result<Head<'a>, F
         }
         let not_utf8 = if name.eq_ignore_ascii_case("content-type") {
             CONTENT_TYPE_NOT_UTF8
+        } else if name.eq_ignore_ascii_case("content-md5") {
+            CONTENT_MD5_NOT_UTF8
         } else if is_amz(name) {
             AMZ_NOT_UTF8
         } else {

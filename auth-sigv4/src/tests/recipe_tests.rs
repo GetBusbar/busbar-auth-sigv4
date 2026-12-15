@@ -125,6 +125,26 @@ fn oracle_string_to_sign(r: &Aws4Request<'_>, token: Option<&str>) -> (String, S
     (text, signed_headers)
 }
 
+#[test]
+fn canonical_headers_order_lowercase_names_and_keep_each_value_in_request_order() {
+    let headers = [
+        ("z-end", "last name"),
+        ("X-Tag", " second "),
+        ("İ-Key", "first spelling"),
+        ("A-First", "first name"),
+        ("x-tag", "first"),
+        ("i\u{307}-KEY", "second spelling"),
+        ("X-TAG", " second "),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let req = request(&headers);
+    let mut signed_headers = Page::new();
+    let text = string_to_sign(&Reference, &req, None, &mut signed_headers).expect("builds");
+    let (expected, _) = oracle_string_to_sign(&req, None);
+    assert_eq!(text.as_str(), expected);
+    assert_eq!(signed_headers.as_str(), "a-first;i\u{307}-key;x-tag;z-end");
+}
+
 /// [`string_to_sign`] builds byte for byte the oracle's string-to-sign, over public-only,
 /// non-public, duplicate, space-bearing, non-ASCII-name, queried and token requests.
 #[test]

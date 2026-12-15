@@ -490,7 +490,7 @@ fn the_head_is_parsed_for_what_a_signature_covers() {
     assert_eq!(head.authority, "svc.example");
     assert_eq!(head.path, "/p/q");
     assert_eq!(head.query, Some("b=2&a=1"));
-    // Every content-type and x-amz-* line, in the order sent; never grpc-timeout or content-length.
+    // The signed lines are kept in request order.
     assert_eq!(
         head.signed.as_slice(),
         [

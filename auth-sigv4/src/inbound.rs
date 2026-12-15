@@ -26,6 +26,7 @@
 //! and a bad signature share the same reason. No secret, signature, token or body is logged.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use smallvec::SmallVec;
@@ -358,31 +359,17 @@ fn verify_checked_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
     req: &InboundRequest<'_, H>,
     secret: &str,
 ) -> Result<(), VerifyError> {
-    let signed_headers = parsed.signed_headers.as_ref();
-
-    // The request's lines by lowercased name (ties in request order), so each signed name is a
-    // binary search: never a scan of every line per signed name, whose cost an unauthenticated
-    // client would choose. The order is of positions: no line is copied or lowercased.
-    let header = |i: usize| -> (&str, &str) {
-        let (name, value) = &req.headers[i];
-        (name.as_ref(), value.as_ref())
-    };
-    // Sorted once (`O(n log n)`, the client chooses `n`), ties broken by position so equal names
-    // keep their request order.
-    let mut by_name: SmallVec<[usize; 32]> = SmallVec::new();
-    by_name.extend(0..req.headers.len());
-    by_name.sort_unstable_by(|&i, &j| cmp_ascii_ci(header(i).0, header(j).0).then(i.cmp(&j)));
+    // Index borrowed lines by ASCII-case-insensitive name and request position in O(n log n).
+    // Each validated signed name selects just its own range, in request order.
+    let mut by_name = BTreeMap::new();
+    for (position, (name, value)) in req.headers.iter().enumerate() {
+        by_name.insert((AsciiCi(name.as_ref()), position), value.as_ref());
+    }
     let mut selected: SmallVec<[(&str, &str); 16]> = SmallVec::new();
-    for name in signed_headers.split(';') {
-        let start = by_name.partition_point(|&i| cmp_ascii_ci(header(i).0, name) == Ordering::Less);
+    for name in parsed.signed_headers.as_ref().split(';') {
         let before = selected.len();
-        for &i in &by_name[start..] {
-            let (line_name, value) = header(i);
-            if !line_name.eq_ignore_ascii_case(name) {
-                break;
-            }
-            selected.push((name, value));
-        }
+        let range = by_name.range((AsciiCi(name), 0)..=(AsciiCi(name), usize::MAX));
+        selected.extend(range.map(|(_, &value)| (name, value)));
         if selected.len() == before {
             return Err(VerifyError::SignedHeadersMismatch);
         }
@@ -414,6 +401,29 @@ fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
         .map(|c| c.to_ascii_lowercase())
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
+
+/// A borrowed header name matched ASCII case-insensitively.
+struct AsciiCi<'a>(&'a str);
+
+impl Ord for AsciiCi<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_ascii_ci(self.0, other.0)
+    }
+}
+
+impl PartialOrd for AsciiCi<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for AsciiCi<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for AsciiCi<'_> {}
 
 /// A header value as the kernel's `HeaderValue::to_str` read it: the text when every byte is
 /// visible ASCII (or a tab), else `None` (the kernel then treated the value as absent).

@@ -364,6 +364,65 @@ fn the_own_credential_signs_the_head_core_built() {
 }
 
 #[test]
+fn outbound_signs_present_content_md5_values_in_request_order() {
+    let raw = format!("AKIDEXAMPLE:{SECRET}");
+    let first = ("Content-MD5", b"1B2M2Y8AsgTpgAmY7PhCfg==".as_slice());
+    let second = ("cOnTeNt-Md5", b"XUFAKrxLKna5cZ2REBfFkg==".as_slice());
+    // Reference HMACs over the canonical requests, with repeated values comma-joined.
+    for (content_md5, signature) in [
+        (
+            [].as_slice(),
+            "16a8dfdd5083b718abd632c649e739d3e81554173313411d83dd176c366f09cd",
+        ),
+        (
+            [first].as_slice(),
+            "d6f043c9dcddb878ae7cf46a885fc381a900010ba73132a7595e90e5e1e288d7",
+        ),
+        (
+            [first, second].as_slice(),
+            "41ac0b7b8871db0efabb4bb82ea493b740766f7bfbef5d396d1e8c157d222273",
+        ),
+        (
+            [second, first].as_slice(),
+            "da793a7c572467e52f07f5368bf419aebd16440e3fd83676480289fba16ab849",
+        ),
+    ] {
+        let mut r = request();
+        r.headers.extend_from_slice(content_md5);
+        let reply = run(&r, &raw, Who::Own).expect("signs");
+        let (set, _) = fields(&reply);
+        assert!(set
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("content-md5")));
+        let auth = parse_authorization_header(&set[0].1).expect("sets SigV4 authorization");
+        let signed_headers = if content_md5.is_empty() {
+            "content-type;host;x-amz-content-sha256;x-amz-date"
+        } else {
+            "content-md5;content-type;host;x-amz-content-sha256;x-amz-date"
+        };
+        assert_eq!(auth.signed_headers, signed_headers, "{content_md5:?}");
+        assert_eq!(auth.signature, signature, "{content_md5:?}");
+    }
+}
+
+#[test]
+fn outbound_refuses_non_utf8_content_md5() {
+    let mut r = request();
+    r.headers.push(("Content-MD5", b"1B2M2Y8AsgTpgAmY7PhCfg=="));
+    r.headers.push(("CONTENT-MD5", &[0xff]));
+    let err = run(&r, &format!("AKIDEXAMPLE:{SECRET}"), Who::Own)
+        .map(|_| ())
+        .expect_err("every content-md5 value must be UTF-8");
+    assert_eq!(
+        (err.code(), err.text()),
+        (
+            refused::R_INVALID,
+            "sigv4 cannot sign: the content-md5 value is not UTF-8",
+        )
+    );
+}
+
+#[test]
 fn outbound_authorization_signs_the_canonical_query_and_service_path() {
     let mut r = request();
     r.url = "https://svc.us-east-1.amazonaws.com/p//./q%2Fr?z=two+words&flag&a=%2f&a=%21";
@@ -431,7 +490,7 @@ fn the_head_is_parsed_for_what_a_signature_covers() {
     assert_eq!(head.authority, "svc.example");
     assert_eq!(head.path, "/p/q");
     assert_eq!(head.query, Some("b=2&a=1"));
-    // Every content-type and x-amz-* line, in the order sent; never grpc-timeout or content-length.
+    // The signed lines are kept in request order.
     assert_eq!(
         head.signed.as_slice(),
         [

@@ -462,13 +462,15 @@ fn test_verify_inbound_sigv4_repeated_signed_header_is_its_values_comma_joined()
             signature: sig,
         };
         let wire = vec![
+            ("X-Amz-Meta-Tag".to_string(), " a ".to_string()),
             (
-                "host".to_string(),
+                "Host".to_string(),
                 "example-service.amazonaws.com".to_string(),
             ),
-            ("x-amz-meta-tag".to_string(), " a ".to_string()),
             ("x-amz-meta-tag".to_string(), "b  c".to_string()),
+            ("x-amz-meta-tag-extra".to_string(), "unsigned".to_string()),
             (X_AMZ_CONTENT_SHA256.to_string(), payload_hash.clone()),
+            ("X-AMZ-META-TAG".to_string(), " a ".to_string()),
             (X_AMZ_DATE.to_string(), amzdate.to_string()),
         ];
         let req = InboundRequest {
@@ -482,9 +484,9 @@ fn test_verify_inbound_sigv4_repeated_signed_header_is_its_values_comma_joined()
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now)
     };
 
-    assert_eq!(check("a,b c"), Ok(()));
-
-    assert_eq!(check("a"), Err(VerifyError::SignatureMismatch));
+    assert_eq!(check("a,b c,a"), Ok(()));
+    assert_eq!(check("a,a,b c"), Err(VerifyError::SignatureMismatch));
+    assert_eq!(check("a,b c"), Err(VerifyError::SignatureMismatch));
 }
 
 /// The AWS SigV4 test suite (aws-sig-v4-test-suite, credential AKIDEXAMPLE /
@@ -888,6 +890,30 @@ fn canonical_query_sorts_by_encoded_bytes_so_a_dot_precedes_a_tilde() {
     assert_eq!(
         crate::sigv4::canonical_query(Some("a%7E=1&a.=2")),
         "a.=2&a~=1"
+    );
+}
+
+#[test]
+fn duplicate_and_percent_encoded_equivalent_query_pairs_are_all_signed() {
+    let wire = "z=9&a=2&a=1&%61=%31&a=1&p=%2f&p=/&p=%2F&a";
+    let canonical = "a=&a=1&a=1&a=1&a=2&p=%2F&p=%2F&p=%2F&z=9";
+    assert_eq!(crate::sigv4::canonical_query(Some("a=1&a=1")), "a=1&a=1");
+    assert_eq!(crate::sigv4::canonical_query(Some(wire)), canonical);
+
+    let signed = sign(SECRET, AKID, Some(canonical), b"", None);
+    assert_eq!(
+        run(&signed.lines, Some(wire), Some(b""), &mut Fake::default()),
+        Judgement::Identity(AKID)
+    );
+    let missing_one = "z=9&a=2&a=1&%61=%31&p=%2f&p=/&p=%2F&a";
+    assert_eq!(
+        run(
+            &signed.lines,
+            Some(missing_one),
+            Some(b""),
+            &mut Fake::default(),
+        ),
+        Judgement::Reject
     );
 }
 

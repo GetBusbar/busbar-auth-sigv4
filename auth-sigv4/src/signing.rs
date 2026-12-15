@@ -60,10 +60,9 @@ pub struct SignFacts<'a> {
     pub path: &'a str,
     /// The query as it is sent, without `?`; `None` = none.
     pub query: Option<&'a str>,
-    /// Every `content-type` and `x-amz-*` line the request is sent with (name, value), in order:
-    /// each is signed (AWS signs every `x-amz-*` header sent), but for the date, the payload hash
-    /// and (when the credential carries one) the session token, which the signer SETS over any
-    /// sent.
+    /// The request's `content-type`, `content-md5` and `x-amz-*` lines (name, value), in order.
+    /// The signer uses its own date and payload hash, and replaces the session token if the
+    /// credential supplies one.
     pub headers: &'a [(&'a str, &'a str)],
     /// Lowercase hex SHA-256 of the body or the signed streaming marker.
     pub payload_hash: &'a str,

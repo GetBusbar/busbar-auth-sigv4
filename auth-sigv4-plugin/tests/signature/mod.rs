@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use sha2::{Digest, Sha256};
+#[path = "../support/sha256.rs"]
+mod sha256;
+
+fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut h = sha256::Sha256::new();
+    h.update(bytes);
+    h.finalize()
+}
 
 /// Independent fixture signer. Callers provide fixed, already canonical, unique header names
 /// and values: this deliberately does not use the production SDK's canonicalizer or signer.
@@ -33,7 +40,7 @@ pub fn sign_v4<H: AsRef<str>>(
         .map(|(name, value)| format!("{name}:{value}\n"))
         .collect::<String>();
     let request = format!("{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{names}\n{payload_hash}");
-    let request_hash = hex::encode(Sha256::digest(request.as_bytes()));
+    let request_hash = hex::encode(sha256_digest(request.as_bytes()));
     let to_sign = format!(
         "AWS4-HMAC-SHA256\n{amzdate}\n{datestamp}/{region}/{service}/aws4_request\n{request_hash}"
     );
@@ -47,27 +54,26 @@ pub fn sign_v4<H: AsRef<str>>(
 /// RFC 2104, the same independent SHA-256 construction as the binary both-ways fixture.
 fn hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
     let mut key = if key.len() > 64 {
-        Sha256::digest(key).to_vec()
+        sha256_digest(key).to_vec()
     } else {
         key.to_vec()
     };
     key.resize(64, 0);
     let inner_pad = key.iter().map(|byte| byte ^ 0x36).collect::<Vec<_>>();
     let outer_pad = key.iter().map(|byte| byte ^ 0x5c).collect::<Vec<_>>();
-    let inner = Sha256::new()
-        .chain_update(inner_pad)
-        .chain_update(message)
-        .finalize();
-    Sha256::new()
-        .chain_update(outer_pad)
-        .chain_update(inner)
-        .finalize()
-        .to_vec()
+    let mut inner_h = sha256::Sha256::new();
+    inner_h.update(&inner_pad);
+    inner_h.update(message);
+    let inner = inner_h.finalize();
+    let mut outer_h = sha256::Sha256::new();
+    outer_h.update(&outer_pad);
+    outer_h.update(&inner);
+    outer_h.finalize().to_vec()
 }
 
 #[test]
 fn fixture_signer_matches_the_existing_aws_iam_vector() {
-    let hash = hex::encode(Sha256::digest(b""));
+    let hash = hex::encode(sha256_digest(b""));
     let (signature, names) = sign_v4(
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
         "us-east-1",

@@ -19,6 +19,7 @@ use std::process::Command;
 mod admission_host;
 #[path = "support/release_seal.rs"]
 mod release_seal;
+use admission_host::sha256;
 
 /// Core's published `busbar-plugin-pack` (`BUSBAR_PLUGIN_PACK_BIN`), exported by plugin CI. Unset is a
 /// FAILURE, never a skip.
@@ -91,10 +92,9 @@ fn sigv4_plugin_is_admitted_by_core() {
     // A native Store bootstrap dependency loads only when the operator's base `plugins.fetch` entry carries
     // the exact SHA-256 of the admitted archive (a real operator pins the signed artifact it installed).
     let archive_sha256 = {
-        use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(
-            std::fs::read(&archive).expect("read the sealed archive"),
-        ))
+        let mut h = sha256::Sha256::new();
+        h.update(&std::fs::read(&archive).expect("read the sealed archive"));
+        hex::encode(h.finalize())
     };
     let config = work.join("config.yaml");
     std::fs::write(

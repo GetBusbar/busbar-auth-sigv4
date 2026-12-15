@@ -8,11 +8,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ring::hmac;
 use serde_json::json;
 
 use super::{parse_amz_date, parse_authorization_header, verify_inbound_sigv4, InboundRequest};
-use crate::crypto::reference::Reference;
+use crate::crypto::reference::{hmac_sha256, Reference};
 use crate::sigv4::{canonical_query, canonical_uri, sha256_hex};
 
 const EXAMPLE_KEY: &str = "AKIDEXAMPLE";
@@ -88,22 +87,16 @@ impl<'a> SignedRequest<'a> {
 }
 
 /// Check AWS's signature over its pinned string-to-sign independently of Busbar's recipe.
-fn reference_mac(string_to_sign: &str) -> hmac::Tag {
+fn reference_mac(string_to_sign: &str) -> [u8; 32] {
     let scope = string_to_sign
         .lines()
         .nth(2)
         .expect("AWS string-to-sign scope");
-    let mut key = hmac::Key::new(
-        hmac::HMAC_SHA256,
-        format!("AWS4{EXAMPLE_SECRET}").as_bytes(),
-    );
+    let mut key = format!("AWS4{EXAMPLE_SECRET}").into_bytes();
     for component in scope.split('/') {
-        key = hmac::Key::new(
-            hmac::HMAC_SHA256,
-            hmac::sign(&key, component.as_bytes()).as_ref(),
-        );
+        key = hmac_sha256(&key, component.as_bytes()).to_vec();
     }
-    hmac::sign(&key, string_to_sign.as_bytes())
+    hmac_sha256(&key, string_to_sign.as_bytes())
 }
 
 #[test]

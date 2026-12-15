@@ -100,7 +100,7 @@ fn sigv4_plugin_is_admitted_by_core() {
     std::fs::write(
         &config,
         format!(
-            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: false\n  fetch:\n    - url: https://fixtures.example/busbar-auth-sigv4.tar.gz\n      sha256: \"{archive_sha256}\"\n",
+            "config_version: 1\nstore: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: false\n  fetch:\n    - url: https://fixtures.example/busbar-auth-sigv4.tar.gz\n      sha256: \"{archive_sha256}\"\n",
             plugins_dir.display()
         ),
     )

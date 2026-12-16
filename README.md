@@ -1,64 +1,127 @@
-<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-auth-sigv4
 
-First-party signed kind:auth plugin cdylib: the sigv4 auth, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Busbar](https://img.shields.io/badge/busbar-1.6.0-0A66C2)](https://getbusbar.com)
+[![Plugin kind](https://img.shields.io/badge/kind-auth-2ea043)](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)
 
-| kind | alias | crate | busbar | license |
+A `kind: auth` plugin (config alias `sigv4`) for AWS Signature Version 4 in both directions: it
+signs outbound requests and held event streams, and it verifies inbound `AWS4-HMAC-SHA256`
+requests against Busbar-issued `sigv4` credentials. It is **linked into the default Busbar 1.6.0
+distribution** and can also be packaged as a droppable signed plugin tarball for core-only builds.
+
+| kind | alias | crates | busbar | license |
 |---|---|---|---|---|
-| `auth` | `sigv4` | `busbar-auth-sigv4-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `auth` | `sigv4` | `busbar-auth-sigv4` (logic, rlib), `busbar-auth-sigv4-plugin` (cdylib) | 1.6.0 (SDK `=1.6.0-rc.2` at the Busbar core tag named in `.busbar-ref`) | Apache-2.0 |
 
-<!-- fleet:header:end -->
+## What it does
 
-## What it is for
+- **Outbound** (an outbound auth binding with `style: sigv4`): every request Busbar sends through
+  the binding is signed with SigV4 (`authorization`, `x-amz-date`, `x-amz-content-sha256`, and
+  `x-amz-security-token` for a temporary credential), with the operator's own credential or, in
+  passthrough, the caller's.
+- **Outbound event stream** (`style: sigv4-eventstream`): signs the opening request and each
+  message on a held stream. Use it on a provider or upstream member with its own credential. The
+  plane must supply encoded inner events; the shipped 1.6.0 planes do not produce them.
+- **Inbound**: a client request carrying an `AWS4-HMAC-SHA256` `Authorization` is verified against
+  the Busbar-issued `sigv4` credential its AccessKeyId names.
 
-`busbar-auth-sigv4` is a `kind: auth` busbar plugin for AWS Signature Version 4, both ways:
+## Installation & enabling (Busbar 1.6.0)
 
-- **outbound** (an outbound auth binding with `style: sigv4`): every request busbar sends through
-  the binding is signed with SigV4
-  (`Authorization`, `x-amz-date`, `x-amz-content-sha256`, and `x-amz-security-token` for a
-  temporary credential), with the operator's own credential or, in passthrough, the caller's;
-- **outbound event stream** (`style: sigv4-eventstream`) signs the opening request and each
-  message on a held stream. Use it on a provider or upstream member with its own credential.
-  The plane must supply encoded inner events. The shipped 1.6.0 planes do not produce them.
-- **inbound**: a client request carrying an `AWS4-HMAC-SHA256` `Authorization` is verified against
-  the busbar-issued `sigv4` credential its AccessKeyId names.
+**Default build.** The plugin is linked into the default `busbar` 1.6.0 binary. Nothing needs to
+be installed, and no `plugins.enabled: true` is required.
 
-## Config
+**Core-only / minimal builds.** The `busbar-auth-sigv4-plugin` crate builds the same plugin as a
+`cdylib` that exports one symbol, `busbar_plugin`. Drop the signed `.tar.gz` into `plugins.dir`:
 
-Configured under the `sigv4` module name. Both outbound styles take the following settings.
-An empty config (`{}`) opens an inbound verifier.
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
+```
 
-| key | required | meaning |
-|---|---|---|
-| `service` | yes | the AWS service the signature is scoped to (e.g. `s3`, `execute-api`); trimmed, 1 to 64 of `a-z`, `0-9`, `-` |
-| `region` | no | explicit signing region (e.g. `us-east-1`), trimmed, 1 to 64 of `a-z`, `0-9`, `-` |
-| `region_after` | no | list of provider host labels, e.g. `["bedrock-runtime"]`. The label after the first matching label supplies the region. |
-| `region_default` | no | fallback signing region, with the same shape as `region`. The plugin logs a warning each time it uses the default. |
+Busbar verifies a first-party tarball through its release seal: a keys document signed by one of
+the ECDSA P-256 plugin root keys compiled into the binary names the current plugin release signer,
+and that signer's release manifest lists the artefact's SHA-256. Check the result with `busbar --list-plugins` and `busbar --validate`.
 
-An explicit `region` always wins. With no `region_after`, the signer reads the region code
+## Configuration (1.6.0 YAML)
+
+An instance config has the shape `{style?, credential?, settings?}`; unknown top-level keys are
+refused. With no `style`, an empty config (`{}`) opens an **inbound verifier**. With a `style`, the
+instance is one **outbound binding**.
+
+### Inbound verification
+
+Declare the verifier as an identity provider and reference it by bare name from an auth chain:
+
+```yaml
+identity-providers:
+  aws-sigv4:            # the instance name; `module:` is the plugin behind it
+    module: sigv4       # no settings: an empty config opens the inbound verifier
+
+auth:
+  chain: [aws-sigv4]
+```
+
+### Outbound binding
+
+`credential` is a Busbar secret reference (core hands the plugin `{"$secret": n}`, with `n` in
+`1..=65535`). A `sigv4` binding may omit it to sign only with a caller's credential; a
+`sigv4-eventstream` binding requires it and refuses a lent caller credential. For example:
+
+```yaml
+style: sigv4                     # or sigv4-eventstream
+credential: { env: AWS_SIGV4_CREDENTIAL }
+settings:
+  service: bedrock
+  region_after: [bedrock-runtime]
+  region_default: us-east-1
+```
+
+See Busbar's
+[configuration reference](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md)
+for where outbound auth bindings attach to providers and upstreams.
+
+### Settings
+
+Both outbound styles take the same settings.
+
+| key | type | required | meaning |
+|---|---|---|---|
+| `style` | string | for a binding | `sigv4` or `sigv4-eventstream`; any other style is refused |
+| `credential` | secret reference | `sigv4-eventstream`: yes; `sigv4`: no | `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`; absent on `sigv4` = passthrough-only |
+| `settings.service` | string | yes | the AWS service the signature is scoped to (e.g. `s3`, `execute-api`); trimmed, 1 to 64 of `a-z`, `0-9`, `-` |
+| `settings.region` | string | no | explicit signing region (e.g. `us-east-1`); trimmed, 1 to 64 of `a-z`, `0-9`, `-`; must not be blank |
+| `settings.region_after` | list of strings | no | provider host labels, e.g. `["bedrock-runtime"]`, each trimmed, 1 to 63 of `a-z`, `0-9`, `-`. The label after the first matching label supplies the region. |
+| `settings.region_default` | string | no | fallback signing region, same shape as `region`; must not be blank. The plugin logs a warning each time it uses the default. |
+
+An explicit `region` always wins. With `region_after` absent or an empty list, the signer reads the region code
 before `amazonaws.com` (or `amazonaws.com.cn`) in `<service>.<region>.amazonaws.com`, or before
-`vpce` in an interface endpoint's `<id>.<service>.<region>.vpce.amazonaws.com`. DNS spelling
-is case-insensitive for these AWS endpoints. With `region_after` configured, the signer tries
-that rule first. If it finds no region, it uses `region_default` when set, then falls back to
-the standard AWS endpoint rule. It refuses the call if none of these supplies a region.
+`vpce` in an interface endpoint's `<id>.<service>.<region>.vpce.amazonaws.com`. DNS spelling is
+case-insensitive for these AWS endpoints. With a non-empty `region_after`, the signer uses that
+rule instead. If the applicable rule finds no region, it uses `region_default` when set; with a
+non-empty `region_after` and no `region_default`, it then falls back to the standard AWS endpoint
+rule. It refuses the call if none of these supplies a region.
 
-Any other key is refused by name. A `service` or `region` that is not of the shape above is refused
-at `check` and `open` alike (`settings.service: ...`, `settings.region: ...`).
+Apart from the legacy `region_unread` (dropped before validation at both `check` and `open`; see
+below), any other settings key is refused by name (``settings: unknown key `<k>` ``), never ignored. A
+`service` or `region` that is not of the shape above is refused at `check` (`busbar --validate`)
+and `open` alike (`settings.service: ...`, `settings.region: ...`). A config that cannot open is
+refused `R_CONFIG` with one line per finding; no line carries a credential's bytes.
 
 ### Upgrading signing settings
 
-`region_unread` (a 1.5.5 warning text the settings carried beside a defaulted region) is not a
-setting in 1.6: `open` drops it with one report line and hands the canonical config back to busbar.
-A binding that needs a default for a host that names no region can set `region_default`.
+`region_unread` (a warning text earlier releases stored beside a defaulted region) is not a 1.6.0
+setting: `open` drops it with one report line and hands the canonical config back to Busbar. A
+binding that needs a default for a host that names no region can set `region_default`.
 
-`content_type` is not a signing setting in 1.6 and is refused as an unknown key. The signer
-covers the actual `content-type` request header; whatever writes a binding's settings must write
-only the current signing settings.
+`content_type` is not a signing setting and is refused as an unknown key. The signer covers the
+actual `content-type` request header; whatever writes a binding's settings must write only the
+current signing settings. If a stored SigV4 binding's settings contain `content_type`, remove that
+member during configuration migration, before validation. Do not remove or change the request's
+`content-type` header. See the
+[Busbar 1.6 migration guide](https://getbusbar.com/docs/migration-1-6/).
 
-If a stored SigV4 module or binding settings object actually contains `content_type`, remove
-that unused member during configuration migration before validation. Do not remove or change
-the request's `content-type` header. This is a one-time conversion of present data, not a
-runtime fallback; it does not imply that 1.5.5 exposed this plugin setting.
+## Behavior
 
 ### The credential
 
@@ -69,10 +132,12 @@ Unicode whitespace, so it can be read intact from the `Authorization` header. Ea
 binding's own credential is reported on its own `credential: ...` line. Caller credential findings
 use `caller credential: ...` and are joined on one line. Both omit the credential's bytes.
 
-The credential is read through custody on every call, so a rotation applies at once and the plugin keeps
-no secret. The one thing it holds between calls is the operator credential's signing key for the
-current day, region and service, with a SHA-256 fingerprint of the secret. A change to any of these
-replaces it and wipes the old key; it is also wiped on drop. A `sigv4` binding without a credential
+The binding's own credential is read through custody on every call that signs with it, so a
+rotation applies at once and the plugin keeps no secret. In passthrough, when a caller's credential
+is lent, the plugin signs with that and skips the custody read. The one thing it holds between calls is the operator credential's signing key for
+the current day, region and service, with a SHA-256 fingerprint of the secret. A change to any of
+these replaces it and wipes the old key; it is also wiped on drop. A caller's lent credential's
+signing key is derived for its one request and never held. A `sigv4` binding without a credential
 is passthrough-only: it signs only with a caller's credential, and a request asked to sign with the
 operator's own fails (it is never sent unsigned).
 
@@ -80,30 +145,35 @@ operator's own fails (it is never sent unsigned).
 
 The method, the canonical URI, the canonical query, every `content-type` and `content-md5` value
 the request is sent with, `host`, every `x-amz-*` header the request is sent with, `x-amz-date`,
-`x-amz-content-sha256` (the SHA-256 of the body) and, for a temporary credential, `x-amz-security-token`.
-The canonical URI is the path normalized (`//` collapsed, `.` and `..` resolved) and encoded twice,
-except for the S3 signing names `s3`, `s3-outposts`, `s3-object-lambda` and `s3express` (exactly
-these, as the AWS SDKs sign them), whose path is encoded once and never normalized. The canonical
-query is each name and value decoded and re-encoded (uppercase hex), sorted by name then value.
+`x-amz-content-sha256` (the SHA-256 of the body) and, for a temporary credential,
+`x-amz-security-token`. The canonical URI is the path normalized (`//` collapsed, `.` and `..`
+resolved) and encoded twice, except for the S3 signing names `s3`, `s3-outposts`,
+`s3-object-lambda` and `s3express` (exactly these, as the AWS SDKs sign them), whose path is
+encoded once and never normalized. The canonical query is each name and value decoded and
+re-encoded (uppercase hex), sorted by name then value.
+
+A signature is bound to one request: the style is declared per-request, so Busbar never caches or
+shares it.
 
 ### Signing a held stream
 
-`sigv4-eventstream` sets `x-amz-content-sha256` to `STREAMING-AWS4-HMAC-SHA256-EVENTS`
-and uses the same marker in the canonical request. The opening signature seeds the chain.
-For each message, the signer reads the binding's current credential and derives the signing
-key for that frame's UTC date and the opening request's region and service.
+`sigv4-eventstream` sets `x-amz-content-sha256` to `STREAMING-AWS4-HMAC-SHA256-EVENTS` and uses the
+same marker in the canonical request. The opening signature seeds the chain. For each message, the
+signer reads the binding's current credential and derives the signing key for that frame's UTC date
+and the opening request's region and service.
 
 The payload is the inner event exactly as supplied. The outer event carries the binary
-`:chunk-signature` and `:date` headers and both CRC32 checksums. An orderly close emits a
-signed, empty event. An empty data message is refused because those wire bytes signify the end.
+`:chunk-signature` and `:date` headers and both CRC32 checksums. An orderly close emits a signed,
+empty event. An empty data message is refused because those wire bytes signify the end.
 
-## Inbound verification
+### Inbound verification
 
 - The verifier claims requests whose first `authorization` line opens with the whole
   `AWS4-HMAC-SHA256` scheme token, matched without regard to ASCII case. Other requests fall
-  through to busbar's next auth path.
+  through to Busbar's next auth path.
 - Otherwise every failure is the one opaque 401, and the plugin's own log names the reason
-  (`malformed`, `missing-date`, `expired`, `signed-headers`, `signature`, `crypto`, ...), never the signature, the secret or a token.
+  (`malformed`, `missing-date`, `expired`, `signed-headers`, `signature`, `crypto`, ...), never the
+  signature, the secret or a token.
 - Signed-header list errors, missing signed host or other ordinary signed headers, date validation
   failures and credential verification failures log the escaped, capped AccessKeyId. A missing or
   unsigned `x-amz-content-sha256` or `x-amz-date` logs a fixed description. Other structural and
@@ -112,19 +182,45 @@ signed, empty event. An empty data message is refused because those wire bytes s
 - The `Authorization` must parse and its signature must be 64 lowercase hex digits.
   `x-amz-content-sha256`, `x-amz-date` and `host` must be present and signed. When there is no
   `host` line, as on HTTP/2, the request's authority supplies the host. The verifier refuses
-  `UNSIGNED-PAYLOAD` and checks that `x-amz-date` is within 5 minutes of busbar's clock and matches
+  `UNSIGNED-PAYLOAD` and checks that `x-amz-date` is within 5 minutes of Busbar's clock and matches
   the credential scope's date. Before hashing the body, it checks that all signed headers are
   present and the declared payload hash is 64 hex digits in either case. Before asking for the
   credential, it checks that the body's SHA-256 equals the signed `x-amz-content-sha256`.
 - Repeated `Credential`, `SignedHeaders` or `Signature` parameters and impossible calendar dates
-  are refused. SigV4 verdicts strip the caller's authorization and any session-token header.
+  are refused. The `authorization` header (for the `AWS4-HMAC-SHA256` scheme) and the
+  `x-amz-security-token` header (unconditionally) are declared credential carriers, so Busbar
+  strips them before forwarding upstream whatever the verdict.
 - Every occurrence of a signed header must be readable as visible ASCII or tabs; an unreadable
   duplicate refuses verification instead of being omitted from the signed value.
 - The signature is recomputed the AWS way (as above, the credential scope's service choosing the
   S3 rule or not; a repeated signed header is all its values, comma-joined in order) with the
-  credential busbar issued under the AccessKeyId (`ISSUED_WANTED`, kind `sigv4`: the plugin asks and
-  is called again with the secret), compared in constant time. An unknown AccessKeyId is checked against a fixed dummy secret in equal time. Only a
-  verified signature over a live credential admits; the identity's subject is the AccessKeyId.
+  credential Busbar issued under the AccessKeyId (`ISSUED_WANTED`, kind `sigv4`: the plugin asks
+  and is called again with the secret), compared in constant time. An unknown, disabled or revoked
+  AccessKeyId is checked against a fixed dummy secret in equal time. Only a verified signature over
+  a live credential admits; the identity's subject is the AccessKeyId, and the verdict is never
+  cached.
+- Busbar issues `sigv4` credentials in the AWS long-term key shape: `AKIA` followed by 16 of
+  `A-Z0-9` (20 characters), with a 40-character secret over the base64 alphabet.
+
+## Security
+
+- **Fail closed.** A credential that cannot sign, a request that cannot be signed, or a signature
+  no header may carry refuses the call; a request is never sent unsigned. Every inbound failure is
+  the same opaque 401.
+- **No secret retention.** The binding's own credential is read through Busbar's custody on every
+  call that signs with it; a lent caller credential is used for its one request only. The only
+  held key material is the operator credential's per-day signing key, matched by a SHA-256
+  fingerprint (never a copy of the secret) and wiped on replacement and on drop.
+- **No crypto of its own.** HMAC-SHA256 and SHA-256 are the host's; the crates are
+  `#![forbid(unsafe_code)]`, hold no process-global state, and the cdylib exports exactly one
+  symbol, `busbar_plugin`.
+- **Logs never carry secrets.** Refusals and diagnostics omit signatures, secrets, session tokens
+  and credential bytes.
+
+Plugin signing and verification are described in Busbar's
+[verification guide](https://github.com/GetBusbar/busbar/blob/main/docs/verify.md) and
+[plugin documentation](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md). Report
+vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## Build
 
@@ -139,14 +235,12 @@ This writes `target/release/libbusbar_auth_sigv4_plugin.so` with Cargo's default
 
 ## Tests
 
-Use the GitLab CI `test` job for the full suite. It builds the dropped-in library and fetches the
-core packer and test harness at the revision in `.busbar-ref`.
-
-To reproduce the tests, build the library as above on native Linux. The harness accepts
-`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. Use the executable
-`busbar-plugin-pack-<arch>` and `busbar-testharness-<arch>` files from core's
-`busbar-dev-build/<revision>` package that match your architecture and the `.busbar-ref` revision.
-Supply their absolute paths.
+The Cargo test suite does not build the dropped-in library: its admission test requires an
+already-built library supplied through `BUSBAR_PLUGIN_CDYLIB`, and uses Busbar core's plugin packer
+and test harness at the Busbar core tag named in `.busbar-ref`. To run it, first build the library
+as above on native Linux. The harness accepts `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
+Supply absolute paths to `busbar-plugin-pack` and `busbar-testharness` executables built from that
+tag for your architecture:
 
 ```bash
 BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_sigv4_plugin.so" \
@@ -155,12 +249,22 @@ BUSBAR_TEST_HARNESS_BIN=/absolute/path/to/busbar-testharness \
   cargo test --release --workspace --all-features --locked
 ```
 
-The kind conformance cases (`testing/conformance/cases.toml`) run through `busbar-plugin-conformance --kind auth` (busbar-release's plugin conformance runner, published with its release tools) against the built image. The admission test packages the
-built library, signs it with a fixture key, and checks that the core harness admits it. No live
-backend is needed.
+This does not run the conformance suites, which have their own runners listed in
+`testing/conformance/suites.tsv`: the `kind-auth` suite, and `testing/conformance/aws-sigv4.sh`,
+which fetches the pinned AWS v4 signing vectors and runs the `#[ignore]`d `aws_sigv4_vectors` test
+explicitly. The kind conformance cases in `testing/conformance/cases.toml` exercise inbound verification
+(signed requests judged against an issued credential, tampered bodies, `UNSIGNED-PAYLOAD`,
+non-SigV4 schemes), config migration and `open` refusals against the built image. Requests are
+signed by an independent fixture signer checked against the AWS IAM test vector. The admission
+test packages the built library, signs it with a fixture key, and checks that the core harness
+admits it. No live AWS backend is needed.
 
 On Unix, `testing/native/prepare.sh` checks that `BUSBAR_BIN` is an absolute path to an existing
 regular file that the current user can execute. Set it to the pinned core's `busbar` executable.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

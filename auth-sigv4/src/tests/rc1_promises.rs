@@ -13,9 +13,8 @@
 
 #![allow(non_snake_case)] // promise_<what>__<clause> names: the double underscore separates the promise from its clause.
 
-use ring::{digest, hmac};
-
 use super::*;
+use crate::crypto::reference::{hmac_sha256, sha256};
 use crate::recipe::Aws4Request;
 use crate::text::Page;
 
@@ -23,9 +22,9 @@ const HOST: &str = "svc.us-east-1.amazonaws.com";
 const AMZ_DATE: &str = "20150830T123600Z";
 const DATE: &str = "20150830";
 
-/// Lowercase hex SHA-256, computed with `ring` directly.
+/// Lowercase hex SHA-256, computed with the test reference directly.
 fn independent_sha256_hex(data: &[u8]) -> String {
-    hex::encode(digest::digest(&digest::SHA256, data))
+    hex::encode(sha256(data))
 }
 
 /// The SigV4 signature of `canonical_request` under the AWS example secret, scoped to `DATE`/us-east-1/svc,
@@ -35,14 +34,11 @@ fn independent_signature(canonical_request: &str) -> String {
         "AWS4-HMAC-SHA256\n{AMZ_DATE}\n{DATE}/us-east-1/svc/aws4_request\n{}",
         independent_sha256_hex(canonical_request.as_bytes())
     );
-    let mut key = hmac::Key::new(hmac::HMAC_SHA256, format!("AWS4{SECRET}").as_bytes());
+    let mut key = format!("AWS4{SECRET}").into_bytes();
     for part in [DATE, "us-east-1", "svc", "aws4_request"] {
-        key = hmac::Key::new(
-            hmac::HMAC_SHA256,
-            hmac::sign(&key, part.as_bytes()).as_ref(),
-        );
+        key = hmac_sha256(&key, part.as_bytes()).to_vec();
     }
-    hex::encode(hmac::sign(&key, string_to_sign.as_bytes()).as_ref())
+    hex::encode(hmac_sha256(&key, string_to_sign.as_bytes()))
 }
 
 /// The `Authorization` value the specification gives for `canonical_request` and its `SignedHeaders` list.

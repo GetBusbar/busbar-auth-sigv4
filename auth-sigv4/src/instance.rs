@@ -136,6 +136,17 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
     let params = settings_style::params(&bag).map_err(|refusals| {
         Fail::refused_format(refused::R_CONFIG, format_args!("{}", Lines(&refusals)))
     })?;
+    if let Some(c) = parsed.credential {
+        if c.n == 0 || c.n > 65_535 {
+            return Err(Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE));
+        }
+    }
+    if eventstream && parsed.credential.is_none() {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            signing::NO_OWN_CREDENTIAL,
+        ));
+    }
     let canonical = if dropped_legacy {
         Some(
             migrate::settle(env, &style, &bag, parsed.credential, opening)

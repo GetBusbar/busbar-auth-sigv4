@@ -16,6 +16,7 @@ tar -xzf "$archive" -C "$scratch" "$suite"
 export AWS_SIGV4_VECTORS="$scratch/$suite"
 
 status=fail
+rm -f "$CONFORMANCE_OUT/report.json"
 if "${BUSBAR_CARGO:-cargo}" test --locked -p busbar-auth-sigv4 --lib \
     inbound::aws_vectors::aws_sigv4_vectors -- --exact --ignored --nocapture &&
     test -s "$CONFORMANCE_OUT/report.json"; then

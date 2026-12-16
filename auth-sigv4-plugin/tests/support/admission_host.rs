@@ -8,7 +8,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use sha2::{Digest, Sha256};
+#[path = "sha256.rs"]
+pub(crate) mod sha256;
+use sha256::Sha256;
 
 fn fetch(base: &str, file: &str, out: &Path) {
     let token = std::env::var("CI_JOB_TOKEN").expect("CI supplies artifact read access");
@@ -20,6 +22,12 @@ fn fetch(base: &str, file: &str, out: &Path) {
             "--fail",
             "--silent",
             "--show-error",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "120",
             "--proto",
             "=https",
         ])

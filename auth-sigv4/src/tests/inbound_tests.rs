@@ -153,6 +153,16 @@ fn signed_fixture(
     (parsed, headers, payload_hash)
 }
 
+/// The amzdate every [`std_signed`] fixture is signed at: AWS's example timestamp.
+const STD_AMZDATE: &str = "20150830T123600Z";
+
+/// [`signed_fixture`] for `us-east-1`/`acme-svc` at [`STD_AMZDATE`], plus that stamp's epoch.
+fn std_signed(secret: &str) -> (ParsedAuthHeader, Vec<(String, String)>, String, u64) {
+    let (parsed, headers, payload_hash) =
+        signed_fixture(secret, "us-east-1", "acme-svc", STD_AMZDATE, "20150830");
+    (parsed, headers, payload_hash, parse_amz_date(STD_AMZDATE).unwrap())
+}
+
 fn inbound<'a>(
     headers: &'a [(String, String)],
     payload_hash: &'a str,
@@ -414,11 +424,8 @@ fn test_parse_amz_date_refuses_signs_spaces_non_ascii_case_and_pre_1970() {
 #[test]
 fn test_verify_inbound_sigv4_roundtrip_accepts() {
     let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
-    let req = inbound(&headers, &ph, amzdate);
+    let (parsed, headers, ph, now) = std_signed(secret);
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Ok(())
@@ -583,16 +590,8 @@ fn test_verify_inbound_sigv4_quoted_spaces_are_signed_collapsed() {
 
 #[test]
 fn test_verify_inbound_sigv4_wrong_secret_rejected() {
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (parsed, headers, ph) = signed_fixture(
-        "the-real-secret",
-        "us-east-1",
-        "acme-svc",
-        amzdate,
-        "20150830",
-    );
-    let req = inbound(&headers, &ph, amzdate);
+    let (parsed, headers, ph, now) = std_signed("the-real-secret");
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, "a-DIFFERENT-secret", now),
         Err(VerifyError::SignatureMismatch)
@@ -602,15 +601,12 @@ fn test_verify_inbound_sigv4_wrong_secret_rejected() {
 #[test]
 fn test_verify_inbound_sigv4_tampered_signature_rejected() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (mut parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (mut parsed, headers, ph, now) = std_signed(secret);
     let mut sig = parsed.signature.clone();
     let last = sig.pop().unwrap();
     sig.push(if last == '0' { '1' } else { '0' });
     parsed.signature = sig;
-    let req = inbound(&headers, &ph, amzdate);
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignatureMismatch)
@@ -620,17 +616,14 @@ fn test_verify_inbound_sigv4_tampered_signature_rejected() {
 #[test]
 fn test_verify_inbound_sigv4_tampered_body_payload_hash_rejected() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (parsed, mut headers, _ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (parsed, mut headers, _ph, now) = std_signed(secret);
     let tampered = sha256_hex(b"{\"evil\":true}");
     for h in headers.iter_mut() {
         if h.0 == X_AMZ_CONTENT_SHA256 {
             h.1 = tampered.clone();
         }
     }
-    let req = inbound(&headers, &tampered, amzdate);
+    let req = inbound(&headers, &tampered, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignatureMismatch)
@@ -640,11 +633,8 @@ fn test_verify_inbound_sigv4_tampered_body_payload_hash_rejected() {
 #[test]
 fn test_verify_inbound_sigv4_expired_date_rejected() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let signed_epoch = parse_amz_date(amzdate).unwrap();
-    let (parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
-    let req = inbound(&headers, &ph, amzdate);
+    let (parsed, headers, ph, signed_epoch) = std_signed(secret);
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch + 301),
         Err(VerifyError::Expired)
@@ -658,15 +648,12 @@ fn test_verify_inbound_sigv4_expired_date_rejected() {
 #[test]
 fn test_verify_inbound_sigv4_signed_header_missing_rejected() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (parsed, headers, ph, now) = std_signed(secret);
     let pruned: Vec<(String, String)> = headers
         .into_iter()
         .filter(|(k, _)| k != X_AMZ_DATE)
         .collect();
-    let req = inbound(&pruned, &ph, amzdate);
+    let req = inbound(&pruned, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignedHeadersMismatch)
@@ -720,12 +707,9 @@ fn test_verify_inbound_sigv4_host_must_be_signed() {
 #[test]
 fn test_verify_inbound_sigv4_datestamp_must_match_amzdate() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (mut parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (mut parsed, headers, ph, now) = std_signed(secret);
     parsed.datestamp = "20150831".to_string();
-    let req = inbound(&headers, &ph, amzdate);
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::MalformedAuthorization)
@@ -734,16 +718,8 @@ fn test_verify_inbound_sigv4_datestamp_must_match_amzdate() {
 
 #[test]
 fn test_verify_inbound_sigv4_unknown_key_dummy_secret_is_signature_mismatch() {
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (parsed, headers, ph) = signed_fixture(
-        "a-real-tenant-secret",
-        "us-east-1",
-        "acme-svc",
-        amzdate,
-        "20150830",
-    );
-    let req = inbound(&headers, &ph, amzdate);
+    let (parsed, headers, ph, now) = std_signed("a-real-tenant-secret");
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, DUMMY_SECRET, now),
         Err(VerifyError::SignatureMismatch)
@@ -779,12 +755,9 @@ fn test_parse_authorization_header_rejects_five_part_credential_with_wrong_termi
 #[test]
 fn test_verify_inbound_sigv4_signed_headers_claim_stripped_rejected() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (mut parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (mut parsed, headers, ph, now) = std_signed(secret);
     parsed.signed_headers = "host;x-amz-date".to_string();
-    let req = inbound(&headers, &ph, amzdate);
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignatureMismatch)
@@ -794,12 +767,9 @@ fn test_verify_inbound_sigv4_signed_headers_claim_stripped_rejected() {
 #[test]
 fn test_verify_inbound_sigv4_signed_headers_wrong_sort_rejected() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (mut parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (mut parsed, headers, ph, now) = std_signed(secret);
     parsed.signed_headers = "x-amz-date;x-amz-content-sha256;host".to_string();
-    let req = inbound(&headers, &ph, amzdate);
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignedHeadersMismatch)
@@ -809,11 +779,8 @@ fn test_verify_inbound_sigv4_signed_headers_wrong_sort_rejected() {
 #[test]
 fn test_verify_inbound_sigv4_exact_skew_boundary_accepted() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let signed_epoch = parse_amz_date(amzdate).unwrap();
-    let (parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
-    let req = inbound(&headers, &ph, amzdate);
+    let (parsed, headers, ph, signed_epoch) = std_signed(secret);
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, signed_epoch + 300),
         Ok(())
@@ -827,10 +794,7 @@ fn test_verify_inbound_sigv4_exact_skew_boundary_accepted() {
 #[test]
 fn test_verify_inbound_sigv4_missing_date_rejected() {
     let secret = "the-real-secret";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (parsed, headers, ph, now) = std_signed(secret);
     let req = InboundRequest {
         method: "POST",
         canonical_uri: "/model/acme.model-1/converse",
@@ -2133,12 +2097,9 @@ fn a_repeated_name_signed_headers_list_is_rejected_by_judge() {
 #[test]
 fn a_mixed_case_signed_headers_list_is_refused_before_the_signature_compare() {
     let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (mut parsed, headers, ph) =
-        signed_fixture(secret, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (mut parsed, headers, ph, now) = std_signed(secret);
     parsed.signed_headers = "Host;x-amz-content-sha256;x-amz-date".to_string();
-    let req = inbound(&headers, &ph, amzdate);
+    let req = inbound(&headers, &ph, STD_AMZDATE);
     assert_eq!(
         verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
         Err(VerifyError::SignedHeadersMismatch)
@@ -2922,15 +2883,12 @@ fn judge_second_pass_does_not_repeat_date_and_signed_header_validation() {
         Judgement::Identity(AKID)
     );
 
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let (mut parsed, headers, ph) =
-        signed_fixture(SECRET, "us-east-1", "acme-svc", amzdate, "20150830");
+    let (mut parsed, headers, ph, now) = std_signed(SECRET);
     assert_eq!(
         verify_inbound_sigv4(
             &Reference,
             &parsed,
-            &inbound(&headers, &ph, amzdate),
+            &inbound(&headers, &ph, STD_AMZDATE),
             SECRET,
             now + CLOCK_SKEW_SECS + 1
         ),
@@ -2941,7 +2899,7 @@ fn judge_second_pass_does_not_repeat_date_and_signed_header_validation() {
         verify_inbound_sigv4(
             &Reference,
             &parsed,
-            &inbound(&headers, &ph, amzdate),
+            &inbound(&headers, &ph, STD_AMZDATE),
             SECRET,
             now
         ),

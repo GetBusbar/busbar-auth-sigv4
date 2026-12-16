@@ -81,15 +81,14 @@ fn format_amz_time_known_epochs_table() {
 
 #[test]
 fn canonicalize_header_value_ascii_space_only() {
-    use ring::{digest, hmac};
+    use crate::crypto::reference::{hmac_sha256, sha256};
     let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
     let payload_hash = sha256_hex(b"");
 
-    let mac = |key: &[u8], bytes: &[u8]| hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), bytes);
-    let date = mac(format!("AWS4{secret}").as_bytes(), b"20150830");
-    let region = mac(date.as_ref(), b"us-east-1");
-    let service = mac(region.as_ref(), b"iam");
-    let key = mac(service.as_ref(), b"aws4_request");
+    let date = hmac_sha256(format!("AWS4{secret}").as_bytes(), b"20150830");
+    let region = hmac_sha256(&date, b"us-east-1");
+    let service = hmac_sha256(&region, b"iam");
+    let key = hmac_sha256(&service, b"aws4_request");
     for (raw, canonical) in [
         ("a   b    c", "a b c"),
         ("  a b c  ", "a b c"),
@@ -105,11 +104,11 @@ fn canonicalize_header_value_ascii_space_only() {
         let request = format!(
             "GET\n/\n\nhost:iam.amazonaws.com\nx-custom:{canonical}\n\nhost;x-custom\n{payload_hash}"
         );
-        let hash = hex::encode(digest::digest(&digest::SHA256, request.as_bytes()));
+        let hash = hex::encode(sha256(request.as_bytes()));
         let to_sign = format!(
             "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/iam/aws4_request\n{hash}"
         );
-        let expected = hex::encode(mac(key.as_ref(), to_sign.as_bytes()).as_ref());
+        let expected = hex::encode(hmac_sha256(&key, to_sign.as_bytes()));
         let (actual, names) = sign_v4(
             secret,
             "us-east-1",

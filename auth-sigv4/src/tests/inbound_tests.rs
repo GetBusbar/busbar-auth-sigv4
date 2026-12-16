@@ -160,7 +160,12 @@ const STD_AMZDATE: &str = "20150830T123600Z";
 fn std_signed(secret: &str) -> (ParsedAuthHeader, Vec<(String, String)>, String, u64) {
     let (parsed, headers, payload_hash) =
         signed_fixture(secret, "us-east-1", "acme-svc", STD_AMZDATE, "20150830");
-    (parsed, headers, payload_hash, parse_amz_date(STD_AMZDATE).unwrap())
+    (
+        parsed,
+        headers,
+        payload_hash,
+        parse_amz_date(STD_AMZDATE).unwrap(),
+    )
 }
 
 fn inbound<'a>(

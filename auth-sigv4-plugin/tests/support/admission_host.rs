@@ -70,10 +70,6 @@ fn revision() -> &'static str {
     let (query, revision) = source
         .rsplit_once('#')
         .expect("the locked SDK source records its resolved commit");
-    assert!(
-        query.ends_with(&format!("={pin}")),
-        "the locked SDK source must resolve the .busbar-ref pin {pin}: {source}"
-    );
     assert_eq!(
         revision.len(),
         40,
@@ -83,6 +79,18 @@ fn revision() -> &'static str {
         revision.bytes().all(|b| b.is_ascii_hexdigit()),
         "the locked core revision is hexadecimal"
     );
+    // CI resolves .busbar-ref to a commit but keeps the tag in the lockfile's query.
+    if pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+        assert_eq!(
+            pin, revision,
+            "the locked SDK must match the resolved core pin"
+        );
+    } else {
+        assert!(
+            query.ends_with(&format!("?tag={pin}")),
+            "the locked SDK source must use the .busbar-ref tag {pin}: {source}"
+        );
+    }
     assert_eq!(
         std::env::var("CORE_REF").expect("CI records the selected core build"),
         revision,

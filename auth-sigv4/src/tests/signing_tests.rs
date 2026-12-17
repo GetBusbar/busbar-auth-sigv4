@@ -76,15 +76,17 @@ fn session_token_is_sent_and_signed_over_the_writer_header_set() {
     ];
     let (signature, signed_headers) = crate::fixtures::sign_v4(
         SECRET,
-        "us-east-1",
-        "iam",
-        "POST",
-        "/model/m/converse",
-        "",
-        &signed_over,
-        &hash,
-        "20150830T123600Z",
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "iam",
+            method: "POST",
+            canonical_uri: "/model/m/converse",
+            canonical_query: "",
+            headers: &signed_over,
+            payload_hash: &hash,
+            amzdate: "20150830T123600Z",
+            datestamp: "20150830",
+        },
     );
     assert_eq!(
         signed_headers,
@@ -128,15 +130,17 @@ fn sent_amz_headers_are_signed_and_never_override_the_signers_own() {
     ];
     let (signature, signed_headers) = crate::fixtures::sign_v4(
         SECRET,
-        "us-east-1",
-        "iam",
-        "POST",
-        "/model/m/converse",
-        "",
-        &signed_over,
-        &hash,
-        "20150830T123600Z",
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "iam",
+            method: "POST",
+            canonical_uri: "/model/m/converse",
+            canonical_query: "",
+            headers: &signed_over,
+            payload_hash: &hash,
+            amzdate: "20150830T123600Z",
+            datestamp: "20150830",
+        },
     );
     assert_eq!(
         signed_headers,

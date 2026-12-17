@@ -10,21 +10,33 @@ fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
+/// The request the independent fixture signer signs, already canonical.
+pub struct Request<'a, H> {
+    pub region: &'a str,
+    pub service: &'a str,
+    pub method: &'a str,
+    pub canonical_uri: &'a str,
+    pub canonical_query: &'a str,
+    pub headers: &'a [(H, H)],
+    pub payload_hash: &'a str,
+    pub amzdate: &'a str,
+    pub datestamp: &'a str,
+}
+
 /// Independent fixture signer. Callers provide fixed, already canonical, unique header names
 /// and values: this deliberately does not use the production SDK's canonicalizer or signer.
-#[allow(clippy::too_many_arguments)]
-pub fn sign_v4<H: AsRef<str>>(
-    secret: &str,
-    region: &str,
-    service: &str,
-    method: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    headers: &[(H, H)],
-    payload_hash: &str,
-    amzdate: &str,
-    datestamp: &str,
-) -> (String, String) {
+pub fn sign_v4<H: AsRef<str>>(secret: &str, request: &Request<'_, H>) -> (String, String) {
+    let Request {
+        region,
+        service,
+        method,
+        canonical_uri,
+        canonical_query,
+        headers,
+        payload_hash,
+        amzdate,
+        datestamp,
+    } = *request;
     let mut headers = headers
         .iter()
         .map(|(k, v)| (k.as_ref(), v.as_ref()))
@@ -76,22 +88,24 @@ fn fixture_signer_matches_the_existing_aws_iam_vector() {
     let hash = hex::encode(sha256_digest(b""));
     let (signature, names) = sign_v4(
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-        "us-east-1",
-        "iam",
-        "GET",
-        "/",
-        "Action=ListUsers&Version=2010-05-08",
-        &[
-            (
-                "content-type",
-                "application/x-www-form-urlencoded; charset=utf-8",
-            ),
-            ("host", "iam.amazonaws.com"),
-            ("x-amz-date", "20150830T123600Z"),
-        ],
-        &hash,
-        "20150830T123600Z",
-        "20150830",
+        &Request {
+            region: "us-east-1",
+            service: "iam",
+            method: "GET",
+            canonical_uri: "/",
+            canonical_query: "Action=ListUsers&Version=2010-05-08",
+            headers: &[
+                (
+                    "content-type",
+                    "application/x-www-form-urlencoded; charset=utf-8",
+                ),
+                ("host", "iam.amazonaws.com"),
+                ("x-amz-date", "20150830T123600Z"),
+            ],
+            payload_hash: &hash,
+            amzdate: "20150830T123600Z",
+            datestamp: "20150830",
+        },
     );
     assert_eq!(names, "content-type;host;x-amz-date");
     assert_eq!(

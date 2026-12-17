@@ -17,71 +17,22 @@ pub(crate) fn signing_key(secret: &str, datestamp: &str, region: &str, service: 
     key
 }
 
-/// Compute the SigV4 signature hex + the `SignedHeaders` string through the owner recipe
-/// (`headers` as (name, value) pairs; the owner canonicalizes them).
-#[allow(clippy::too_many_arguments)]
+/// Compute the SigV4 signature hex + the `SignedHeaders` string of `request` through the owner
+/// recipe (`request.headers` as (name, value) pairs; the owner canonicalizes them).
 pub(crate) fn sign_v4<H: AsRef<str>>(
     secret: &str,
-    region: &str,
-    service: &str,
-    method: &str,
-    canonical_uri: &str,
-    canonical_querystring: &str,
-    headers: &[(H, H)],
-    payload_hash: &str,
-    amzdate: &str,
-    datestamp: &str,
+    request: &Aws4Request<'_, H>,
 ) -> (String, String) {
-    let headers = headers
-        .iter()
-        .map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned()))
-        .collect::<Vec<_>>();
-    let key = signing_key(secret, datestamp, region, service);
-    sign_v4_with_key(
-        &key,
-        region,
-        service,
-        method,
-        canonical_uri,
-        canonical_querystring,
-        &headers,
-        payload_hash,
-        amzdate,
-        datestamp,
-    )
+    let key = signing_key(secret, request.datestamp, request.region, request.service);
+    sign_v4_with_key(&key, request)
 }
 
-/// Sign under a pre-derived day `key` for fixture comparisons.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sign_v4_with_key(
+/// Sign `request` under a pre-derived day `key` for fixture comparisons.
+pub(crate) fn sign_v4_with_key<H: AsRef<str>>(
     key: &Key32,
-    region: &str,
-    service: &str,
-    method: &str,
-    canonical_uri: &str,
-    canonical_querystring: &str,
-    headers: &[(String, String)],
-    payload_hash: &str,
-    amzdate: &str,
-    datestamp: &str,
+    request: &Aws4Request<'_, H>,
 ) -> (String, String) {
-    let signed = recipe::sign(
-        &Reference,
-        key,
-        &Aws4Request {
-            region,
-            service,
-            method,
-            canonical_uri,
-            canonical_query: canonical_querystring,
-            headers,
-            payload_hash,
-            amzdate,
-            datestamp,
-        },
-        None,
-    )
-    .expect("the fixture signs");
+    let signed = recipe::sign(&Reference, key, request, None).expect("the fixture signs");
     (signed.signature, signed.signed_headers)
 }
 

@@ -116,5 +116,18 @@ fn the_config_schema_matches_the_config_judgement() {
         ),
         (json!({"stile": "sigv4"}), false, false),
         (Value::Null, false, false),
+        // An explicit null is the key left out, in the schema as in `read`.
+        (json!({"style": null}), true, true),
+        (
+            json!({"style": null, "credential": null, "settings": null}),
+            true,
+            true,
+        ),
+        (
+            json!({"style": "sigv4", "credential": null, "settings": {"service": "s3"}}),
+            true,
+            true,
+        ),
+        (json!({"style": "sigv4", "settings": null}), true, false),
     ]);
 }

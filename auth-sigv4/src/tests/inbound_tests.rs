@@ -2655,6 +2655,51 @@ fn many_signed_headers_are_selected_in_near_linear_time() {
     });
 }
 
+/// The shipped selection in `judge` (not the test-only verifier above) stays near-linear: a
+/// correctly signed request naming tens of thousands of present signed headers is admitted quickly.
+#[test]
+fn judge_selects_many_signed_headers_in_near_linear_time() {
+    const N: usize = 20_000;
+    let body: &[u8] = b"{\"x\":1}";
+    let (amzdate, datestamp) = format_amz_time(NOW);
+    let payload_hash = sha256_hex(body);
+    let mut headers: Vec<(String, String)> = (0..N)
+        .map(|i| (format!("X-H{i:05}"), format!("v{i}")))
+        .collect();
+    headers.push(("host".to_string(), "svc.example".to_string()));
+    headers.push((X_AMZ_CONTENT_SHA256.to_string(), payload_hash.clone()));
+    headers.push((X_AMZ_DATE.to_string(), amzdate.clone()));
+    headers.reverse();
+    let (sig, signed_headers) = sign_v4(
+        SECRET,
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: &uri_encode_path(PATH),
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate: &amzdate,
+            datestamp: &datestamp,
+        },
+    );
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
+         SignedHeaders={signed_headers}, Signature={sig}"
+    );
+    let mut lines = vec![("authorization".to_string(), auth)];
+    lines.extend(headers);
+    let started = clock_start();
+    let judged = run(&lines, None, Some(body), &mut Fake::default());
+    let elapsed = clock_since(started);
+    assert_eq!(judged, Judgement::Identity(AKID));
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "judging {N} signed headers took {elapsed:?}"
+    );
+}
+
 /// A `SignedHeaders` name that is not ASCII is refused, even when the signature is real: the
 /// signer lowercases it (Unicode), so the list the client states is not the list it signed.
 #[test]

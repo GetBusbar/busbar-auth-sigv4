@@ -51,15 +51,37 @@ fn fetch(base: &str, file: &str, out: &Path) {
     );
 }
 
+/// The core commit the SDK resolved to: `.busbar-ref` names a tag (or commit), and Cargo.lock
+/// records the commit that pin resolved to for `busbar-plugin-sdk`.
 fn revision() -> &'static str {
-    let revision = include_str!("../../../.busbar-ref")
+    let pin = include_str!("../../../.busbar-ref")
         .split_whitespace()
         .next()
-        .expect("the core pin contains its revision");
-    assert_eq!(revision.len(), 40, "the core pin is a full commit");
+        .expect("the core pin contains its tag or revision");
+    let sdk = include_str!("../../../Cargo.lock")
+        .split("[[package]]")
+        .find(|block| block.contains("\nname = \"busbar-plugin-sdk\"\n"))
+        .expect("Cargo.lock locks the plugin SDK");
+    let source = sdk
+        .lines()
+        .find_map(|line| line.strip_prefix("source = \"git+"))
+        .and_then(|source| source.strip_suffix('"'))
+        .expect("the plugin SDK is locked to a git source");
+    let (query, revision) = source
+        .rsplit_once('#')
+        .expect("the locked SDK source records its resolved commit");
+    assert!(
+        query.ends_with(&format!("={pin}")),
+        "the locked SDK source must resolve the .busbar-ref pin {pin}: {source}"
+    );
+    assert_eq!(
+        revision.len(),
+        40,
+        "the locked core revision is a full commit"
+    );
     assert!(
         revision.bytes().all(|b| b.is_ascii_hexdigit()),
-        "the core pin is hexadecimal"
+        "the locked core revision is hexadecimal"
     );
     assert_eq!(
         std::env::var("CORE_REF").expect("CI records the selected core build"),

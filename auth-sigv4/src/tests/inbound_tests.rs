@@ -2142,7 +2142,7 @@ fn a_mixed_case_signed_headers_list_is_refused_before_the_signature_compare() {
 }
 
 /// A `Request`'s `Debug` names its header lines and never prints their values: the Authorization
-/// signature and the session token ride in them.
+/// signature and the session token ride in them, and the query and body carry credentials too.
 #[test]
 fn a_requests_debug_names_its_lines_but_prints_no_value() {
     let req = Request {
@@ -2160,10 +2160,21 @@ fn a_requests_debug_names_its_lines_but_prints_no_value() {
         now: NOW,
         authority: b"",
     };
-    let printed = format!("{req:?}");
+    let printed = format!("{req:?} {req:#?}");
     for secret in ["SECRETTOK", "SIGSECRET", "BODYSECRET", "QUERYSECRET"] {
         assert!(!printed.contains(secret), "{secret} leaked: {printed}");
+        let decimal = secret
+            .bytes()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            !printed.contains(&decimal),
+            "{secret} decimal bytes leaked: {printed}"
+        );
     }
+    assert!(printed.contains("<redacted>"), "{printed}");
+    assert!(printed.contains("body_len: Some(10)"), "{printed}");
     assert!(printed.contains("x-amz-security-token"), "{printed}");
     assert!(printed.contains("POST"), "{printed}");
 }
@@ -2591,57 +2602,56 @@ fn every_s3_signing_name_is_judged_over_its_path_encoded_once() {
 
 /// The signed headers are selected from the request in time that grows with the request, not with
 /// the product of the signed names and the header lines: an unauthenticated request naming tens of
-/// thousands of signed headers is selected (and here, being correctly signed, verified) quickly.
-/// The wire carries the lines in reverse order and in upper case; each signed value is still found.
+/// thousands of signed headers is selected (and here, being correctly signed, verified) by `judge`
+/// quickly. The wire carries the lines in reverse order and in upper case; each signed value is
+/// still found.
 #[test]
 fn many_signed_headers_are_selected_in_near_linear_time() {
     const N: usize = 20_000;
-    let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let payload_hash = sha256_hex(b"{\"x\":1}");
+    let body = br#"{"x":1}"#;
+    let (amzdate, datestamp) = format_amz_time(NOW);
+    let payload_hash = sha256_hex(body);
     let mut headers: Vec<(String, String)> = (0..N)
         .map(|i| (format!("X-H{i:05}"), format!("v{i}")))
         .collect();
     headers.push(("host".to_string(), "svc.example".to_string()));
     headers.push((X_AMZ_CONTENT_SHA256.to_string(), payload_hash.clone()));
-    headers.push((X_AMZ_DATE.to_string(), amzdate.to_string()));
+    headers.push((X_AMZ_DATE.to_string(), amzdate.clone()));
     headers.reverse();
     let (sig, signed_headers) = sign_v4(
-        secret,
+        SECRET,
         &Aws4Request {
             region: "us-east-1",
             service: "svc",
             method: "POST",
-            canonical_uri: "/v1/x",
+            canonical_uri: &uri_encode_path(PATH),
             canonical_query: "",
             headers: &headers,
             payload_hash: &payload_hash,
-            amzdate,
-            datestamp: "20150830",
+            amzdate: &amzdate,
+            datestamp: &datestamp,
         },
     );
-    let parsed = ParsedAuthHeader {
-        access_key_id: "AKIAEXAMPLE1234567890".to_string(),
-        datestamp: "20150830".to_string(),
-        region: "us-east-1".to_string(),
-        service: "svc".to_string(),
-        signed_headers,
-        signature: sig,
-    };
-    let req = InboundRequest {
-        method: "POST",
-        canonical_uri: "/v1/x",
-        canonical_querystring: "",
-        headers: &headers,
-        payload_hash: &payload_hash,
-        amzdate,
-    };
-    let started = clock_start();
-    assert_eq!(
-        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
-        Ok(())
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
+         SignedHeaders={signed_headers}, Signature={sig}"
     );
+    headers.push(("authorization".to_string(), auth));
+    let req = Request {
+        method: b"POST",
+        path: PATH.as_bytes(),
+        query: None,
+        lines: headers
+            .iter()
+            .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
+            .collect(),
+        body: Some(body),
+        now: NOW,
+        authority: b"",
+    };
+    let mut fake = Fake::default();
+    let started = clock_start();
+    assert_eq!(judge_with(&req, &mut fake), Judgement::Identity(AKID));
     let elapsed = clock_since(started);
     assert!(
         elapsed < std::time::Duration::from_secs(5),

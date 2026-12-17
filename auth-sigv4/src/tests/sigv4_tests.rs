@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::fixtures::{sign_v4, sign_v4_with_key, signing_key};
+use crate::recipe::Aws4Request;
 
 /// [`push_normalized_encoded_path`] over a fresh buffer, as text: the one-pass form the signer runs.
 fn normalize_and_encode(path: &str) -> String {
@@ -111,18 +112,20 @@ fn canonicalize_header_value_ascii_space_only() {
         let expected = hex::encode(hmac_sha256(&key, to_sign.as_bytes()));
         let (actual, names) = sign_v4(
             secret,
-            "us-east-1",
-            "iam",
-            "GET",
-            "/",
-            "",
-            &[
-                ("host".to_string(), "iam.amazonaws.com".to_string()),
-                ("x-custom".to_string(), raw.to_string()),
-            ],
-            &payload_hash,
-            "20150830T123600Z",
-            "20150830",
+            &Aws4Request {
+                region: "us-east-1",
+                service: "iam",
+                method: "GET",
+                canonical_uri: "/",
+                canonical_query: "",
+                headers: &[
+                    ("host".to_string(), "iam.amazonaws.com".to_string()),
+                    ("x-custom".to_string(), raw.to_string()),
+                ],
+                payload_hash: &payload_hash,
+                amzdate: "20150830T123600Z",
+                datestamp: "20150830",
+            },
         );
         assert_eq!(actual, expected, "header value {raw:?}");
         assert_eq!(names, "host;x-custom");
@@ -135,19 +138,21 @@ fn sign_v4_collapses_ascii_space_in_header_value() {
     let mk = |v: &str| {
         sign_v4(
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-            "us-east-1",
-            "iam",
-            "GET",
-            "/",
-            "",
-            &[
-                ("host".to_string(), "iam.amazonaws.com".to_string()),
-                ("x-amz-date".to_string(), "20150830T123600Z".to_string()),
-                ("x-custom".to_string(), v.to_string()),
-            ],
-            &payload_hash,
-            "20150830T123600Z",
-            "20150830",
+            &Aws4Request {
+                region: "us-east-1",
+                service: "iam",
+                method: "GET",
+                canonical_uri: "/",
+                canonical_query: "",
+                headers: &[
+                    ("host".to_string(), "iam.amazonaws.com".to_string()),
+                    ("x-amz-date".to_string(), "20150830T123600Z".to_string()),
+                    ("x-custom".to_string(), v.to_string()),
+                ],
+                payload_hash: &payload_hash,
+                amzdate: "20150830T123600Z",
+                datestamp: "20150830",
+            },
         )
     };
     let (sig_single, _) = mk("a b");
@@ -161,19 +166,21 @@ fn sign_v4_does_not_fold_nbsp_or_tab_in_header_value() {
     let mk = |v: &str| {
         sign_v4(
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-            "us-east-1",
-            "iam",
-            "GET",
-            "/",
-            "",
-            &[
-                ("host".to_string(), "iam.amazonaws.com".to_string()),
-                ("x-amz-date".to_string(), "20150830T123600Z".to_string()),
-                ("x-custom".to_string(), v.to_string()),
-            ],
-            &payload_hash,
-            "20150830T123600Z",
-            "20150830",
+            &Aws4Request {
+                region: "us-east-1",
+                service: "iam",
+                method: "GET",
+                canonical_uri: "/",
+                canonical_query: "",
+                headers: &[
+                    ("host".to_string(), "iam.amazonaws.com".to_string()),
+                    ("x-amz-date".to_string(), "20150830T123600Z".to_string()),
+                    ("x-custom".to_string(), v.to_string()),
+                ],
+                payload_hash: &payload_hash,
+                amzdate: "20150830T123600Z",
+                datestamp: "20150830",
+            },
         )
     };
     let (sig_tab, _) = mk("a\tb");
@@ -204,15 +211,17 @@ fn sign_v4_merges_a_duplicate_header_name_by_comma_joining_its_values() {
     let sign = |headers: &[(String, String)]| {
         sign_v4(
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-            "us-east-1",
-            "iam",
-            "GET",
-            "/",
-            "",
-            headers,
-            &payload_hash,
-            "20150830T123600Z",
-            "20150830",
+            &Aws4Request {
+                region: "us-east-1",
+                service: "iam",
+                method: "GET",
+                canonical_uri: "/",
+                canonical_query: "",
+                headers,
+                payload_hash: &payload_hash,
+                amzdate: "20150830T123600Z",
+                datestamp: "20150830",
+            },
         )
     };
 
@@ -253,15 +262,17 @@ fn sign_v4_matches_aws_published_example() {
     let payload_hash = sha256_hex(b"");
     let (sig, signed) = sign_v4(
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-        "us-east-1",
-        "iam",
-        "GET",
-        "/",
-        "Action=ListUsers&Version=2010-05-08",
-        &headers,
-        &payload_hash,
-        "20150830T123600Z",
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "iam",
+            method: "GET",
+            canonical_uri: "/",
+            canonical_query: "Action=ListUsers&Version=2010-05-08",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate: "20150830T123600Z",
+            datestamp: "20150830",
+        },
     );
     assert_eq!(signed, "content-type;host;x-amz-date");
     assert_eq!(
@@ -291,15 +302,17 @@ fn the_day_key_path_matches_the_aws_published_session_token_vector() {
     ];
     let (sig, signed) = sign_v4_with_key(
         &key,
-        "us-east-1",
-        "service",
-        "POST",
-        "/",
-        "",
-        &headers,
-        &sha256_hex(b""),
-        "20150830T123600Z",
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "service",
+            method: "POST",
+            canonical_uri: "/",
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &sha256_hex(b""),
+            amzdate: "20150830T123600Z",
+            datestamp: "20150830",
+        },
     );
     assert_eq!(signed, "host;x-amz-date;x-amz-security-token");
     assert_eq!(
@@ -409,15 +422,17 @@ fn the_aws_suite_requests_sign_to_the_published_signatures() {
     ] {
         let (got, signed) = sign_v4(
             SECRET,
-            "us-east-1",
-            "service",
-            "GET",
-            &canonical_uri(path, "service"),
-            &canonical_query(query),
-            &headers,
-            &empty,
-            "20150830T123600Z",
-            "20150830",
+            &Aws4Request {
+                region: "us-east-1",
+                service: "service",
+                method: "GET",
+                canonical_uri: &canonical_uri(path, "service"),
+                canonical_query: &canonical_query(query),
+                headers: &headers,
+                payload_hash: &empty,
+                amzdate: "20150830T123600Z",
+                datestamp: "20150830",
+            },
         );
         assert_eq!(signed, "host;x-amz-date", "{name}");
         assert_eq!(got, signature, "{name}");

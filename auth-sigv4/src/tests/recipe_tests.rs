@@ -51,22 +51,24 @@ fn the_session_token_replaces_sent_lines() {
         ("X-Amz-Security-Token".into(), "stale".into()),
         ("x-amz-security-token".into(), "another stale token".into()),
     ];
-    let expected = vec![
+    let expected: Vec<(String, String)> = vec![
         ("host".into(), "example.amazonaws.com".into()),
         ("x-amz-security-token".into(), "token with spaces".into()),
     ];
     let actual = sign(&Reference, &key, &request(&supplied), Some(token)).expect("signs");
     let (expected, _) = sign_v4_with_key(
         &key,
-        "us-east-1",
-        "service",
-        "GET",
-        "/",
-        "",
-        &expected,
-        request(&supplied).payload_hash,
-        "20150830T123600Z",
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "service",
+            method: "GET",
+            canonical_uri: "/",
+            canonical_query: "",
+            headers: &expected,
+            payload_hash: request(&supplied).payload_hash,
+            amzdate: "20150830T123600Z",
+            datestamp: "20150830",
+        },
     );
     assert_eq!(actual.signature, expected);
     assert_eq!(actual.signed_headers, "host;x-amz-security-token");

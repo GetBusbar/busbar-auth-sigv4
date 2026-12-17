@@ -51,15 +51,17 @@ fn verify_header_value(signed_value: &str, sent_value: &str) -> Result<(), Verif
     ];
     let (sig, signed_headers) = sign_v4(
         secret,
-        "us-east-1",
-        "svc",
-        "POST",
-        "/v1/x",
-        "",
-        &signing_view,
-        &payload_hash,
-        amzdate,
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: "/v1/x",
+            canonical_query: "",
+            headers: &signing_view,
+            payload_hash: &payload_hash,
+            amzdate,
+            datestamp: "20150830",
+        },
     );
     let parsed = ParsedAuthHeader {
         access_key_id: "AKIAEXAMPLE1234567890".to_string(),
@@ -132,15 +134,17 @@ fn signed_fixture(
     ];
     let (sig, signed_headers) = sign_v4(
         secret,
-        region,
-        service,
-        "POST",
-        "/model/acme.model-1/converse",
-        "",
-        &headers,
-        &payload_hash,
-        amzdate,
-        datestamp,
+        &Aws4Request {
+            region,
+            service,
+            method: "POST",
+            canonical_uri: "/model/acme.model-1/converse",
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate,
+            datestamp,
+        },
     );
     let parsed = ParsedAuthHeader {
         access_key_id: "AKIAEXAMPLE1234567890".to_string(),
@@ -455,15 +459,17 @@ fn test_verify_inbound_sigv4_repeated_signed_header_is_its_values_comma_joined()
         ];
         let (sig, signed_headers) = sign_v4(
             secret,
-            "us-east-1",
-            "example-service",
-            "POST",
-            "/v1/example/invoke",
-            "",
-            &signing_view,
-            &payload_hash,
-            amzdate,
-            "20150830",
+            &Aws4Request {
+                region: "us-east-1",
+                service: "example-service",
+                method: "POST",
+                canonical_uri: "/v1/example/invoke",
+                canonical_query: "",
+                headers: &signing_view,
+                payload_hash: &payload_hash,
+                amzdate,
+                datestamp: "20150830",
+            },
         );
         let parsed = ParsedAuthHeader {
             access_key_id: "AKIAEXAMPLE1234567890".to_string(),
@@ -677,15 +683,17 @@ fn test_verify_inbound_sigv4_host_must_be_signed() {
     ];
     let (sig, signed_headers) = sign_v4(
         secret,
-        "us-east-1",
-        "acme-svc",
-        "POST",
-        "/x",
-        "",
-        &headers,
-        &payload_hash,
-        amzdate,
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "acme-svc",
+            method: "POST",
+            canonical_uri: "/x",
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate,
+            datestamp: "20150830",
+        },
     );
     let parsed = ParsedAuthHeader {
         access_key_id: "AKID".to_string(),
@@ -1111,15 +1119,17 @@ fn sign_for_host(
     ];
     let (sig, signed_headers) = sign_v4(
         secret,
-        "us-east-1",
-        "svc",
-        "POST",
-        &uri_encode_path(PATH),
-        query.unwrap_or(""),
-        &headers,
-        &payload_hash,
-        &amzdate,
-        &datestamp,
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: &uri_encode_path(PATH),
+            canonical_query: query.unwrap_or(""),
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate: &amzdate,
+            datestamp: &datestamp,
+        },
     );
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={akid}/{datestamp}/us-east-1/svc/aws4_request, \
@@ -1499,6 +1509,14 @@ fn mandatory_signed_fields_and_date_validation_precede_missing_ordinary_headers(
     let req = request_from_lines(&unsigned_date, None, Some(b""), b"");
     assert_prefilter_rejects(&req, "x-amz-date is not signed", None);
 
+    let unsigned_hash = with_line(
+        &lines,
+        "authorization",
+        &auth.replace("x-amz-content-sha256;", ""),
+    );
+    let req = request_from_lines(&unsigned_hash, None, Some(b""), b"");
+    assert_prefilter_rejects(&req, "x-amz-content-sha256 is not signed", None);
+
     let invalid_date = with_line(&lines, X_AMZ_DATE, "not-a-date");
     let req = request_from_lines(&invalid_date, None, Some(b""), b"");
     assert_prefilter_rejects(&req, "missing-date", Some(AKID));
@@ -1731,15 +1749,17 @@ fn a_path_with_a_reserved_byte_is_judged_over_its_double_encoded_canonical_uri()
     ];
     let (sig, signed_headers) = sign_v4(
         SECRET,
-        "us-east-1",
-        "svc",
-        "POST",
-        "/model/acme.model-1%253A0/converse",
-        "",
-        &headers,
-        &payload_hash,
-        &amzdate,
-        &datestamp,
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: "/model/acme.model-1%253A0/converse",
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate: &amzdate,
+            datestamp: &datestamp,
+        },
     );
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
@@ -1782,15 +1802,17 @@ fn judge_path(service: &str, canonical_uri: &str, wire: &str) -> Judgement<'stat
     ];
     let (sig, signed_headers) = sign_v4(
         SECRET,
-        "us-east-1",
-        service,
-        "GET",
-        canonical_uri,
-        "",
-        &headers,
-        &payload_hash,
-        &amzdate,
-        &datestamp,
+        &Aws4Request {
+            region: "us-east-1",
+            service,
+            method: "GET",
+            canonical_uri,
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate: &amzdate,
+            datestamp: &datestamp,
+        },
     );
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/{service}/aws4_request, \
@@ -1855,15 +1877,17 @@ fn a_repeated_signed_header_is_judged_over_all_its_values() {
         ];
         let (sig, signed_headers) = sign_v4(
             SECRET,
-            "us-east-1",
-            "svc",
-            "POST",
-            &uri_encode_path(PATH),
-            "",
-            &signing_view,
-            &payload_hash,
-            &amzdate,
-            &datestamp,
+            &Aws4Request {
+                region: "us-east-1",
+                service: "svc",
+                method: "POST",
+                canonical_uri: &uri_encode_path(PATH),
+                canonical_query: "",
+                headers: &signing_view,
+                payload_hash: &payload_hash,
+                amzdate: &amzdate,
+                datestamp: &datestamp,
+            },
         );
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
@@ -1902,15 +1926,17 @@ fn an_unreadable_duplicate_of_a_signed_name_is_never_dropped_from_verification()
     ];
     let (signature, names) = sign_v4(
         SECRET,
-        "us-east-1",
-        "svc",
-        "POST",
-        PATH,
-        "",
-        &signed_lines,
-        &hash,
-        &amzdate,
-        &datestamp,
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: PATH,
+            canonical_query: "",
+            headers: &signed_lines,
+            payload_hash: &hash,
+            amzdate: &amzdate,
+            datestamp: &datestamp,
+        },
     );
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
@@ -1998,15 +2024,17 @@ fn forged_signed_headers(
 
     let (sig, _) = sign_v4(
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-        "us-east-1",
-        "svc",
-        "POST",
-        "/v1/x",
-        "",
-        &own(canon),
-        &payload_hash,
-        &amzdate,
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: "/v1/x",
+            canonical_query: "",
+            headers: &own(canon),
+            payload_hash: &payload_hash,
+            amzdate: &amzdate,
+            datestamp: "20150830",
+        },
     );
     let parsed = ParsedAuthHeader {
         access_key_id: "AKIAEXAMPLE1234567890".to_string(),
@@ -2072,15 +2100,17 @@ fn a_repeated_name_signed_headers_list_is_rejected_by_judge() {
     ];
     let (sig, _) = sign_v4(
         SECRET,
-        "us-east-1",
-        "svc",
-        "POST",
-        &uri_encode_path(PATH),
-        "",
-        &canon,
-        &ph,
-        &amzdate,
-        &datestamp,
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: &uri_encode_path(PATH),
+            canonical_query: "",
+            headers: &canon,
+            payload_hash: &ph,
+            amzdate: &amzdate,
+            datestamp: &datestamp,
+        },
     );
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
@@ -2429,15 +2459,17 @@ fn test_verify_inbound_sigv4_authenticates_retained_request_framing_fields() {
     ]);
     (parsed.signature, parsed.signed_headers) = sign_v4(
         secret,
-        "us-east-1",
-        "svc",
-        "POST",
-        "/model/acme.model-1/converse",
-        "",
-        &headers,
-        &hash,
-        amzdate,
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: "/model/acme.model-1/converse",
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &hash,
+            amzdate,
+            datestamp: "20150830",
+        },
     );
     for name in ["content-length", "connection", "x-proof"] {
         assert!(parsed
@@ -2577,15 +2609,17 @@ fn many_signed_headers_are_selected_in_near_linear_time() {
     headers.reverse();
     let (sig, signed_headers) = sign_v4(
         secret,
-        "us-east-1",
-        "svc",
-        "POST",
-        "/v1/x",
-        "",
-        &headers,
-        &payload_hash,
-        amzdate,
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: "/v1/x",
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate,
+            datestamp: "20150830",
+        },
     );
     let parsed = ParsedAuthHeader {
         access_key_id: "AKIAEXAMPLE1234567890".to_string(),
@@ -2631,15 +2665,17 @@ fn a_non_ascii_signed_header_name_is_refused() {
     ];
     let (sig, signed_by_signer) = sign_v4(
         secret,
-        "us-east-1",
-        "svc",
-        "POST",
-        "/v1/x",
-        "",
-        &headers,
-        &payload_hash,
-        amzdate,
-        "20150830",
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: "/v1/x",
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate,
+            datestamp: "20150830",
+        },
     );
     assert_eq!(
         signed_by_signer,
@@ -2878,6 +2914,17 @@ fn judge_second_pass_does_not_repeat_date_and_signed_header_validation() {
         .expect("verify_inbound_sigv4 body ends before cmp_ascii_ci");
     assert!(verify_body.contains("verify_amz_date("));
     assert!(verify_body.contains("validate_signed_headers("));
+
+    // judge's prefilter already selected the signed lines: the step it calls builds no second
+    // index over them (the recipe sorts them once).
+    let (_, after_checked) = source
+        .split_once("fn verify_checked_inbound_sigv4<")
+        .expect("inbound.rs defines verify_checked_inbound_sigv4");
+    let (checked_body, _) = after_checked
+        .split_once("\n/// `a` against `b`")
+        .expect("verify_checked_inbound_sigv4 body ends before cmp_ascii_ci");
+    assert!(!checked_body.contains("BTreeMap"), "{checked_body}");
+    assert!(!checked_body.contains("SmallVec"), "{checked_body}");
 
     // Behavioral check: judge's second pass still admits valid signed requests, and
     // verify_inbound_sigv4 still validates unchecked dates and signed headers.

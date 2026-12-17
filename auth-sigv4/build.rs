@@ -92,7 +92,33 @@ fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
         Dev,
     }
 
+    /// The dependency section a table header opens and, for a dotted table such as
+    /// `[dependencies.<name>]` or `[target.<cfg>.dependencies.<name>]`, the dependency it declares.
+    fn dep_table(header: &str) -> (Section, Option<&str>) {
+        let mut segments = header.split('.');
+        let section = segments
+            .by_ref()
+            .find_map(|segment| match segment.trim() {
+                "dependencies" | "build-dependencies" => Some(Section::Normal),
+                "dev-dependencies" => Some(Section::Dev),
+                _ => None,
+            })
+            .unwrap_or(Section::Other);
+        let name = segments
+            .next()
+            .map(|name| name.trim().trim_matches(['"', '\'']))
+            .filter(|name| !name.is_empty());
+        (section, name)
+    }
+
+    let active = |section: Section| match section {
+        Section::Normal => true,
+        Section::Dev => include_dev,
+        Section::Other => false,
+    };
     let mut section = Section::Other;
+    // The open dotted dependency table: its key, and its `package = "..."` rename once read.
+    let mut table: Option<(String, Option<String>)> = None;
     let mut deps = BTreeSet::new();
     for raw in manifest.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -100,26 +126,15 @@ fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            let header = line[1..line.len() - 1].trim();
-            section = if header == "dependencies"
-                || header == "build-dependencies"
-                || header.ends_with(".dependencies")
-                || header.ends_with(".build-dependencies")
-            {
-                Section::Normal
-            } else if header == "dev-dependencies" || header.ends_with(".dev-dependencies") {
-                Section::Dev
-            } else {
-                Section::Other
-            };
+            deps.extend(table.take().map(|(key, package)| package.unwrap_or(key)));
+            let (opened, name) = dep_table(line[1..line.len() - 1].trim());
+            section = opened;
+            if active(section) {
+                table = name.map(|name| (name.to_owned(), None));
+            }
             continue;
         }
-        let active = match section {
-            Section::Normal => true,
-            Section::Dev => include_dev,
-            Section::Other => false,
-        };
-        if !active {
+        if !active(section) {
             continue;
         }
         let Some((lhs, rhs)) = line.split_once('=') else {
@@ -129,9 +144,16 @@ fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
         if key.is_empty() {
             continue;
         }
+        if let Some((_, package)) = table.as_mut() {
+            if key == "package" {
+                *package = Some(rhs.trim().trim_matches('"').to_owned());
+            }
+            continue;
+        }
         let pkg = extract_quoted_field(rhs, "package").unwrap_or_else(|| key.to_owned());
         deps.insert(pkg);
     }
+    deps.extend(table.map(|(key, package)| package.unwrap_or(key)));
     deps.into_iter().collect()
 }
 

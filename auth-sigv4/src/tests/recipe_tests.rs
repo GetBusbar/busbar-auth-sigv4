@@ -51,7 +51,7 @@ fn the_session_token_replaces_sent_lines() {
         ("X-Amz-Security-Token".into(), "stale".into()),
         ("x-amz-security-token".into(), "another stale token".into()),
     ];
-    let expected = vec![
+    let expected: Vec<(String, String)> = vec![
         ("host".into(), "example.amazonaws.com".into()),
         ("x-amz-security-token".into(), "token with spaces".into()),
     ];

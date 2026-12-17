@@ -26,7 +26,6 @@
 //! and a bad signature share the same reason. No secret, signature, token or body is logged.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use smallvec::SmallVec;
@@ -348,20 +347,9 @@ pub(crate) fn verify_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
 ) -> Result<(), VerifyError> {
     verify_amz_date(req.amzdate, parsed.datestamp.as_ref(), now)?;
     validate_signed_headers(parsed.signed_headers.as_ref(), |_| {})?;
-    verify_checked_inbound_sigv4(env, parsed, req, secret)
-}
-
-/// Verify an inbound SigV4 signature whose timestamp (`x-amz-date` vs `now` and `datestamp`) and
-/// `SignedHeaders` list have already been validated by the caller.
-fn verify_checked_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
-    env: &impl Env,
-    parsed: &ParsedAuthHeader<S>,
-    req: &InboundRequest<'_, H>,
-    secret: &str,
-) -> Result<(), VerifyError> {
     // Index borrowed lines by ASCII-case-insensitive name and request position in O(n log n).
     // Each validated signed name selects just its own range, in request order.
-    let mut by_name = BTreeMap::new();
+    let mut by_name = std::collections::BTreeMap::new();
     for (position, (name, value)) in req.headers.iter().enumerate() {
         by_name.insert((AsciiCi(name.as_ref()), position), value.as_ref());
     }
@@ -374,14 +362,34 @@ fn verify_checked_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
             return Err(VerifyError::SignedHeadersMismatch);
         }
     }
+    let signed = InboundRequest {
+        method: req.method,
+        canonical_uri: req.canonical_uri,
+        canonical_querystring: req.canonical_querystring,
+        headers: selected.as_slice(),
+        payload_hash: req.payload_hash,
+        amzdate: req.amzdate,
+    };
+    verify_checked_inbound_sigv4(env, parsed, &signed, secret)
+}
 
+/// Verify an inbound SigV4 signature whose timestamp (`x-amz-date` vs `now` and `datestamp`) and
+/// `SignedHeaders` list have already been validated by the caller, and whose `req.headers` are
+/// exactly the request's lines of the signed names, each present (`judge`'s prefilter selects
+/// them). The recipe sorts and groups them once; nothing here indexes them again.
+fn verify_checked_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
+    env: &impl Env,
+    parsed: &ParsedAuthHeader<S>,
+    req: &InboundRequest<'_, H>,
+    secret: &str,
+) -> Result<(), VerifyError> {
     let request = Aws4Request {
         region: parsed.region.as_ref(),
         service: parsed.service.as_ref(),
         method: req.method,
         canonical_uri: req.canonical_uri,
         canonical_query: req.canonical_querystring,
-        headers: selected.as_slice(),
+        headers: req.headers,
         payload_hash: req.payload_hash,
         amzdate: req.amzdate,
         datestamp: parsed.datestamp.as_ref(),
@@ -403,26 +411,31 @@ fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
 }
 
 /// A borrowed header name matched ASCII case-insensitively.
+#[cfg(test)]
 struct AsciiCi<'a>(&'a str);
 
+#[cfg(test)]
 impl Ord for AsciiCi<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         cmp_ascii_ci(self.0, other.0)
     }
 }
 
+#[cfg(test)]
 impl PartialOrd for AsciiCi<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
+#[cfg(test)]
 impl PartialEq for AsciiCi<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
 
+#[cfg(test)]
 impl Eq for AsciiCi<'_> {}
 
 /// A header value as the kernel's `HeaderValue::to_str` read it: the text when every byte is

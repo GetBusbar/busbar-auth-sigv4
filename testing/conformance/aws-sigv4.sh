@@ -9,6 +9,7 @@ write_verdict() {
     printf '{"suite":"aws-sig-v4-test-suite","status":"%s","armed":true}\n' "$1" \
         > "$CONFORMANCE_OUT/verdict.json"
 }
+# Clear the previous run's results first: any failure below leaves a fail verdict, never a stale pass.
 rm -f "$CONFORMANCE_OUT/report.json"
 write_verdict fail
 scratch=$(mktemp -d)

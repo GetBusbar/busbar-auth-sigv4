@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use super::{parse_amz_date, parse_authorization_header, verify_inbound_sigv4, InboundRequest};
+use super::{
+    parse_amz_date, parse_authorization_header, verify_inbound_sigv4, InboundRequest,
+    ParsedAuthHeader, VerifyError,
+};
 use crate::crypto::reference::{hmac_sha256, Reference};
 use crate::sigv4::{canonical_query, canonical_uri, sha256_hex};
 
@@ -134,11 +137,6 @@ fn aws_sigv4_vectors() {
         let reference = reference_mac(sts.trim_end_matches(['\r', '\n']));
         let matches = reference.as_ref() == expected_mac.as_slice();
         control &= matches;
-        if case.file_name().is_some_and(|name| name == "get-vanilla") {
-            let mut altered = expected_mac;
-            altered[0] ^= 1;
-            negative_control = matches && reference.as_ref() != altered.as_slice();
-        }
 
         // The AWS fixture selects path normalization independently from the credential
         // scope. Use the corresponding production URI mode without changing that scope.
@@ -163,6 +161,18 @@ fn aws_sigv4_vectors() {
         let result = verify_inbound_sigv4(&Reference, &parsed, &request, EXAMPLE_SECRET, now);
         if result.is_ok() {
             passed += 1;
+        }
+        if case.file_name().is_some_and(|name| name == "get-vanilla") {
+            // The verifier itself must refuse this vector's signature with one bit flipped.
+            let mut altered = expected_mac;
+            altered[0] ^= 1;
+            let altered = hex::encode(altered);
+            let forged = ParsedAuthHeader {
+                signature: altered.as_str(),
+                ..parsed
+            };
+            let refused = verify_inbound_sigv4(&Reference, &forged, &request, EXAMPLE_SECRET, now);
+            negative_control = matches && refused == Err(VerifyError::SignatureMismatch);
         }
         println!("{}: {result:?}; AWS control: {matches}", path.display());
     }

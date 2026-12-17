@@ -83,6 +83,30 @@ fn a_config_in_no_known_shape_is_refused_without_echoing_it() {
     assert_eq!(text, "settings.service: required for sigv4 signing");
 }
 
+/// A custody handle is 1..=65535: both ends open, and one past either end is refused by `check`
+/// and `open` alike.
+#[test]
+fn a_secret_handle_outside_1_to_65535_is_refused() {
+    for n in [0_u32, 65_536] {
+        let config =
+            format!(r#"{{"style":"sigv4","credential":{{"$secret":{n}}},"settings":{SCOPE}}}"#);
+        for opening in [false, true] {
+            let Err(e) = read(&Reference, config.as_bytes(), opening) else {
+                panic!("{config}: accepted (opening {opening})");
+            };
+            assert_eq!(e.code(), refused::R_CONFIG, "{config}");
+            assert!(e.text().starts_with("config: must be"), "{}", e.text());
+        }
+    }
+    for n in [1_u32, 65_535] {
+        let config =
+            format!(r#"{{"style":"sigv4","credential":{{"$secret":{n}}},"settings":{SCOPE}}}"#);
+        assert!(read_ok(&config, false).binding.is_some());
+        let binding = read_ok(&config, true).binding.expect("a binding");
+        assert_eq!(binding.secret, Some(SecretHandle(n)));
+    }
+}
+
 #[test]
 fn a_url_splits_into_authority_path_and_query() {
     assert_eq!(
@@ -331,15 +355,17 @@ fn authorization_for(access_key: &str, secret: &str, r: &Request<'_>) -> String 
     ];
     let (signature, signed_headers) = crate::fixtures::sign_v4(
         secret,
-        "us-east-1",
-        "svc",
-        r.method,
-        "/p/q",
-        "",
-        &signed_over,
-        &hash,
-        "20150830T123600Z",
-        "20150830",
+        &crate::recipe::Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: r.method,
+            canonical_uri: "/p/q",
+            canonical_query: "",
+            headers: &signed_over,
+            payload_hash: &hash,
+            amzdate: "20150830T123600Z",
+            datestamp: "20150830",
+        },
     );
     format!(
         "AWS4-HMAC-SHA256 Credential={access_key}/20150830/us-east-1/svc/aws4_request, \

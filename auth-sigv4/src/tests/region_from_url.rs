@@ -336,6 +336,42 @@ fn region_after_label_missing_signs_in_the_default_and_logs() {
     assert_eq!(take_lines().len(), 2);
 }
 
+/// With `region_after` set and no label matching, `region_default` wins over the region an AWS
+/// endpoint host names, and is logged.
+#[test]
+fn region_default_wins_over_the_aws_endpoint_rule_when_region_after_misses() {
+    let host = "svc.eu-west-3.amazonaws.com";
+    let _ = take_lines();
+    let reply = sign_to(BEDROCK, &format!("https://{host}/p")).expect("signs");
+    assert_eq!(scope_region(&reply), "us-east-1");
+    let lines = take_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, level::WARN);
+    assert_eq!(lines[0].1, DEFAULT_LOG.replace("gateway.example.com", host));
+}
+
+/// `region_default` alone: the AWS endpoint rule names the region first, silently; a host that
+/// names none signs in the default, logged with no `region_after` hint.
+#[test]
+fn region_default_alone_signs_a_host_that_names_no_region() {
+    let config = r#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"svc","region_default":"us-east-1"}}"#;
+    let _ = take_lines();
+    let reply = sign_to(config, "https://svc.eu-west-3.amazonaws.com/p").expect("signs");
+    assert_eq!(scope_region(&reply), "eu-west-3");
+    assert!(take_lines().is_empty(), "the host names the region");
+
+    let reply = sign_to(config, "https://gateway.example.com/p").expect("signs");
+    assert_eq!(scope_region(&reply), "us-east-1");
+    let lines = take_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, level::WARN);
+    assert_eq!(
+        lines[0].1,
+        "could not derive the signing region from the provider host 'gateway.example.com'; \
+         signing with the default region 'us-east-1'"
+    );
+}
+
 /// `region_after` without a default: a host that does not match falls back to today's rule, and
 /// is refused when that names none.
 #[test]

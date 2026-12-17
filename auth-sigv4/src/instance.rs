@@ -61,12 +61,15 @@ struct Config {
 /// The text of a config that is not the `{style, credential, settings}` shape. It never echoes
 /// what it was given.
 const CONFIG_SHAPE: &str =
-    "config: must be {\"style\": \"sigv4\", \"credential\": {\"$secret\": n}, \
+    "config: must be {\"style\": \"sigv4\" | \"sigv4-eventstream\", \"credential\": {\"$secret\": n}, \
      \"settings\": {\"service\": .., \"region\"?: .., \"region_after\"?: [..], \"region_default\"?: ..}}, or {} for an inbound verifier (the value is \
      not echoed)";
 /// The refusal of a credential or settings with no style.
 const NO_STYLE: &str = "config: credential and settings need a style (an inbound verifier \
      takes neither)";
+/// The refusal of a `sigv4-eventstream` config without a credential.
+const EVENTSTREAM_REQUIRES_CREDENTIAL: &str =
+    "config: style sigv4-eventstream requires a credential";
 /// The refusal of an `outbound` call on an instance that is not a binding.
 const NOT_A_BINDING: &str = "sigv4: this instance is an inbound verifier, not an outbound binding";
 
@@ -144,7 +147,7 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
     if eventstream && parsed.credential.is_none() {
         return Err(Fail::refused_because(
             refused::R_CONFIG,
-            signing::NO_OWN_CREDENTIAL,
+            EVENTSTREAM_REQUIRES_CREDENTIAL,
         ));
     }
     let canonical = if dropped_legacy {
@@ -189,9 +192,10 @@ struct Head<'a> {
 }
 
 /// The authority, path and query of `url` (`scheme://authority/path?query#fragment`): an empty
-/// path is `/`.
+/// path is `/`. Strips userinfo and the scheme's default port (`:443` for `https`/`wss`, `:80`
+/// for `http`/`ws`) to match the `Host` header core sends on the wire.
 fn split_url(url: &str) -> Option<(&str, &str, Option<&str>)> {
-    let rest = url.split_once("://")?.1;
+    let (scheme, rest) = url.split_once("://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, rest) = rest.split_at(end);
     // The `host` a request is sent with is `host[:port]`: any userinfo is never part of it
@@ -199,6 +203,18 @@ fn split_url(url: &str) -> Option<(&str, &str, Option<&str>)> {
     let authority = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
+    let default_port = if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss")
+    {
+        Some(":443")
+    } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+        Some(":80")
+    } else {
+        None
+    };
+    let authority = match default_port {
+        Some(port) => authority.strip_suffix(port).unwrap_or(authority),
+        None => authority,
+    };
     let rest = rest.split('#').next().unwrap_or("");
     let (path, query) = match rest.split_once('?') {
         Some((path, query)) => (path, Some(query)),

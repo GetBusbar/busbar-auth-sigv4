@@ -57,7 +57,7 @@ pub(crate) fn settle(
     if report {
         env.note(
             level::INFO,
-            &format!("settings.{LEGACY_KEY}: not a setting of the sigv4 style; dropped"),
+            &format!("settings.{LEGACY_KEY}: not a setting of the {style} style; dropped"),
         );
     }
     Ok(text)

@@ -613,10 +613,22 @@ fn reject(env: &impl Env, reason: &'static str) -> Judgement<'static> {
     Judgement::Reject
 }
 
-/// Judge one request. Before asking for the issued credential, check the authorization, signed
-/// header list, timestamp, payload and request target. The second call repeats these checks and
-/// verifies the signature over the headers listed by the client. Every rejection is logged.
-pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>) -> Judgement<'r> {
+/// Only core's continuation of the same immutable request can reuse the signed payload
+/// hash checked before lookup. A standalone request needs a check even with a supplied key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Payload {
+    Check,
+    CheckedBeforeLookup,
+}
+
+/// Judge one request. Bind the payload before asking for the issued credential. On return
+/// from lookup, verify the signature over the same signed headers and payload hash.
+pub(crate) fn judge<'r>(
+    env: &impl Env,
+    req: &'r Request<'_>,
+    issued: Issued<'_>,
+    payload: Payload,
+) -> Judgement<'r> {
     let Some(line) = sigv4_line(req) else {
         return Judgement::Pass;
     };
@@ -730,13 +742,15 @@ pub(crate) fn judge<'r>(env: &impl Env, req: &'r Request<'_>, issued: Issued<'_>
     {
         return reject(env, "unparseable SigV4 authorization");
     }
-    let Ok(digest) = env.sha256(body) else {
-        return crypto_unavailable(env, None);
-    };
-    let actual = Hex64::of(&digest);
-    declared.make_ascii_lowercase();
-    if !ct_eq(actual.as_str().as_bytes(), &declared) {
-        return reject(env, "payload hash mismatch");
+    if matches!(issued, Issued::Asked) || payload == Payload::Check {
+        let Ok(digest) = env.sha256(body) else {
+            return crypto_unavailable(env, None);
+        };
+        let actual = Hex64::of(&digest);
+        declared.make_ascii_lowercase();
+        if !ct_eq(actual.as_str().as_bytes(), &declared) {
+            return reject(env, "payload hash mismatch");
+        }
     }
 
     let (Ok(method), Ok(path)) = (

@@ -185,10 +185,9 @@ fn a_legacy_region_unread_is_dropped_by_migration() {
     let lines = take_lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0].0, level::INFO);
-    assert!(
-        lines[0].1.starts_with("settings.region_unread:"),
-        "{}",
-        lines[0].1
+    assert_eq!(
+        lines[0].1,
+        "settings.region_unread: not a setting of the sigv4 style; dropped"
     );
     let canonical = opened.canonical.expect("something was dropped");
     assert_eq!(
@@ -202,6 +201,17 @@ fn a_legacy_region_unread_is_dropped_by_migration() {
     let dry = read(&Reference, config.as_bytes(), false).expect("checks");
     assert!(dry.canonical.is_some());
     assert!(take_lines().is_empty());
+
+    let stream_config = r#"{"style":"sigv4-eventstream","credential":{"$secret":2},"settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}"#;
+    let stream_opened = read(&Reference, stream_config.as_bytes(), true).expect("opens");
+    let stream_lines = take_lines();
+    assert_eq!(stream_lines.len(), 1, "{stream_lines:?}");
+    assert_eq!(stream_lines[0].0, level::INFO);
+    assert_eq!(
+        stream_lines[0].1,
+        "settings.region_unread: not a setting of the sigv4-eventstream style; dropped"
+    );
+    assert!(stream_opened.canonical.is_some());
 }
 
 /// Settings carry only this style's own keys: a key another kind's configuration once forwarded is

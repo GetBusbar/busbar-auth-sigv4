@@ -405,6 +405,9 @@ fn verify_checked_inbound_sigv4<H: AsRef<str>, S: AsRef<str>>(
 /// `a` against `b` as ASCII lowercase, byte by byte: the order of the names lowercased, with no
 /// lowercased copy of either.
 fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    #[cfg(test)]
+    tests::NAME_COMPARISONS.with(|count| count.set(count.get() + 1));
+
     a.bytes()
         .map(|c| c.to_ascii_lowercase())
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))

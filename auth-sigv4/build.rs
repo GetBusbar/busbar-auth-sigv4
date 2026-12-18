@@ -413,13 +413,13 @@ fn find_banned_reference(line: &str) -> Option<&str> {
 fn main() {
     println!("cargo::rerun-if-changed=Cargo.toml");
     println!("cargo::rerun-if-changed=src");
+    println!("cargo::rerun-if-env-changed=BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV");
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     let pkg_name = env::var("CARGO_PKG_NAME").expect("Cargo sets CARGO_PKG_NAME");
-    let include_dev = env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
-        || env::var("BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+    let include_dev = env::var("BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV")
+        .map(|v| v == "1")
+        .unwrap_or(false);
 
     let manifest_path = manifest_dir.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)

@@ -122,6 +122,8 @@ fn the_config_schema_matches_the_config_judgement() {
             false,
         ),
         (json!({"stile": "sigv4"}), false, false),
+        (json!([]), false, false),
+        (json!([1]), false, false),
         (Value::Null, false, false),
         // An explicit null is the key left out, in the schema as in `read`.
         (json!({"style": null}), true, true),

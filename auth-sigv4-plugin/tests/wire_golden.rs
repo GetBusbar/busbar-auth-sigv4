@@ -188,8 +188,23 @@ fn frame(chain: &[u8], payload: &[u8], last: bool) -> AuthCall<'static> {
     AuthCall::Frame(r.as_bytes().to_vec())
 }
 
-fn secret(value: &'static str) -> impl FnMut(&[u8]) -> Vec<u8> {
-    move |_| need_res(op::SECRET, 0, 0, value.as_bytes(), &[])
+fn secret(value: &'static [u8]) -> impl FnMut(&[u8]) -> Vec<u8> {
+    move |_| need_res(op::SECRET, 0, 0, value, &[])
+}
+
+fn fixed_credential_fp(raw: &str) -> String {
+    let (id, rest) = raw.split_once(':').expect("id:secret");
+    let (secret, token) = match rest.split_once(':') {
+        Some((s, t)) => (s, t),
+        None => (rest, ""),
+    };
+    let mut packed = Vec::new();
+    packed.extend_from_slice(id.as_bytes());
+    packed.push(0);
+    packed.extend_from_slice(secret.as_bytes());
+    packed.push(0);
+    packed.extend_from_slice(token.as_bytes());
+    hex::encode(fixed32(&packed))
 }
 
 #[test]
@@ -215,7 +230,7 @@ fn the_wire_is_the_recorded_golden() {
         request("not a url", "GET", None, true),
     ];
     let mut wire = inbound();
-    wire += &golden::auth(plugin, fixed, &calls, secret(OWN));
+    wire += &golden::auth(plugin, fixed, &calls, secret(OWN.as_bytes()));
     // Login (each step) and refresh are not served: each is refused as unsupported.
     wire += &golden::auth(
         plugin,
@@ -226,34 +241,41 @@ fn the_wire_is_the_recorded_golden() {
             AuthCall::Login(aw::LOGIN_COMPLETE, Vec::new()),
             AuthCall::Refresh,
         ],
-        secret(OWN),
+        secret(OWN.as_bytes()),
     );
-    wire += &golden::auth(plugin, fixed, &calls[..1], secret(OWN_TOKEN));
-    wire += &golden::auth(plugin, fixed, &calls[..1], secret("nocolon"));
-    wire += &golden::auth(plugin, fixed, &calls[..1], secret("\u{ff}"));
+    wire += &golden::auth(plugin, fixed, &calls[..1], secret(OWN_TOKEN.as_bytes()));
+    wire += &golden::auth(plugin, fixed, &calls[..1], secret(b"nocolon"));
+    wire += &golden::auth(plugin, fixed, &calls[..1], secret(b"\xff"));
     wire += &golden::auth(plugin, fixed, &calls[..1], |_| {
         need_res(op::SECRET, need_status::DENIED, 0, b"", &[])
     });
-    wire += &golden::auth(plugin, inferred, &calls, secret(OWN));
+    wire += &golden::auth(plugin, inferred, &calls, secret(OWN.as_bytes()));
     let zeros = "0".repeat(64);
-    let chain = |suffix: &str| format!("{zeros}{suffix}").into_bytes();
+    let own_fp = fixed_credential_fp(OWN);
+    let own_token_fp = fixed_credential_fp(OWN_TOKEN);
+    let chain = |fp: &str, suffix: &str| format!("{zeros}{fp}{suffix}").into_bytes();
     let stream_calls = [
         request(URL, "POST", None, false),
         request(URL, "POST", Some(("x-api-key", OWN.as_bytes())), false),
-        frame(&chain(""), b"event-1", false),
-        frame(&chain(""), b"", true),
-        frame(&chain("us-east-1"), b"event-1", false),
+        frame(&chain(&own_fp, ""), b"event-1", false),
+        frame(&chain(&own_fp, ""), b"", true),
+        frame(&chain(&own_fp, "us-east-1"), b"event-1", false),
         frame(b"short", b"event-1", false),
-        frame(&chain(""), b"", false),
+        frame(&chain(&own_fp, ""), b"", false),
     ];
-    wire += &golden::auth(plugin, stream, &stream_calls, secret(OWN));
+    wire += &golden::auth(plugin, stream, &stream_calls, secret(OWN.as_bytes()));
     let inferred_frames = [
-        frame(&chain("eu-west-1"), b"event-2", false),
-        frame(&chain("eu-west-1"), b"", true),
-        frame(&chain(""), b"event-2", false),
+        frame(&chain(&own_token_fp, "eu-west-1"), b"event-2", false),
+        frame(&chain(&own_token_fp, "eu-west-1"), b"", true),
+        frame(&chain(&own_token_fp, ""), b"event-2", false),
     ];
-    wire += &golden::auth(plugin, stream_inferred, &inferred_frames, secret(OWN_TOKEN));
-    wire += &golden::auth(plugin, stream_inferred, &calls[..1], secret(OWN));
+    wire += &golden::auth(
+        plugin,
+        stream_inferred,
+        &inferred_frames,
+        secret(OWN_TOKEN.as_bytes()),
+    );
+    wire += &golden::auth(plugin, stream_inferred, &calls[..1], secret(OWN.as_bytes()));
     for config in [
         br#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"s3","region":"us-east-1","region_unread":"x"}}"#.as_slice(),
         br#"{"style":"sigv4","settings":{"service":"s3","region_after":["s3","execute-api"]}}"#,
@@ -264,7 +286,7 @@ fn the_wire_is_the_recorded_golden() {
         br#"{"style":"sigv4","settings":{"service":"s3","region":""}}"#,
         br#"[]"#,
     ] {
-        wire += &golden::auth(plugin, config, &calls[..2], secret(OWN));
+        wire += &golden::auth(plugin, config, &calls[..2], secret(OWN.as_bytes()));
     }
     wire += &golden::auth(
         plugin,

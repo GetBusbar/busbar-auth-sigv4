@@ -87,6 +87,26 @@ impl fmt::Display for Lines<'_> {
     }
 }
 
+struct ConfigLines<'a> {
+    refusals: &'a [Refusal],
+    extra: Option<&'a str>,
+}
+impl fmt::Display for ConfigLines<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut wrote = !self.refusals.is_empty();
+        Lines(self.refusals).fmt(f)?;
+        if let Some(extra) = self.extra {
+            if wrote {
+                f.write_str("\n")?;
+            }
+            f.write_str(extra)?;
+            wrote = true;
+        }
+        let _ = wrote;
+        Ok(())
+    }
+}
+
 /// One outbound binding: the style's params and the credential's handle.
 #[derive(Debug)]
 pub(crate) struct Binding {
@@ -116,6 +136,9 @@ impl fmt::Debug for SigV4 {
 ///
 /// REFUSED R_CONFIG naming each finding, never a value.
 pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4, Fail> {
+    if config.trim_ascii_start().first() != Some(&b'{') {
+        return Err(Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE));
+    }
     let parsed: Config = sonic_rs::from_slice(config)
         .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
     let Some(style) = parsed.style else {
@@ -136,20 +159,29 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
     }
     let mut bag = parsed.settings.unwrap_or_default();
     let dropped_legacy = migrate::drop_legacy(&mut bag);
-    let params = settings_style::params(&bag).map_err(|refusals| {
-        Fail::refused_format(refused::R_CONFIG, format_args!("{}", Lines(&refusals)))
-    })?;
-    if let Some(c) = parsed.credential {
-        if c.n == 0 || c.n > 65_535 {
-            return Err(Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE));
-        }
-    }
-    if eventstream && parsed.credential.is_none() {
-        return Err(Fail::refused_because(
+    let (params, refusals) = match settings_style::params(&bag) {
+        Ok(params) => (Some(params), Vec::new()),
+        Err(refusals) => (None, refusals),
+    };
+    let bad_secret = parsed.credential.is_some_and(|c| c.n == 0 || c.n > 65_535);
+    let missing_cred =
+        (eventstream && parsed.credential.is_none()).then_some(EVENTSTREAM_REQUIRES_CREDENTIAL);
+    if !refusals.is_empty() || missing_cred.is_some() {
+        return Err(Fail::refused_format(
             refused::R_CONFIG,
-            EVENTSTREAM_REQUIRES_CREDENTIAL,
+            format_args!(
+                "{}",
+                ConfigLines {
+                    refusals: &refusals,
+                    extra: missing_cred,
+                }
+            ),
         ));
     }
+    if bad_secret {
+        return Err(Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE));
+    }
+    let params = params.ok_or_else(|| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
     let canonical = if dropped_legacy {
         Some(
             migrate::settle(env, &style, &bag, parsed.credential, opening)
@@ -420,6 +452,11 @@ fn answer(
         payload_hash,
         timestamp_epoch: now,
     };
+    let credential_fp = if binding.eventstream {
+        Some(eventstream::credential_fingerprint(env, credential)?)
+    } else {
+        None
+    };
     signing::with_fields(
         env,
         &binding.params,
@@ -430,9 +467,9 @@ fn answer(
             for (name, value) in fields {
                 put(Put::Header(name, value))?;
             }
-            if binding.eventstream {
+            if let Some(fp) = credential_fp.as_ref() {
                 put(Put::ChainSeed(
-                    eventstream::chain_state(signature, &binding.params, region)?.as_bytes(),
+                    eventstream::chain_state(signature, fp, &binding.params, region)?.as_bytes(),
                 ))?;
             }
             Ok::<(), Fail>(())

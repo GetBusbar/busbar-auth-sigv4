@@ -940,6 +940,23 @@ fn record(reply: &Reply, tag: u16) -> &[u8] {
 }
 
 #[test]
+fn stream_fingerprint_keeps_both_separators_inline_and_on_the_heap() {
+    let inline_limit = crate::text::Page::INLINE_CAPACITY - b"AKID\0secret\0".len();
+    for token_len in [0, inline_limit, inline_limit + 1, 1024] {
+        let token = "t".repeat(token_len);
+        let raw = if token.is_empty() {
+            "AKID:secret".to_string()
+        } else {
+            format!("AKID:secret:{token}")
+        };
+        let credential = CredentialView::parse(&raw).expect("credential");
+        let fp = eventstream::credential_fingerprint(&Reference, credential).expect("fingerprint");
+        let expected = sha256(format!("AKID\0secret\0{token}").as_bytes());
+        assert_eq!(fp.as_str(), hex::encode(expected));
+    }
+}
+
+#[test]
 fn signing_requires_a_four_digit_year_for_heads_and_frames() {
     const LAST: u64 = 253_402_300_799;
     let raw = b"AKID:secret";

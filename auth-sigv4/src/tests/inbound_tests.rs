@@ -1036,12 +1036,17 @@ fn judge_with(req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
 }
 
 fn judge_with_env(env: &impl Env, req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
-    let id = match judge(env, req, Issued::Asked) {
+    let id = match judge(env, req, Issued::Asked, Payload::Check) {
         Judgement::Wanted(id) => id,
         other => return kept(other),
     };
     let secret = fake.issued(id);
-    kept(judge(env, req, Issued::Looked(&secret)))
+    kept(judge(
+        env,
+        req,
+        Issued::Looked(&secret),
+        Payload::CheckedBeforeLookup,
+    ))
 }
 
 /// A request-only decline does no issued-credential or crypto work.
@@ -1298,12 +1303,13 @@ fn an_unknown_access_key_id_runs_the_full_check_and_rejects() {
 }
 
 #[test]
-fn live_and_dummy_credentials_run_the_same_hmac_chain() {
+fn live_and_dummy_credentials_hash_the_body_once_and_run_the_same_hmac_chain() {
     const UNKNOWN_ID: &str = "BBAKUNKNOWN000000000";
-    let live = sign(SECRET, AKID, None, b"", None);
-    let dummy = sign(SECRET, UNKNOWN_ID, None, b"", None);
-    let live_req = request_from_lines(&live.lines, None, Some(b""), b"");
-    let dummy_req = request_from_lines(&dummy.lines, None, Some(b""), b"");
+    let body = b"signed payload";
+    let live = sign(SECRET, AKID, None, body, None);
+    let dummy = sign(SECRET, UNKNOWN_ID, None, body, None);
+    let live_req = request_from_lines(&live.lines, None, Some(body), b"");
+    let dummy_req = request_from_lines(&dummy.lines, None, Some(body), b"");
     let live_crypto = TestCrypto::default();
     let dummy_crypto = TestCrypto::default();
     let mut fake = Fake::default();
@@ -1316,6 +1322,9 @@ fn live_and_dummy_credentials_run_the_same_hmac_chain() {
         judge_with_env(&dummy_crypto, &dummy_req, &mut fake),
         Judgement::Reject
     );
+    // One payload digest before lookup and one canonical request digest after it.
+    assert_eq!(live_crypto.sha_calls.get(), 2);
+    assert_eq!(dummy_crypto.sha_calls.get(), 2);
     assert_eq!(live_crypto.hmac_calls.get(), 5);
     assert_eq!(dummy_crypto.hmac_calls.get(), live_crypto.hmac_calls.get());
 }
@@ -1360,7 +1369,12 @@ fn an_expired_signature_rejects_before_lookup() {
         "expiry is known before custody lookup"
     );
     assert_eq!(
-        judge(&Reference, &req, Issued::Looked(SECRET.as_bytes())),
+        judge(
+            &Reference,
+            &req,
+            Issued::Looked(SECRET.as_bytes()),
+            Payload::CheckedBeforeLookup,
+        ),
         Judgement::Reject,
         "the second call still checks the date"
     );
@@ -1388,7 +1402,12 @@ fn a_tampered_body_rejects_with_a_supplied_credential() {
     let s = sign(SECRET, AKID, None, signed_body, None);
     let req = request_from_lines(&s.lines, None, Some(signed_body), b"");
     assert_eq!(
-        judge(&Reference, &req, Issued::Looked(SECRET.as_bytes())),
+        judge(
+            &Reference,
+            &req,
+            Issued::Looked(SECRET.as_bytes()),
+            Payload::Check,
+        ),
         Judgement::Identity(AKID)
     );
 
@@ -1397,7 +1416,12 @@ fn a_tampered_body_rejects_with_a_supplied_credential() {
         ..req
     };
     assert_eq!(
-        judge(&Reference, &tampered, Issued::Looked(SECRET.as_bytes())),
+        judge(
+            &Reference,
+            &tampered,
+            Issued::Looked(SECRET.as_bytes()),
+            Payload::Check,
+        ),
         Judgement::Reject
     );
 }
@@ -2812,7 +2836,7 @@ fn an_access_key_id_longer_than_any_issued_is_never_looked_up() {
     let s = sign(SECRET, &akid, None, b"", None);
     let req = post_of(&s.lines);
     assert_eq!(
-        judge(&Reference, &req, Issued::Asked),
+        judge(&Reference, &req, Issued::Asked, Payload::Check),
         Judgement::Wanted(akid.as_str())
     );
 }
@@ -2970,7 +2994,12 @@ fn judge_second_pass_does_not_repeat_date_and_signed_header_validation() {
     let s = sign(SECRET, AKID, None, b"", None);
     let req = post_of(&s.lines);
     assert_eq!(
-        judge(&Reference, &req, Issued::Looked(SECRET.as_bytes())),
+        judge(
+            &Reference,
+            &req,
+            Issued::Looked(SECRET.as_bytes()),
+            Payload::CheckedBeforeLookup,
+        ),
         Judgement::Identity(AKID)
     );
 

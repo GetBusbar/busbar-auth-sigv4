@@ -5,7 +5,8 @@
 //!
 //! A binding's config is `{style, credential: {"$secret": n}, settings}`. The instance keeps the
 //! style's params and the credential's HANDLE, never the credential: the own credential is read
-//! through custody on every call (a rotation applies at once), so the instance holds no secret.
+//! through custody on every call. A rotation takes effect on the next request and requires
+//! reopening any held stream.
 //! Its one cache is the own credential's day key, matched by the secret's SHA-256 fingerprint
 //! ([`crate::signing::DayKeys`]). A config with no `style` is an inbound verifier (`verify` only).
 //!
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::crypto::Env;
-use crate::inbound::{self, Issued, Judgement};
+use crate::inbound::{self, Issued, Judgement, Payload};
 use crate::settings_style::{self, Bag, Refusal};
 use crate::signing::{self, CredentialView, DayKeys, SigV4Params, SignError, SignFacts};
 use crate::sigv4::Hex64;
@@ -70,6 +71,7 @@ const NO_STYLE: &str = "config: credential and settings need a style (an inbound
 /// The refusal of a `sigv4-eventstream` config without a credential.
 const EVENTSTREAM_REQUIRES_CREDENTIAL: &str =
     "config: style sigv4-eventstream requires a credential";
+const INVALID_SECRET_POSITION: &str = "credential: $secret must be an integer from 1 to 65535";
 /// The refusal of an `outbound` call on an instance that is not a binding.
 const NOT_A_BINDING: &str = "sigv4: this instance is an inbound verifier, not an outbound binding";
 
@@ -93,16 +95,13 @@ struct ConfigLines<'a> {
 }
 impl fmt::Display for ConfigLines<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut wrote = !self.refusals.is_empty();
         Lines(self.refusals).fmt(f)?;
         if let Some(extra) = self.extra {
-            if wrote {
+            if !self.refusals.is_empty() {
                 f.write_str("\n")?;
             }
             f.write_str(extra)?;
-            wrote = true;
         }
-        let _ = wrote;
         Ok(())
     }
 }
@@ -163,23 +162,22 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
         Ok(params) => (Some(params), Vec::new()),
         Err(refusals) => (None, refusals),
     };
-    let bad_secret = parsed.credential.is_some_and(|c| c.n == 0 || c.n > 65_535);
-    let missing_cred =
-        (eventstream && parsed.credential.is_none()).then_some(EVENTSTREAM_REQUIRES_CREDENTIAL);
-    if !refusals.is_empty() || missing_cred.is_some() {
+    let credential_error = match parsed.credential {
+        Some(c) if !(1..=65_535).contains(&c.n) => Some(INVALID_SECRET_POSITION),
+        None if eventstream => Some(EVENTSTREAM_REQUIRES_CREDENTIAL),
+        _ => None,
+    };
+    if !refusals.is_empty() || credential_error.is_some() {
         return Err(Fail::refused_format(
             refused::R_CONFIG,
             format_args!(
                 "{}",
                 ConfigLines {
                     refusals: &refusals,
-                    extra: missing_cred,
+                    extra: credential_error,
                 }
             ),
         ));
-    }
-    if bad_secret {
-        return Err(Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE));
     }
     let params = params.ok_or_else(|| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
     let canonical = if dropped_legacy {
@@ -267,6 +265,15 @@ fn is_amz(name: &str) -> bool {
 /// A refusal of a request the head makes unsignable.
 fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
+}
+
+/// SigV4 requires a four-digit UTC year in both the date header and the credential scope.
+fn check_signing_time(now: u64) -> Result<(), Fail> {
+    const LAST_SECOND_OF_9999: u64 = 253_402_300_799;
+    if now > LAST_SECOND_OF_9999 {
+        return Err(invalid("sigv4: signing date exceeds year 9999"));
+    }
+    Ok(())
 }
 
 /// The outbound request as `parse_head` reads it: the typed `OutboundIn` in the plugin, a parsed record
@@ -435,6 +442,7 @@ fn answer(
     who: Who,
     mut put: impl FnMut(Put<'_>) -> Result<(), Full>,
 ) -> Result<(), Fail> {
+    check_signing_time(now)?;
     let credential = credential(raw, who)?;
     let hash;
     let payload_hash = if binding.eventstream {
@@ -575,12 +583,14 @@ impl Auth for SigV4 {
             now: req.now_s,
             authority: req.authority.as_bytes(),
         };
-        let issued = if req.looked_up {
-            Issued::Looked(req.issued)
+        // Core's auth chain retains one immutable snapshot across Verdict::lookup. Only
+        // this SDK continuation can reuse its already checked x-amz-content-sha256 line.
+        let (issued, payload) = if req.looked_up {
+            (Issued::Looked(req.issued), Payload::CheckedBeforeLookup)
         } else {
-            Issued::Asked
+            (Issued::Asked, Payload::Check)
         };
-        match inbound::judge(cx.services(), &request, issued) {
+        match inbound::judge(cx.services(), &request, issued, payload) {
             Judgement::Pass => Err(Deny::NotMine.into()),
             Judgement::Reject => Err(Deny::BadCredential.into()),
             Judgement::Wanted(id) => v.lookup(id),

@@ -132,10 +132,11 @@ Unicode whitespace, so it can be read intact from the `Authorization` header. Ea
 binding's own credential is reported on its own `credential: ...` line. Caller credential findings
 use `caller credential: ...` and are joined on one line. Both omit the credential's bytes.
 
-The binding's own credential is read through custody on every call that signs with it, so a
-rotation applies at once and the plugin keeps no secret. In passthrough, when a caller's credential
-is lent, the plugin signs with that and skips the custody read. The one thing it holds between calls is the operator credential's signing key for
-the current day, region and service, with a SHA-256 fingerprint of the secret. A change to any of
+The binding's own credential is read through custody on every call that signs with it. Ordinary
+requests and new streams use the rotated credential immediately. Existing streams must be
+reopened after rotation. In passthrough, the plugin signs with the caller's lent credential and
+skips the custody read. Between calls it holds only the operator credential's signing key for the
+current day, region and service, with a SHA-256 fingerprint of the secret. A change to any of
 these replaces it and wipes the old key; it is also wiped on drop. A caller's lent credential's
 signing key is derived for its one request and never held. A `sigv4` binding without a credential
 is passthrough-only: it signs only with a caller's credential, and a request asked to sign with the
@@ -153,14 +154,17 @@ encoded once and never normalized. The canonical query is each name and value de
 re-encoded (uppercase hex), sorted by name then value.
 
 A signature is bound to one request: the style is declared per-request, so Busbar never caches or
-shares it.
+shares it. The signer refuses requests and stream frames with a clock later than
+`9999-12-31T23:59:59Z` because SigV4 dates require a four-digit year.
 
 ### Signing a held stream
 
 `sigv4-eventstream` sets `x-amz-content-sha256` to `STREAMING-AWS4-HMAC-SHA256-EVENTS` and uses the
 same marker in the canonical request. The opening signature seeds the chain. For each message, the
-signer reads the binding's current credential and derives the signing key for that frame's UTC date
-and the opening request's region and service.
+signer reads the binding's current credential. If the access key ID, secret or session token differs
+from the opening credential, the signer refuses the frame with `R_BAD_CREDENTIAL`. Reopen the
+stream to start a new signature chain. Otherwise the signer uses the frame's UTC date and the
+opening request's region and service to derive the signing key.
 
 The payload is the inner event exactly as supplied. The outer event carries the binary
 `:chunk-signature` and `:date` headers and both CRC32 checksums. An orderly close emits a signed,
@@ -186,6 +190,8 @@ empty event. An empty data message is refused because those wire bytes signify t
   the credential scope's date. Before hashing the body, it checks that all signed headers are
   present and the declared payload hash is 64 hex digits in either case. Before asking for the
   credential, it checks that the body's SHA-256 equals the signed `x-amz-content-sha256`.
+  Busbar must keep the request immutable across lookup. On the second call the verifier uses
+  that checked header in the signature calculation without hashing the body again.
 - Repeated `Credential`, `SignedHeaders` or `Signature` parameters and impossible calendar dates
   are refused. The `authorization` header (for the `AWS4-HMAC-SHA256` scheme) and the
   `x-amz-security-token` header (unconditionally) are declared credential carriers, so Busbar
@@ -258,6 +264,19 @@ non-SigV4 schemes), config migration and `open` refusals against the built image
 signed by an independent fixture signer checked against the AWS IAM test vector. The admission
 test packages the built library, signs it with a fixture key, and checks that the core harness
 admits it. No live AWS backend is needed.
+
+To run `kind-auth` from the repository root on Linux, invoke the `busbar-plugin-conformance`
+executable built from the same pinned Busbar revision against the dropped-in library. CI generates
+the `.busbar-kind-suite` adapter dynamically for `testing/conformance/suites.tsv`; locally, invoke
+the runner directly and it writes `verdict.json` and `report.txt` under `--out`:
+
+```bash
+/absolute/path/to/busbar-plugin-conformance \
+  --image "$PWD/target/release/libbusbar_auth_sigv4_plugin.so" \
+  --kind auth \
+  --cases testing/conformance/cases.toml \
+  --out "$PWD/target/conformance/kind-auth"
+```
 
 On Unix, `testing/native/prepare.sh` checks that `BUSBAR_BIN` is an absolute path to an existing
 regular file that the current user can execute. Set it to the pinned core's `busbar` executable.

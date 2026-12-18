@@ -974,8 +974,11 @@ fn eventstream_head_three_frames_and_terminator_match_the_wire_vectors() {
         } else {
             "us-east-1"
         };
+        let cred_view = CredentialView::parse(&raw).expect("credential");
+        let fp = eventstream::credential_fingerprint(&Reference, cred_view)
+            .expect("credential fingerprint");
         let mut chain = record(&reply, auth::tag::CHAIN_SEED).to_vec();
-        assert_eq!(chain, format!("{seed}{suffix}").as_bytes());
+        assert_eq!(chain, format!("{seed}{}{suffix}", fp.as_str()).as_bytes());
         for frame in &vector.frames {
             let payload = hex::decode(&frame.payload).expect("inner event");
             let flags = if frame.last { auth::FRAME_LAST } else { 0 };
@@ -983,14 +986,17 @@ fn eventstream_head_three_frames_and_terminator_match_the_wire_vectors() {
             let signed = frame_of(
                 &Reference,
                 &binding.params,
-                CredentialView::parse(&raw).expect("credential"),
+                cred_view,
                 &binding.keys,
                 req.as_bytes(),
             )
             .expect("signed frame");
             assert_eq!(hex::encode(record(&signed, auth::tag::FR_OUT)), frame.wire);
             chain = record(&signed, auth::tag::FR_CHAIN_NEXT).to_vec();
-            assert_eq!(chain, format!("{}{suffix}", frame.signature).as_bytes());
+            assert_eq!(
+                chain,
+                format!("{}{}{suffix}", frame.signature, fp.as_str()).as_bytes()
+            );
         }
     }
 }
@@ -1012,46 +1018,88 @@ fn independent_frame_vectors_match_the_smithy_string_to_sign() {
         )
     );
 
-    // Sign Smithy's exact input, then repeat the event after custody rotates the
-    // credential. Only the previous signature line and the signing key change.
+    // Sign Smithy's exact input with the opening credential, verify a rotated credential mid-stream
+    // is refused, and verify continuing with the opening credential matches Smithy's expected link.
     let params = SigV4Params {
         service: "testservice".into(),
         region: Some("us-east-1".into()),
         ..SigV4Params::default()
     };
     let smithy_prior = hex::encode(sha256(b"last message sts"));
-    let mut prior = smithy_prior.clone();
-    let payload = hex::decode(&vector.frames[0].payload).expect("Smithy inner event");
+    let opening_raw = format!("AKIDEXAMPLE:{SECRET}");
+    let opening_cred = CredentialView::parse(&opening_raw).expect("credential");
+    let opening_fp = eventstream::credential_fingerprint(&Reference, opening_cred)
+        .expect("opening credential fingerprint");
+    let prior = format!("{smithy_prior}{}", opening_fp.as_str());
+    let payload = hex::decode(&vector.frames[0].payload).expect("inner event");
     let keys = DayKeys::new();
-    for secret in [SECRET, "rotated-secret"] {
-        let req = frame_request(prior.as_bytes(), &payload, 0, vector.now);
-        let raw = format!("AKIDEXAMPLE:{secret}");
-        let signed = frame_of(
-            &Reference,
-            &params,
-            CredentialView::parse(&raw).expect("credential"),
-            &keys,
-            req.as_bytes(),
+
+    let rotated_raw = "AKIDEXAMPLE:rotated-secret";
+    let rotated_req = frame_request(prior.as_bytes(), &payload, 0, vector.now);
+    let rotated_err = frame_of(
+        &Reference,
+        &params,
+        CredentialView::parse(rotated_raw).expect("rotated credential"),
+        &keys,
+        rotated_req.as_bytes(),
+    )
+    .err()
+    .expect("rotated credential mid-stream must be refused");
+    assert_eq!(rotated_err.code(), refused::R_BAD_CREDENTIAL);
+    assert!(
+        rotated_err.text().contains("credential changed"),
+        "{}",
+        rotated_err.text()
+    );
+
+    let req = frame_request(prior.as_bytes(), &payload, 0, vector.now);
+    let signed = frame_of(&Reference, &params, opening_cred, &keys, req.as_bytes())
+        .expect("frame signed with the opening credential");
+    let day_key = crate::fixtures::signing_key(SECRET, "19731129", "us-east-1", "testservice");
+    let mut expected = crate::crypto::Key32::empty();
+    Reference
+        .hmac_sha256(
+            day_key.as_bytes(),
+            vector.smithy_string_to_sign.as_bytes(),
+            &mut expected,
         )
-        .expect("frame signed with the credential for this call");
-        let day_key = crate::fixtures::signing_key(secret, "19731129", "us-east-1", "testservice");
-        let input = vector.smithy_string_to_sign.replace(&smithy_prior, &prior);
-        let mut expected = crate::crypto::Key32::empty();
-        Reference
-            .hmac_sha256(day_key.as_bytes(), input.as_bytes(), &mut expected)
-            .expect("Smithy input HMAC");
-        let next =
-            std::str::from_utf8(record(&signed, auth::tag::FR_CHAIN_NEXT)).expect("hex signature");
-        assert_eq!(next, hex::encode(expected.as_bytes()));
-        next.clone_into(&mut prior);
-    }
+        .expect("Smithy input HMAC");
+    let next =
+        std::str::from_utf8(record(&signed, auth::tag::FR_CHAIN_NEXT)).expect("hex signature");
+    assert_eq!(
+        next,
+        format!(
+            "{}{}",
+            hex::encode(expected.as_bytes()),
+            opening_fp.as_str()
+        )
+    );
+}
+
+#[test]
+fn empty_array_is_refused_and_eventstream_reports_settings_and_missing_credential_together() {
+    let (code, text) = refusal("[]");
+    assert_eq!(code, refused::R_CONFIG);
+    assert!(text.starts_with("config: must be"), "{text}");
+
+    let (code, text) = refusal(r#"{"style":"sigv4-eventstream","settings":{}}"#);
+    assert_eq!(code, refused::R_CONFIG);
+    assert!(
+        text.contains("settings.service: required for sigv4 signing"),
+        "{text}"
+    );
+    assert!(
+        text.contains("config: style sigv4-eventstream requires a credential"),
+        "{text}"
+    );
 }
 
 #[test]
 fn malformed_frame_inputs_are_refused() {
     let binding = binding();
-    let chain = stream_vector().seed;
     let credential = CredentialView::parse("AKID:secret").expect("credential");
+    let fp = eventstream::credential_fingerprint(&Reference, credential).expect("fp");
+    let chain = format!("{}{}", stream_vector().seed, fp.as_str());
     let duplicate_clock = {
         let mut req = frame_request(chain.as_bytes(), b"x", 0, NOW);
         req.put_fact(auth::F_NOW_S, NOW).unwrap();
@@ -1154,6 +1202,7 @@ fn malformed_frame_inputs_are_refused() {
 fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
     let seed = stream_vector().seed;
     let credential = CredentialView::parse("AKID:secret").expect("credential");
+    let fp = eventstream::credential_fingerprint(&Reference, credential).expect("fp");
     let set = binding().params;
     let inferred = SigV4Params {
         region: None,
@@ -1178,7 +1227,7 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
         (&after, label_64.as_str(), true),
         (&after, label_65.as_str(), false),
     ] {
-        let chain = format!("{seed}{suffix}");
+        let chain = format!("{seed}{}{suffix}", fp.as_str());
         let req = frame_request(chain.as_bytes(), b"x", 0, NOW);
         let signed = frame_of(
             &Reference,
@@ -1353,8 +1402,11 @@ fn a_failed_host_hmac_refuses_the_frame_and_holds_no_day_key() {
     let vector = stream_vector();
     let frame = &vector.frames[0];
     let payload = hex::decode(&frame.payload).expect("inner event");
-    let req = frame_request(vector.seed.as_bytes(), &payload, 0, frame.now);
     let raw = format!("AKIDEXAMPLE:{SECRET}");
+    let cred = CredentialView::parse(&raw).expect("credential");
+    let fp = eventstream::credential_fingerprint(&Reference, cred).expect("fp");
+    let chain = format!("{}{}", vector.seed, fp.as_str());
+    let req = frame_request(chain.as_bytes(), &payload, 0, frame.now);
     let fresh = read_ok(CONFIG, true).binding.expect("stream binding");
     let counting = CountingEnv::default();
     let expected = frame_of(
@@ -1561,7 +1613,8 @@ fn a_host_crypto_error_refuses_outbound_and_frame_with_nothing_emitted_or_held()
         answer(&Reference, NOW, &binding(), &head, raw.as_bytes(), Who::Own).expect("signs");
 
     let credential = CredentialView::parse(&raw).expect("credential");
-    let chain = stream_vector().seed;
+    let fp = eventstream::credential_fingerprint(&Reference, credential).expect("fp");
+    let chain = format!("{}{}", stream_vector().seed, fp.as_str());
     let frame_req = frame_request(chain.as_bytes(), b"event", 0, NOW);
     let fresh_frame = frame_of(
         &Reference,

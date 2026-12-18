@@ -329,6 +329,10 @@ fn the_day_key_slot_is_refilled_in_place() {
         !source.contains("Mutex<Option<Held>>") && !source.contains("*held ="),
         "no Held is built elsewhere and moved into the slot"
     );
+    assert!(
+        source.contains("held.generation == observed_gen"),
+        "DayKeys::derive must publish only when the slot generation is unchanged"
+    );
 }
 
 /// GUARD (W-ADV-SIGV4 M2): the crate's security paragraph states the one held day key, not the

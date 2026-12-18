@@ -325,6 +325,8 @@ pub(crate) struct DayKeys {
 struct Held {
     /// Whether `key` is a derived key: false while empty and while a refill is under way.
     filled: bool,
+    /// Monotonic generation incremented on every refill so concurrent misses never overwrite newer entries.
+    generation: u64,
     /// SHA-256 of the secret the key was derived from (wiped on drop).
     fingerprint: Key32,
     date: Stamp,
@@ -363,6 +365,7 @@ impl Held {
         self.service.truncate(0);
         self.service.push_str(service);
         self.key.copy_from(key);
+        self.generation = self.generation.wrapping_add(1);
         self.filled = true;
     }
 }
@@ -373,6 +376,7 @@ impl DayKeys {
         Self {
             held: Mutex::new(Held {
                 filled: false,
+                generation: 0,
                 fingerprint: Key32::empty(),
                 date: Stamp::new(),
                 region: Page::new(),
@@ -409,15 +413,19 @@ impl DayKeys {
         };
         let mut fingerprint = Key32::empty();
         env.sha256_into(secret.as_bytes(), &mut fingerprint)?;
-        {
+        let observed_gen = {
             let held = keys.slot();
             if held.is_for(&fingerprint, date, region, service) {
                 out.copy_from(&held.key);
                 return Ok(());
             }
-        }
+            held.generation
+        };
         recipe::derive_day_key(env, secret, date, region, service, out)?;
-        keys.slot().refill(&fingerprint, date, region, service, out);
+        let mut held = keys.slot();
+        if held.generation == observed_gen {
+            held.refill(&fingerprint, date, region, service, out);
+        }
         Ok(())
     }
 }

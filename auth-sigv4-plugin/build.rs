@@ -215,11 +215,94 @@ fn parse_lock_graph(lock: &str) -> BTreeMap<String, BTreeSet<String>> {
     graph
 }
 
-fn check_lock_bfs(pkg_name: &str, direct_deps: &[String], lock_path: &Path) {
+fn parse_workspace_member_deps(
+    lock_dir: &Path,
+    include_dev: bool,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut member_deps = BTreeMap::new();
+    let root_manifest = lock_dir.join("Cargo.toml");
+    let Ok(root_text) = fs::read_to_string(&root_manifest) else {
+        return member_deps;
+    };
+    let mut in_members = false;
+    let mut member_dirs = Vec::new();
+    for raw in root_text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with("members") && line.contains('[') {
+            in_members = !line.ends_with(']');
+            if let Some(start) = line.find('[') {
+                let tail = &line[start + 1..];
+                for part in tail.split('"').skip(1).step_by(2) {
+                    if !part.is_empty() {
+                        member_dirs.push(part.to_owned());
+                    }
+                }
+            }
+            continue;
+        }
+        if in_members {
+            if line.contains(']') {
+                in_members = false;
+            }
+            for part in line.split('"').skip(1).step_by(2) {
+                if !part.is_empty() {
+                    member_dirs.push(part.to_owned());
+                }
+            }
+        }
+    }
+    for rel in member_dirs {
+        let mpath = lock_dir.join(&rel).join("Cargo.toml");
+        let Ok(mtext) = fs::read_to_string(&mpath) else {
+            continue;
+        };
+        let mut pkg_name = None;
+        let mut in_pkg = false;
+        for raw in mtext.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line == "[package]" {
+                in_pkg = true;
+                continue;
+            }
+            if line.starts_with('[') {
+                in_pkg = false;
+                continue;
+            }
+            if in_pkg {
+                if let Some(rest) = line.strip_prefix("name") {
+                    if let Some((_, rhs)) = rest.trim_start().split_once('=') {
+                        let name = rhs.trim().trim_matches('"');
+                        if !name.is_empty() {
+                            pkg_name = Some(name.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(name) = pkg_name {
+            let deps: BTreeSet<String> =
+                parse_direct_deps(&mtext, include_dev).into_iter().collect();
+            member_deps.insert(name, deps);
+        }
+    }
+    member_deps
+}
+
+fn check_lock_bfs(pkg_name: &str, direct_deps: &[String], lock_path: &Path, include_dev: bool) {
     let Ok(lock_text) = fs::read_to_string(lock_path) else {
         return;
     };
-    let graph = parse_lock_graph(&lock_text);
+    let mut graph = parse_lock_graph(&lock_text);
+    if !include_dev {
+        if let Some(lock_dir) = lock_path.parent() {
+            for (member, allowed_deps) in parse_workspace_member_deps(lock_dir, false) {
+                if let Some(edges) = graph.get_mut(&member) {
+                    edges.retain(|dep| allowed_deps.contains(dep));
+                }
+            }
+        }
+    }
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<Vec<String>> = VecDeque::new();
     for dep in direct_deps {
@@ -437,7 +520,7 @@ pub(crate) fn enforce() {
 
     if let Some(lock_path) = find_lockfile(&manifest_dir) {
         println!("cargo::rerun-if-changed={}", lock_path.display());
-        check_lock_bfs(&pkg_name, &direct_deps, &lock_path);
+        check_lock_bfs(&pkg_name, &direct_deps, &lock_path, include_dev);
     }
 
     scan_source_dir(&manifest_dir.join("src"));

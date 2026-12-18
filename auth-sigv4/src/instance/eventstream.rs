@@ -7,6 +7,8 @@
 
 use std::fmt::Write as _;
 
+use busbar_plugin_sdk::host::ct_eq;
+use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::FrameRecord;
 use busbar_plugin_sdk::typed::{refused, Fail, Full};
 
@@ -19,16 +21,18 @@ use crate::text::Wide;
 
 pub(super) const MARKER: &str = "STREAMING-AWS4-HMAC-SHA256-EVENTS";
 const SIGNATURE_HEX_LEN: usize = 64;
+const CREDENTIAL_FP_HEX_LEN: usize = 64;
 const BAD_CHAIN: &str = "sigv4-eventstream: invalid signature chain state";
 const BAD_FRAME: &str = "sigv4-eventstream: invalid frame records";
+const CREDENTIAL_CHANGED: &str = "sigv4-eventstream: stream credential changed; reopen the stream";
 
 /// The longest region suffix a chain state carries.
 const REGION_MAX: usize = 64;
 
-/// A held stream's chain state, on the stack: the signature as hex, then the inferred region (none when the
-/// settings set one).
+/// A held stream's chain state, on the stack: the signature as hex, the opening credential's
+/// fingerprint as hex, then the inferred region (none when the settings set one).
 pub(super) struct ChainState {
-    bytes: [u8; SIGNATURE_HEX_LEN + REGION_MAX],
+    bytes: [u8; SIGNATURE_HEX_LEN + CREDENTIAL_FP_HEX_LEN + REGION_MAX],
     len: usize,
 }
 
@@ -39,9 +43,40 @@ impl ChainState {
     }
 }
 
-/// A held stream's chain state: the signature as hex, then the inferred region (none when the settings set one).
+/// A constant-length SHA-256 fingerprint binding an event stream to the credential that opened it.
+pub(super) fn credential_fingerprint(
+    env: &impl Env,
+    credential: CredentialView<'_>,
+) -> Result<Hex64, Fail> {
+    let token = credential.session_token.unwrap_or("");
+    let cap = credential
+        .access_key_id
+        .len()
+        .saturating_add(1)
+        .saturating_add(credential.secret.len())
+        .saturating_add(1)
+        .saturating_add(token.len());
+    let mut raw = SecureVec::with_capacity(cap).map_err(|_| {
+        Fail::refused_because(
+            refused::R_BAD_CREDENTIAL,
+            "sigv4-eventstream: credential exceeds secure buffer limit",
+        )
+    })?;
+    raw.extend_from_slice(credential.access_key_id.as_bytes());
+    raw.extend_from_slice(b"\0");
+    raw.extend_from_slice(credential.secret.as_bytes());
+    raw.extend_from_slice(b"\0");
+    raw.extend_from_slice(token.as_bytes());
+    let mut fp = Key32::empty();
+    env.sha256_into(raw.as_slice(), &mut fp)?;
+    Ok(Hex64::of(fp.as_bytes()))
+}
+
+/// A held stream's chain state: the signature as hex, the credential fingerprint as hex, then the
+/// inferred region (none when the settings set one).
 pub(super) fn chain_state(
     signature: &Hex64,
+    credential_fp: &Hex64,
     params: &SigV4Params,
     region: &str,
 ) -> Result<ChainState, Fail> {
@@ -52,10 +87,14 @@ pub(super) fn chain_state(
         return Err(invalid(BAD_CHAIN));
     }
     let mut state = ChainState {
-        bytes: [0; SIGNATURE_HEX_LEN + REGION_MAX],
+        bytes: [0; SIGNATURE_HEX_LEN + CREDENTIAL_FP_HEX_LEN + REGION_MAX],
         len: 0,
     };
-    for part in [signature.as_str().as_bytes(), suffix.as_bytes()] {
+    for part in [
+        signature.as_str().as_bytes(),
+        credential_fp.as_str().as_bytes(),
+        suffix.as_bytes(),
+    ] {
         let end = state.len + part.len();
         state
             .bytes
@@ -136,11 +175,25 @@ pub(super) fn frame(
         payload,
         now,
     } = frame;
-    let (prior, suffix) = chain
+    let (prior, rest) = chain
         .split_at_checked(SIGNATURE_HEX_LEN)
         .ok_or_else(|| invalid(BAD_CHAIN))?;
-    if !prior.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    let (chain_fp, suffix) = rest
+        .split_at_checked(CREDENTIAL_FP_HEX_LEN)
+        .ok_or_else(|| invalid(BAD_CHAIN))?;
+    if !prior.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !chain_fp
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(invalid(BAD_CHAIN));
+    }
+    let expected_fp = credential_fingerprint(env, credential)?;
+    if !ct_eq(chain_fp, expected_fp.as_str().as_bytes()) {
+        return Err(Fail::refused_because(
+            refused::R_BAD_CREDENTIAL,
+            CREDENTIAL_CHANGED,
+        ));
     }
     let prior = std::str::from_utf8(prior).map_err(|_| invalid(BAD_CHAIN))?;
     let suffix = std::str::from_utf8(suffix).map_err(|_| invalid(BAD_CHAIN))?;
@@ -188,7 +241,7 @@ pub(super) fn frame(
         put(Put::Out(parts))
     })?;
     put(Put::Next(
-        chain_state(&Hex64::of(mac.as_bytes()), params, region)?.as_bytes(),
+        chain_state(&Hex64::of(mac.as_bytes()), &expected_fp, params, region)?.as_bytes(),
     ))?;
     Ok(())
 }

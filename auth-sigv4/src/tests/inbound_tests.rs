@@ -2548,7 +2548,7 @@ std::thread_local! {
 }
 
 /// Count selection work independently of runner load, canonicalization and reference crypto.
-/// Both fixtures have fewer signed names than wire lines. Allow one binary search per line
+/// Each fixture has fewer signed names than wire lines. Allow one binary search per line
 /// on each pass, including the final equality check.
 fn assert_selection_cost(lines: usize, passes: usize, check: impl FnOnce()) {
     NAME_COMPARISONS.set(0);
@@ -2655,8 +2655,8 @@ fn many_signed_headers_are_selected_in_near_linear_time() {
     });
 }
 
-/// The shipped selection in `judge` (not the test-only verifier above) stays near-linear: a
-/// correctly signed request naming tens of thousands of present signed headers is admitted quickly.
+/// With Authorization first on the wire, both passes of `judge` still select the signed
+/// headers in O(n log n) comparisons and admit the correctly signed request.
 #[test]
 fn judge_selects_many_signed_headers_in_near_linear_time() {
     const N: usize = 20_000;
@@ -2690,14 +2690,12 @@ fn judge_selects_many_signed_headers_in_near_linear_time() {
     );
     let mut lines = vec![("authorization".to_string(), auth)];
     lines.extend(headers);
-    let started = clock_start();
-    let judged = run(&lines, None, Some(body), &mut Fake::default());
-    let elapsed = clock_since(started);
-    assert_eq!(judged, Judgement::Identity(AKID));
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "judging {N} signed headers took {elapsed:?}"
-    );
+    assert_selection_cost(lines.len(), 2, || {
+        assert_eq!(
+            run(&lines, None, Some(body), &mut Fake::default()),
+            Judgement::Identity(AKID)
+        );
+    });
 }
 
 /// A `SignedHeaders` name that is not ASCII is refused, even when the signature is real: the

@@ -113,7 +113,10 @@ fn a_secret_handle_outside_1_to_65535_is_refused() {
                 panic!("{config}: accepted (opening {opening})");
             };
             assert_eq!(e.code(), refused::R_CONFIG, "{config}");
-            assert!(e.text().starts_with("config: must be"), "{}", e.text());
+            assert_eq!(
+                e.text(),
+                "credential: $secret must be an integer from 1 to 65535"
+            );
         }
     }
     for n in [1_u32, 65_535] {
@@ -122,6 +125,19 @@ fn a_secret_handle_outside_1_to_65535_is_refused() {
         assert!(read_ok(&config, false).binding.is_some());
         let binding = read_ok(&config, true).binding.expect("a binding");
         assert_eq!(binding.secret, Some(SecretHandle(n)));
+    }
+}
+
+#[test]
+fn invalid_secret_position_and_missing_service_are_reported_together() {
+    let config = br#"{"style":"sigv4","credential":{"$secret":0},"settings":{}}"#;
+    for opening in [false, true] {
+        let error = read(&Reference, config, opening).expect_err("invalid binding");
+        assert_eq!(error.code(), refused::R_CONFIG);
+        assert_eq!(
+            error.text(),
+            "settings.service: required for sigv4 signing\ncredential: $secret must be an integer from 1 to 65535"
+        );
     }
 }
 
@@ -921,6 +937,58 @@ fn record(reply: &Reply, tag: u16) -> &[u8] {
     let body = matching.next().expect("required record").body;
     assert!(matching.next().is_none(), "duplicate record");
     body
+}
+
+#[test]
+fn stream_fingerprint_keeps_both_separators_inline_and_on_the_heap() {
+    let inline_limit = crate::text::Page::INLINE_CAPACITY - b"AKID\0secret\0".len();
+    for token_len in [0, inline_limit, inline_limit + 1, 1024] {
+        let token = "t".repeat(token_len);
+        let raw = if token.is_empty() {
+            "AKID:secret".to_string()
+        } else {
+            format!("AKID:secret:{token}")
+        };
+        let credential = CredentialView::parse(&raw).expect("credential");
+        let fp = eventstream::credential_fingerprint(&Reference, credential).expect("fingerprint");
+        let expected = sha256(format!("AKID\0secret\0{token}").as_bytes());
+        assert_eq!(fp.as_str(), hex::encode(expected));
+    }
+}
+
+#[test]
+fn signing_requires_a_four_digit_year_for_heads_and_frames() {
+    const LAST: u64 = 253_402_300_799;
+    let raw = b"AKID:secret";
+    let encoded = bytes(&request());
+    let head = parse_head(&encoded, Some(raw)).expect("head");
+    let mut binding = binding();
+    for stream in [false, true] {
+        binding.eventstream = stream;
+        let sign = |now| answer(&Reference, now, &binding, &head, raw, Who::Own);
+        let reply = sign(LAST).expect("last representable second");
+        assert_eq!(fields(&reply).0[1].1, "99991231T235959Z");
+        for now in [LAST + 1, u64::MAX] {
+            let error = sign(now).err().expect("year exceeds 9999");
+            assert_eq!(error.code(), refused::R_INVALID);
+        }
+        if stream {
+            let chain = record(&reply, auth::tag::CHAIN_SEED);
+            let credential = CredentialView::parse("AKID:secret").expect("credential");
+            let frame = |now| {
+                frame_of(
+                    &Reference,
+                    &binding.params,
+                    credential,
+                    &binding.keys,
+                    frame_request(chain, b"x", 0, now).as_bytes(),
+                )
+            };
+            frame(LAST).expect("last representable frame");
+            let error = frame(LAST + 1).err().expect("year exceeds 9999");
+            assert_eq!(error.code(), refused::R_INVALID);
+        }
+    }
 }
 
 #[test]

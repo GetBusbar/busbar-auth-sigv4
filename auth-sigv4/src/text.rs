@@ -40,6 +40,9 @@ fn wipe(bytes: &mut [u8]) {
 }
 
 impl<const N: usize> Text<N> {
+    /// Number of bytes that fit without allocating a spill buffer.
+    pub(crate) const INLINE_CAPACITY: usize = N;
+
     /// Empty text.
     pub(crate) fn new() -> Self {
         Self {

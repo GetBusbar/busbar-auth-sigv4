@@ -12,12 +12,12 @@ use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::auth::FrameRecord;
 use busbar_plugin_sdk::typed::{refused, Fail, Full};
 
-use super::invalid;
+use super::{check_signing_time, invalid};
 use crate::crypto::{Env, Key32};
 use crate::settings_style::scope_shaped;
 use crate::signing::{is_region_code, CredentialView, DayKeys, SigV4Params};
 use crate::sigv4::{amz_stamps, Hex64, SIGNATURE_TERMINATION};
-use crate::text::Wide;
+use crate::text::{Page, Wide};
 
 pub(super) const MARKER: &str = "STREAMING-AWS4-HMAC-SHA256-EVENTS";
 const SIGNATURE_HEX_LEN: usize = 64;
@@ -48,27 +48,33 @@ pub(super) fn credential_fingerprint(
     env: &impl Env,
     credential: CredentialView<'_>,
 ) -> Result<Hex64, Fail> {
-    let token = credential.session_token.unwrap_or("");
-    let cap = credential
-        .access_key_id
-        .len()
-        .saturating_add(1)
-        .saturating_add(credential.secret.len())
-        .saturating_add(1)
-        .saturating_add(token.len());
-    let mut raw = SecureVec::with_capacity(cap).map_err(|_| {
-        Fail::refused_because(
-            refused::R_BAD_CREDENTIAL,
-            "sigv4-eventstream: credential exceeds secure buffer limit",
-        )
-    })?;
-    raw.extend_from_slice(credential.access_key_id.as_bytes());
-    raw.extend_from_slice(b"\0");
-    raw.extend_from_slice(credential.secret.as_bytes());
-    raw.extend_from_slice(b"\0");
-    raw.extend_from_slice(token.as_bytes());
+    let parts = [
+        credential.access_key_id,
+        "\0",
+        credential.secret,
+        "\0",
+        credential.session_token.unwrap_or(""),
+    ];
+    let cap = parts.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
     let mut fp = Key32::empty();
-    env.sha256_into(raw.as_slice(), &mut fp)?;
+    if cap <= Page::INLINE_CAPACITY {
+        let mut raw = Page::new();
+        for part in parts {
+            raw.push_str(part);
+        }
+        env.sha256_into(raw.as_bytes(), &mut fp)?;
+    } else {
+        let mut raw = SecureVec::with_capacity(cap).map_err(|_| {
+            Fail::refused_because(
+                refused::R_BAD_CREDENTIAL,
+                "sigv4-eventstream: credential exceeds secure buffer limit",
+            )
+        })?;
+        for part in parts {
+            raw.extend_from_slice(part.as_bytes());
+        }
+        env.sha256_into(raw.as_slice(), &mut fp)?;
+    }
     Ok(Hex64::of(fp.as_bytes()))
 }
 
@@ -175,6 +181,7 @@ pub(super) fn frame(
         payload,
         now,
     } = frame;
+    check_signing_time(now)?;
     let (prior, rest) = chain
         .split_at_checked(SIGNATURE_HEX_LEN)
         .ok_or_else(|| invalid(BAD_CHAIN))?;
@@ -209,10 +216,8 @@ pub(super) fn frame(
         }
         _ => return Err(invalid(BAD_CHAIN)),
     };
-    let millis = i64::try_from(now)
-        .ok()
-        .and_then(|s| s.checked_mul(1000))
-        .ok_or_else(|| invalid("sigv4-eventstream: timestamp exceeds the event-stream range"))?;
+    // Even the last second of year 9999 fits in signed milliseconds.
+    let millis = now * 1000;
     let mut date_header = [0; DATE_HEADER.len() + 8];
     date_header[..DATE_HEADER.len()].copy_from_slice(DATE_HEADER);
     date_header[DATE_HEADER.len()..].copy_from_slice(&millis.to_be_bytes());

@@ -2142,7 +2142,7 @@ fn a_mixed_case_signed_headers_list_is_refused_before_the_signature_compare() {
 }
 
 /// A `Request`'s `Debug` names its header lines and never prints their values: the Authorization
-/// signature and the session token ride in them.
+/// signature and the session token ride in them, and the query and body carry credentials too.
 #[test]
 fn a_requests_debug_names_its_lines_but_prints_no_value() {
     let req = Request {
@@ -2160,10 +2160,21 @@ fn a_requests_debug_names_its_lines_but_prints_no_value() {
         now: NOW,
         authority: b"",
     };
-    let printed = format!("{req:?}");
+    let printed = format!("{req:?} {req:#?}");
     for secret in ["SECRETTOK", "SIGSECRET", "BODYSECRET", "QUERYSECRET"] {
         assert!(!printed.contains(secret), "{secret} leaked: {printed}");
+        let decimal = secret
+            .bytes()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            !printed.contains(&decimal),
+            "{secret} decimal bytes leaked: {printed}"
+        );
     }
+    assert!(printed.contains("<redacted>"), "{printed}");
+    assert!(printed.contains("body_len: Some(10)"), "{printed}");
     assert!(printed.contains("x-amz-security-token"), "{printed}");
     assert!(printed.contains("POST"), "{printed}");
 }
@@ -2532,9 +2543,25 @@ fn test_verify_inbound_sigv4_authenticates_retained_request_framing_fields() {
     );
 }
 
+std::thread_local! {
+    pub(super) static NAME_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Count selection work independently of runner load, canonicalization and reference crypto.
+/// Both fixtures have fewer signed names than wire lines. Allow one binary search per line
+/// on each pass, including the final equality check.
+fn assert_selection_cost(lines: usize, passes: usize, check: impl FnOnce()) {
+    NAME_COMPARISONS.set(0);
+    check();
+    let comparisons = NAME_COMPARISONS.get();
+    let limit = passes * lines * (lines.ilog2() as usize + 2);
+    assert!(
+        (1..=limit).contains(&comparisons),
+        "{comparisons} name comparisons for {lines} lines over {passes} passes, expected 1..={limit}"
+    );
+}
+
 /// The prefilter rejects a large list of absent signed names after selecting the wire lines.
-/// A binary search per line takes about two million comparisons at this size. A linear search
-/// per line would take about ten billion, so the 10 s bound leaves room for a loaded debug runner.
 #[test]
 fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan() {
     let (amzdate, datestamp) = format_amz_time(NOW);
@@ -2555,13 +2582,9 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
     // Lines the list does not name: each is a miss, the worst case for a linear scan.
     lines.extend((0..100_000).map(|i| (format!("x-other-{i}"), "v".to_string())));
     let req = request_from_lines(&lines, None, Some(b""), b"");
-    let started = clock_start();
-    assert_prefilter_rejects(&req, "signed-headers", Some(AKID));
-    let took = clock_since(started);
-    assert!(
-        took < std::time::Duration::from_secs(10),
-        "the prefilter took {took:?}"
-    );
+    assert_selection_cost(req.lines.len(), 1, || {
+        assert_prefilter_rejects(&req, "signed-headers", Some(AKID));
+    });
 }
 
 /// The inbound check reaches the same S3 rule as the signer ([`canonical_uri`], over the
@@ -2589,64 +2612,47 @@ fn every_s3_signing_name_is_judged_over_its_path_encoded_once() {
     );
 }
 
-/// The signed headers are selected from the request in time that grows with the request, not with
-/// the product of the signed names and the header lines: an unauthenticated request naming tens of
-/// thousands of signed headers is selected (and here, being correctly signed, verified) quickly.
-/// The wire carries the lines in reverse order and in upper case; each signed value is still found.
+/// Both passes of `judge` select the signed headers in O(n log n) comparisons. The wire carries
+/// the lines in reverse order and in upper case, and the complete signature must still verify.
 #[test]
 fn many_signed_headers_are_selected_in_near_linear_time() {
     const N: usize = 20_000;
-    let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
-    let amzdate = "20150830T123600Z";
-    let now = parse_amz_date(amzdate).unwrap();
-    let payload_hash = sha256_hex(b"{\"x\":1}");
+    let body = br#"{"x":1}"#;
+    let (amzdate, datestamp) = format_amz_time(NOW);
+    let payload_hash = sha256_hex(body);
     let mut headers: Vec<(String, String)> = (0..N)
         .map(|i| (format!("X-H{i:05}"), format!("v{i}")))
         .collect();
     headers.push(("host".to_string(), "svc.example".to_string()));
     headers.push((X_AMZ_CONTENT_SHA256.to_string(), payload_hash.clone()));
-    headers.push((X_AMZ_DATE.to_string(), amzdate.to_string()));
+    headers.push((X_AMZ_DATE.to_string(), amzdate.clone()));
     headers.reverse();
     let (sig, signed_headers) = sign_v4(
-        secret,
+        SECRET,
         &Aws4Request {
             region: "us-east-1",
             service: "svc",
             method: "POST",
-            canonical_uri: "/v1/x",
+            canonical_uri: &uri_encode_path(PATH),
             canonical_query: "",
             headers: &headers,
             payload_hash: &payload_hash,
-            amzdate,
-            datestamp: "20150830",
+            amzdate: &amzdate,
+            datestamp: &datestamp,
         },
     );
-    let parsed = ParsedAuthHeader {
-        access_key_id: "AKIAEXAMPLE1234567890".to_string(),
-        datestamp: "20150830".to_string(),
-        region: "us-east-1".to_string(),
-        service: "svc".to_string(),
-        signed_headers,
-        signature: sig,
-    };
-    let req = InboundRequest {
-        method: "POST",
-        canonical_uri: "/v1/x",
-        canonical_querystring: "",
-        headers: &headers,
-        payload_hash: &payload_hash,
-        amzdate,
-    };
-    let started = clock_start();
-    assert_eq!(
-        verify_inbound_sigv4(&Reference, &parsed, &req, secret, now),
-        Ok(())
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
+         SignedHeaders={signed_headers}, Signature={sig}"
     );
-    let elapsed = clock_since(started);
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "selecting {N} signed headers took {elapsed:?}"
-    );
+    headers.push(("authorization".to_string(), auth));
+    let req = request_from_lines(&headers, None, Some(body), b"");
+    assert_selection_cost(req.lines.len(), 2, || {
+        assert_eq!(
+            judge_with(&req, &mut Fake::default()),
+            Judgement::Identity(AKID)
+        );
+    });
 }
 
 /// A `SignedHeaders` name that is not ASCII is refused, even when the signature is real: the
@@ -2731,16 +2737,6 @@ fn parse_amz_date_refuses_every_non_digit_field() {
     }
     assert_eq!(parse_amz_date("99991231T235959Z"), Some(253_402_300_799));
     assert_eq!(parse_amz_date("19700101T000001Z"), Some(1));
-}
-
-/// The start of a timed stretch: the one clock read of this fn.
-fn clock_start() -> std::time::Instant {
-    std::time::Instant::now()
-}
-
-/// How long a stretch begun at `started` has run: the one clock read of this fn.
-fn clock_since(started: std::time::Instant) -> std::time::Duration {
-    started.elapsed()
 }
 
 /// A request of `lines`, as `logged_judging` builds it.

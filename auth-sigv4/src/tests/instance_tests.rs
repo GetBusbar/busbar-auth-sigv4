@@ -71,6 +71,7 @@ fn a_config_in_no_known_shape_is_refused_without_echoing_it() {
         let (code, text) = refusal(bad);
         assert_eq!(code, refused::R_CONFIG, "{bad}");
         assert!(text.starts_with("config: must be"), "{text}");
+        assert!(text.contains(r#""sigv4" | "sigv4-eventstream""#), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
     }
     let (code, text) = refusal(&format!(r#"{{"style":"kerberos","settings":{SCOPE}}}"#));
@@ -81,6 +82,23 @@ fn a_config_in_no_known_shape_is_refused_without_echoing_it() {
     );
     let (_, text) = refusal(r#"{"style":"sigv4","settings":{}}"#);
     assert_eq!(text, "settings.service: required for sigv4 signing");
+}
+
+#[test]
+fn eventstream_without_credential_is_refused_at_check_and_open() {
+    let config =
+        r#"{"style":"sigv4-eventstream","settings":{"service":"bedrock","region":"us-east-1"}}"#;
+    for opening in [false, true] {
+        let Err(e) = read(&Reference, config.as_bytes(), opening) else {
+            panic!("{config}: accepted (opening {opening})");
+        };
+        assert_eq!(e.code(), refused::R_CONFIG, "opening {opening}");
+        assert_eq!(
+            e.text(),
+            "config: style sigv4-eventstream requires a credential",
+            "opening {opening}"
+        );
+    }
 }
 
 /// A custody handle is 1..=65535: both ends open, and one past either end is refused by `check`
@@ -139,6 +157,103 @@ fn a_url_splits_into_authority_path_and_query() {
     assert_eq!(split_url("https://user@/p"), None);
     // A `#` before the `?` ends the URL there: the `?` is fragment text, not a query.
     assert_eq!(split_url("https://h/p#frag?x=1"), Some(("h", "/p", None)));
+    // Scheme-default ports are stripped to match the `Host` header core sends on the wire;
+    // non-default ports stay.
+    assert_eq!(
+        split_url("https://svc.eu-west-1.amazonaws.com:443/p/q?a=1"),
+        Some(("svc.eu-west-1.amazonaws.com", "/p/q", Some("a=1")))
+    );
+    assert_eq!(
+        split_url("HTTPS://svc.example:443/p"),
+        Some(("svc.example", "/p", None))
+    );
+    assert_eq!(
+        split_url("wss://svc.example:443/stream"),
+        Some(("svc.example", "/stream", None))
+    );
+    assert_eq!(
+        split_url("http://svc.example:80/p"),
+        Some(("svc.example", "/p", None))
+    );
+    assert_eq!(
+        split_url("ws://svc.example:80/stream"),
+        Some(("svc.example", "/stream", None))
+    );
+    assert_eq!(
+        split_url("https://[2001:db8::1]:443/p"),
+        Some(("[2001:db8::1]", "/p", None))
+    );
+    assert_eq!(
+        split_url("https://svc.example:80/p"),
+        Some(("svc.example:80", "/p", None))
+    );
+    assert_eq!(
+        split_url("http://svc.example:443/p"),
+        Some(("svc.example:443", "/p", None))
+    );
+    assert_eq!(
+        split_url("https://svc.example:4430/p"),
+        Some(("svc.example:4430", "/p", None))
+    );
+    assert_eq!(split_url("https://:443/p"), None);
+}
+
+#[test]
+fn explicit_default_ports_sign_like_portless_urls_and_non_default_ports_stay_signed() {
+    let raw = format!("AKIDEXAMPLE:{SECRET}");
+
+    let portless = request();
+    let mut with_443 = request();
+    with_443.url = "https://svc.us-east-1.amazonaws.com:443/p/q";
+    assert_eq!(
+        fields(&run(&with_443, &raw, Who::Own).expect("signs :443")),
+        fields(&run(&portless, &raw, Who::Own).expect("signs portless"))
+    );
+
+    let mut plain_portless = request();
+    plain_portless.url = "http://svc.us-east-1.amazonaws.com/p/q";
+    let mut with_80 = request();
+    with_80.url = "http://svc.us-east-1.amazonaws.com:80/p/q";
+    assert_eq!(
+        fields(&run(&with_80, &raw, Who::Own).expect("signs :80")),
+        fields(&run(&plain_portless, &raw, Who::Own).expect("signs plain portless"))
+    );
+
+    let mut with_8443 = request();
+    with_8443.url = "https://svc.us-east-1.amazonaws.com:8443/p/q";
+    let (set_8443, _) = fields(&run(&with_8443, &raw, Who::Own).expect("signs :8443"));
+    let (set_portless, _) = fields(&run(&portless, &raw, Who::Own).expect("signs portless"));
+    assert_ne!(set_8443[0].1, set_portless[0].1);
+
+    let hash = crate::sigv4::sha256_hex(b"{}");
+    let signed_over = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        (
+            "host".to_string(),
+            "svc.us-east-1.amazonaws.com:8443".to_string(),
+        ),
+        ("x-amz-content-sha256".to_string(), hash.clone()),
+        ("x-amz-date".to_string(), "20150830T123600Z".to_string()),
+    ];
+    let (signature, signed_headers) = crate::fixtures::sign_v4(
+        SECRET,
+        &crate::recipe::Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: "/p/q",
+            canonical_query: "",
+            headers: &signed_over,
+            payload_hash: &hash,
+            amzdate: "20150830T123600Z",
+            datestamp: "20150830",
+        },
+    );
+    let expected_8443 = format!(
+        "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/svc/aws4_request, \
+         SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    assert_eq!(set_8443[0].1, expected_8443);
 }
 
 #[test]
@@ -254,15 +369,9 @@ pub(super) fn answer(
     Ok(reply)
 }
 
-/// `eventstream::frame` over the records of one frame request, collected into the records an answer was.
-fn frame_of(
-    env: &impl crate::crypto::Env,
-    params: &SigV4Params,
-    credential: CredentialView<'_>,
-    keys: &DayKeys,
-    bytes: &[u8],
-) -> Result<Reply, Fail> {
-    let records = Records::new(bytes).scan(false, |broken, rec| {
+/// Parse frame records from a test reply buffer.
+fn frame_records(bytes: &[u8]) -> impl Iterator<Item = FrameRecord<'_>> {
+    Records::new(bytes).scan(false, |broken, rec| {
         if *broken {
             return None;
         }
@@ -292,8 +401,18 @@ fn frame_of(
         };
         *broken = judged.is_none();
         Some(judged.unwrap_or(FrameRecord::Malformed))
-    });
-    let frame = eventstream::Frame::parse(records)?;
+    })
+}
+
+/// `eventstream::frame` over the records of one frame request, collected into the records an answer was.
+fn frame_of(
+    env: &impl crate::crypto::Env,
+    params: &SigV4Params,
+    credential: CredentialView<'_>,
+    keys: &DayKeys,
+    bytes: &[u8],
+) -> Result<Reply, Fail> {
+    let frame = eventstream::Frame::parse(frame_records(bytes))?;
     let mut reply = Reply::new();
     eventstream::frame(env, params, credential, keys, frame, |put| match put {
         eventstream::Put::Out(parts) => reply.put_parts(auth::tag::FR_OUT, parts),
@@ -1243,6 +1362,151 @@ fn a_lent_credentials_day_key_is_never_kept() {
     }
     let (_, own_again) = own_signature(&binding, &env, URL, NOW + 1, SECRET);
     assert_eq!(own_again, 1, "a lent call does not evict the own day key");
+}
+
+/// Host crypto that fails on the `fail_on`th (1-based) HMAC call, so every derivation and
+/// signature step can be failed independently.
+struct FailOnNthHmac {
+    fail_on: usize,
+    hmacs: std::cell::Cell<usize>,
+}
+
+impl FailOnNthHmac {
+    fn new(fail_on: usize) -> Self {
+        Self {
+            fail_on,
+            hmacs: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl crate::crypto::Env for FailOnNthHmac {
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], busbar_plugin_sdk::host::CryptoErr> {
+        Reference.sha256(data)
+    }
+
+    fn sha256_into(
+        &self,
+        data: &[u8],
+        out: &mut crate::crypto::Key32,
+    ) -> Result<(), busbar_plugin_sdk::host::CryptoErr> {
+        Reference.sha256_into(data, out)
+    }
+
+    fn hmac_sha256(
+        &self,
+        key: &[u8],
+        data: &[u8],
+        out: &mut crate::crypto::Key32,
+    ) -> Result<(), busbar_plugin_sdk::host::CryptoErr> {
+        let step = self.hmacs.get() + 1;
+        self.hmacs.set(step);
+        if step == self.fail_on {
+            return Err(busbar_plugin_sdk::host::CryptoErr::Rng);
+        }
+        Reference.hmac_sha256(key, data, out)
+    }
+
+    fn note(&self, level: u32, msg: &str) {
+        Reference.note(level, msg);
+    }
+}
+
+#[test]
+fn a_host_crypto_error_refuses_outbound_and_frame_with_nothing_emitted_or_held() {
+    let raw = format!("AKIDEXAMPLE:{SECRET}");
+    let r = request();
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded, Some(raw.as_bytes())).expect("parses");
+    let fresh_outbound =
+        answer(&Reference, NOW, &binding(), &head, raw.as_bytes(), Who::Own).expect("signs");
+
+    let credential = CredentialView::parse(&raw).expect("credential");
+    let chain = stream_vector().seed;
+    let frame_req = frame_request(chain.as_bytes(), b"event", 0, NOW);
+    let fresh_frame = frame_of(
+        &Reference,
+        &binding().params,
+        credential,
+        &DayKeys::new(),
+        frame_req.as_bytes(),
+    )
+    .expect("signs frame");
+
+    // Steps 1..=4 are day-key derivation (`derive_day_key`); step 5 is the signature HMAC.
+    for fail_on in 1..=5 {
+        let env = FailOnNthHmac::new(fail_on);
+        let outbound_binding = binding();
+        let mut emitted = 0_usize;
+        let err = super::answer(
+            &env,
+            NOW,
+            &outbound_binding,
+            &head,
+            raw.as_bytes(),
+            Who::Own,
+            |_| {
+                emitted += 1;
+                Ok(())
+            },
+        )
+        .expect_err("outbound must refuse on crypto error");
+        assert_eq!(emitted, 0, "outbound step {fail_on} emitted nothing");
+        assert!(!err.text().contains(SECRET), "secret must not leak");
+
+        let counting = CountingEnv::default();
+        let (retried, hmacs) = own_signature(&outbound_binding, &counting, r.url, NOW, SECRET);
+        assert_eq!(
+            retried,
+            fresh_outbound.as_bytes(),
+            "outbound retry after step {fail_on} matches fresh binding"
+        );
+        assert_eq!(
+            hmacs,
+            if fail_on <= 4 { 5 } else { 1 },
+            "outbound step {fail_on} kept nothing when derivation failed"
+        );
+
+        let env = FailOnNthHmac::new(fail_on);
+        let frame_binding = binding();
+        let parsed_frame =
+            eventstream::Frame::parse(frame_records(frame_req.as_bytes())).expect("parsed frame");
+        let mut frame_emitted = 0_usize;
+        let frame_err = eventstream::frame(
+            &env,
+            &frame_binding.params,
+            credential,
+            &frame_binding.keys,
+            parsed_frame,
+            |_| {
+                frame_emitted += 1;
+                Ok(())
+            },
+        )
+        .expect_err("frame must refuse on crypto error");
+        assert_eq!(frame_emitted, 0, "frame step {fail_on} emitted nothing");
+        assert!(!frame_err.text().contains(SECRET), "secret must not leak");
+
+        let counting = CountingEnv::default();
+        let retried_frame = frame_of(
+            &counting,
+            &frame_binding.params,
+            credential,
+            &frame_binding.keys,
+            frame_req.as_bytes(),
+        )
+        .expect("frame retry succeeds");
+        assert_eq!(
+            retried_frame.as_bytes(),
+            fresh_frame.as_bytes(),
+            "frame retry after step {fail_on} matches fresh binding"
+        );
+        assert_eq!(
+            counting.hmacs.get(),
+            if fail_on <= 4 { 5 } else { 1 },
+            "frame step {fail_on} kept nothing when derivation failed"
+        );
+    }
 }
 
 // The rc1 promise suite (busbar-release signoff/suite) tests over this harness.

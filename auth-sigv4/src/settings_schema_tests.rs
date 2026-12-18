@@ -67,11 +67,18 @@ fn the_config_schema_matches_the_config_judgement() {
             false,
             false,
         ),
+        // A binding names its service.
         (
             json!({"style": "sigv4", "settings": {"region": "r1"}}),
-            true,
+            false,
             false,
         ),
+        (
+            json!({"style": "sigv4", "settings": {"service": null, "region": "r1"}}),
+            false,
+            false,
+        ),
+        (json!({"style": "sigv4"}), false, false),
         (
             json!({"style": "sigv4", "settings": {"service": "S3", "region": "us-east-1"}}),
             false,
@@ -128,6 +135,25 @@ fn the_config_schema_matches_the_config_judgement() {
             true,
             true,
         ),
-        (json!({"style": "sigv4", "settings": null}), true, false),
+        (json!({"style": "sigv4", "settings": null}), false, false),
+        // sigv4-eventstream has no passthrough: it needs its own credential.
+        (
+            json!({"style": "sigv4-eventstream", "settings": {"service": "svc"}}),
+            false,
+            false,
+        ),
+        (
+            json!({"style": "sigv4-eventstream", "credential": null, "settings": {"service": "svc"}}),
+            false,
+            false,
+        ),
+        // An inbound verifier takes no credential or settings.
+        (json!({"credential": {"$secret": 1}}), false, false),
+        (json!({"settings": {}}), false, false),
+        (
+            json!({"style": null, "settings": {"service": "s3"}}),
+            false,
+            false,
+        ),
     ]);
 }

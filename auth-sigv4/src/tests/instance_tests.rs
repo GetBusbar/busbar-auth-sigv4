@@ -159,6 +159,23 @@ fn a_url_splits_into_authority_path_and_query() {
     assert_eq!(split_url("https://h/p#frag?x=1"), Some(("h", "/p", None)));
     // Scheme-default ports are stripped to match the `Host` header core sends on the wire;
     // non-default ports stay.
+    for (url, authority) in [
+        (
+            "https://bedrock-runtime.us-east-1.amazonaws.com:443/p",
+            "bedrock-runtime.us-east-1.amazonaws.com",
+        ),
+        ("HTTPS://svc.example:443", "svc.example"),
+        ("wss://svc.example:443/s", "svc.example"),
+        ("http://svc.example:80/p", "svc.example"),
+        ("ws://svc.example:80/s", "svc.example"),
+        ("https://u:p@[::1]:443/p", "[::1]"),
+        ("https://svc.example:8443/p", "svc.example:8443"),
+        ("https://svc.example:80/p", "svc.example:80"),
+        ("http://svc.example:443/p", "svc.example:443"),
+        ("http://svc.example:8080/p", "svc.example:8080"),
+    ] {
+        assert_eq!(split_url(url).map(|(a, _, _)| a), Some(authority), "{url}");
+    }
     assert_eq!(
         split_url("https://svc.eu-west-1.amazonaws.com:443/p/q?a=1"),
         Some(("svc.eu-west-1.amazonaws.com", "/p/q", Some("a=1")))
@@ -254,6 +271,15 @@ fn explicit_default_ports_sign_like_portless_urls_and_non_default_ports_stay_sig
          SignedHeaders={signed_headers}, Signature={signature}"
     );
     assert_eq!(set_8443[0].1, expected_8443);
+}
+
+#[test]
+fn the_config_shape_refusal_names_both_styles() {
+    let (_, text) = refusal(r#"{"style":"sigv4-eventstream","setings":{}}"#);
+    assert!(
+        text.contains(r#""style": "sigv4" | "sigv4-eventstream""#),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1247,6 +1273,119 @@ fn the_own_day_key_is_derived_once_per_day() {
     let (_, second) = own_signature(&binding, &env, URL, NOW + 1, SECRET);
     eprintln!("day-key guard: hmac calls per request, first={first} same-day repeat={second}");
     assert_eq!(second + 4, first, "a same-day repeat reuses the day key");
+}
+
+/// A host whose `fail_at`-th HMAC (counting from 1) fails; every other call is the reference.
+struct FailingEnv {
+    fail_at: usize,
+    hmacs: std::cell::Cell<usize>,
+}
+
+impl FailingEnv {
+    fn at(fail_at: usize) -> Self {
+        Self {
+            fail_at,
+            hmacs: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl crate::crypto::Env for FailingEnv {
+    fn sha256(&self, data: &[u8]) -> Result<[u8; 32], busbar_plugin_sdk::host::CryptoErr> {
+        Reference.sha256(data)
+    }
+
+    fn sha256_into(
+        &self,
+        data: &[u8],
+        out: &mut crate::crypto::Key32,
+    ) -> Result<(), busbar_plugin_sdk::host::CryptoErr> {
+        Reference.sha256_into(data, out)
+    }
+
+    fn hmac_sha256(
+        &self,
+        key: &[u8],
+        data: &[u8],
+        out: &mut crate::crypto::Key32,
+    ) -> Result<(), busbar_plugin_sdk::host::CryptoErr> {
+        let call = self.hmacs.get() + 1;
+        self.hmacs.set(call);
+        if call == self.fail_at {
+            return Err(busbar_plugin_sdk::host::CryptoErr::Rng);
+        }
+        Reference.hmac_sha256(key, data, out)
+    }
+
+    fn note(&self, level: u32, msg: &str) {
+        Reference.note(level, msg);
+    }
+}
+
+/// A host HMAC failure at any step of an own-credential signature refuses the call, and holds no
+/// day key: a retry on the same binding signs what a fresh binding signs.
+#[test]
+fn a_failed_host_hmac_refuses_the_request_and_holds_no_day_key() {
+    const URL: &str = "https://svc.us-east-1.amazonaws.com/p/q";
+    let counting = CountingEnv::default();
+    let (expected, steps) = own_signature(&binding(), &counting, URL, NOW, SECRET);
+    let mut r = request();
+    r.url = URL;
+    let encoded = bytes(&r);
+    let head = parse_head(&encoded, None).expect("parses");
+    let raw = format!("AKIDEXAMPLE:{SECRET}");
+    for fail_at in 1..=steps {
+        let binding = binding();
+        let failing = FailingEnv::at(fail_at);
+        let refused = answer(&failing, NOW, &binding, &head, raw.as_bytes(), Who::Own);
+        assert!(refused.is_err(), "HMAC {fail_at} of {steps}");
+        let retried =
+            answer(&Reference, NOW, &binding, &head, raw.as_bytes(), Who::Own).expect("signs");
+        assert_eq!(retried.as_bytes(), expected.as_slice(), "HMAC {fail_at}");
+    }
+}
+
+/// The same for a stream frame: a failed HMAC refuses the frame and the binding's held day key
+/// stays empty, so the retry signs what a fresh binding signs.
+#[test]
+fn a_failed_host_hmac_refuses_the_frame_and_holds_no_day_key() {
+    const CONFIG: &str = r#"{"style":"sigv4-eventstream","credential":{"$secret":1},"settings":{"service":"testservice","region":"us-east-1"}}"#;
+    let vector = stream_vector();
+    let frame = &vector.frames[0];
+    let payload = hex::decode(&frame.payload).expect("inner event");
+    let req = frame_request(vector.seed.as_bytes(), &payload, 0, frame.now);
+    let raw = format!("AKIDEXAMPLE:{SECRET}");
+    let fresh = read_ok(CONFIG, true).binding.expect("stream binding");
+    let counting = CountingEnv::default();
+    let expected = frame_of(
+        &counting,
+        &fresh.params,
+        CredentialView::parse(&raw).expect("credential"),
+        &fresh.keys,
+        req.as_bytes(),
+    )
+    .expect("signed frame");
+    let steps = counting.hmacs.get();
+    for fail_at in 1..=steps {
+        let binding = read_ok(CONFIG, true).binding.expect("stream binding");
+        let refused = frame_of(
+            &FailingEnv::at(fail_at),
+            &binding.params,
+            CredentialView::parse(&raw).expect("credential"),
+            &binding.keys,
+            req.as_bytes(),
+        );
+        assert!(refused.is_err(), "HMAC {fail_at} of {steps}");
+        let retried = frame_of(
+            &Reference,
+            &binding.params,
+            CredentialView::parse(&raw).expect("credential"),
+            &binding.keys,
+            req.as_bytes(),
+        )
+        .expect("signed frame");
+        assert_eq!(retried.as_bytes(), expected.as_bytes(), "HMAC {fail_at}");
+    }
 }
 
 /// GOLDEN: a binding that keeps its day key signs byte-for-byte what a binding with no kept key

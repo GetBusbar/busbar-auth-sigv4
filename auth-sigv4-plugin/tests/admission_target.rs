@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! An explicitly supplied harness must still match the plugin's executable target.
+#![cfg(unix)]
+
 #[path = "support/admission_host.rs"]
 mod admission_host;
 

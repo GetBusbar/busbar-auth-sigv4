@@ -2548,7 +2548,7 @@ std::thread_local! {
 }
 
 /// Count selection work independently of runner load, canonicalization and reference crypto.
-/// Both fixtures have fewer signed names than wire lines. Allow one binary search per line
+/// Each fixture has fewer signed names than wire lines. Allow one binary search per line
 /// on each pass, including the final equality check.
 fn assert_selection_cost(lines: usize, passes: usize, check: impl FnOnce()) {
     NAME_COMPARISONS.set(0);
@@ -2650,6 +2650,49 @@ fn many_signed_headers_are_selected_in_near_linear_time() {
     assert_selection_cost(req.lines.len(), 2, || {
         assert_eq!(
             judge_with(&req, &mut Fake::default()),
+            Judgement::Identity(AKID)
+        );
+    });
+}
+
+/// With Authorization first on the wire, both passes of `judge` still select the signed
+/// headers in O(n log n) comparisons and admit the correctly signed request.
+#[test]
+fn judge_selects_many_signed_headers_in_near_linear_time() {
+    const N: usize = 20_000;
+    let body: &[u8] = b"{\"x\":1}";
+    let (amzdate, datestamp) = format_amz_time(NOW);
+    let payload_hash = sha256_hex(body);
+    let mut headers: Vec<(String, String)> = (0..N)
+        .map(|i| (format!("X-H{i:05}"), format!("v{i}")))
+        .collect();
+    headers.push(("host".to_string(), "svc.example".to_string()));
+    headers.push((X_AMZ_CONTENT_SHA256.to_string(), payload_hash.clone()));
+    headers.push((X_AMZ_DATE.to_string(), amzdate.clone()));
+    headers.reverse();
+    let (sig, signed_headers) = sign_v4(
+        SECRET,
+        &Aws4Request {
+            region: "us-east-1",
+            service: "svc",
+            method: "POST",
+            canonical_uri: &uri_encode_path(PATH),
+            canonical_query: "",
+            headers: &headers,
+            payload_hash: &payload_hash,
+            amzdate: &amzdate,
+            datestamp: &datestamp,
+        },
+    );
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={AKID}/{datestamp}/us-east-1/svc/aws4_request, \
+         SignedHeaders={signed_headers}, Signature={sig}"
+    );
+    let mut lines = vec![("authorization".to_string(), auth)];
+    lines.extend(headers);
+    assert_selection_cost(lines.len(), 2, || {
+        assert_eq!(
+            run(&lines, None, Some(body), &mut Fake::default()),
             Judgement::Identity(AKID)
         );
     });

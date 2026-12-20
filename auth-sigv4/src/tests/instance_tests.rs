@@ -85,6 +85,18 @@ fn a_config_in_no_known_shape_is_refused_without_echoing_it() {
 }
 
 #[test]
+fn a_positional_credential_is_refused_at_check_and_open() {
+    for style in ["sigv4", "sigv4-eventstream"] {
+        let config = format!(r#"{{"style":"{style}","credential":[1],"settings":{SCOPE}}}"#);
+        for opening in [false, true] {
+            let err = read(&Reference, config.as_bytes(), opening).unwrap_err();
+            assert_eq!(err.code(), refused::R_CONFIG);
+            assert!(err.text().starts_with("config: must be"));
+        }
+    }
+}
+
+#[test]
 fn eventstream_without_credential_is_refused_at_check_and_open() {
     let config =
         r#"{"style":"sigv4-eventstream","settings":{"service":"bedrock","region":"us-east-1"}}"#;

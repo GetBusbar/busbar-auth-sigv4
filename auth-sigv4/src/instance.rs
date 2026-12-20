@@ -37,11 +37,47 @@ use crate::{cold, migrate};
 mod eventstream;
 
 /// The config's `credential`: `{"$secret": n}`, the position core wrote (IF §6.3, §12.7).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub(crate) struct SecretRef {
     #[serde(rename = "$secret")]
     pub(crate) n: u32,
+}
+
+// A derived struct also accepts the positional sequence [n]. Only the object binds a secret.
+impl<'de> Deserialize<'de> for SecretRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+
+        #[derive(Deserialize)]
+        #[serde(field_identifier)]
+        enum Field {
+            #[serde(rename = "$secret")]
+            Secret,
+        }
+
+        struct SecretObject;
+
+        impl<'de> Visitor<'de> for SecretObject {
+            type Value = SecretRef;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object with one $secret position")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SecretRef, A::Error> {
+                let Some(Field::Secret) = map.next_key()? else {
+                    return Err(A::Error::missing_field("$secret"));
+                };
+                let n = map.next_value()?;
+                if map.next_key::<Field>()?.is_some() {
+                    return Err(A::Error::duplicate_field("$secret"));
+                }
+                Ok(SecretRef { n })
+            }
+        }
+
+        deserializer.deserialize_map(SecretObject)
+    }
 }
 
 /// The instance's config as core bound it. Unknown keys are refused.

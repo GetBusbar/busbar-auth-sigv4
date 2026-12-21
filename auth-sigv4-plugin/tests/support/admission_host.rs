@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Core's published test-harness build at the same pin as the plugin SDK. It has the existing
-//! fixture-root input; the production `BUSBAR_BIN` deliberately does not.
+//! Resolves core's published test-harness binary pinned to the same commit as `busbar-plugin-sdk`.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -51,8 +50,7 @@ fn fetch(base: &str, file: &str, out: &Path) {
     );
 }
 
-/// The core commit the SDK resolved to: `.busbar-ref` names a tag (or commit), and Cargo.lock
-/// records the commit that pin resolved to for `busbar-plugin-sdk`.
+/// Verifies `.busbar-ref`, `Cargo.lock`, and `CORE_REF` resolve to the same core commit.
 fn revision() -> &'static str {
     let pin = include_str!("../../../.busbar-ref")
         .split_whitespace()
@@ -107,8 +105,7 @@ fn target_arch() -> &'static str {
     }
 }
 
-/// The CPU architecture of the host's native 64-bit executable image: ELF64 on Linux, Mach-O 64
-/// on macOS.
+/// Reads the host's native 64-bit executable header (ELF64 on Linux, Mach-O 64 on macOS).
 fn image_arch(header: &[u8; 64]) -> &'static str {
     if cfg!(target_os = "macos") {
         assert_eq!(
@@ -164,8 +161,7 @@ pub fn executable(work: &Path) -> PathBuf {
             path.is_absolute() && path.is_file(),
             "BUSBAR_TEST_HARNESS_BIN must name the existing absolute harness binary"
         );
-        // Shared plugin CI verifies SHA256SUMS before exporting this path. Keep the SDK pin
-        // and actual image target checks here too, including for explicitly supplied local hosts.
+        // CI verifies SHA256SUMS before exporting; keep SDK pin and target checks for all hosts.
         if std::env::var_os("CI_API_V4_URL").is_some() {
             revision();
         }
@@ -173,8 +169,7 @@ pub fn executable(work: &Path) -> PathBuf {
         return path;
     }
 
-    // An older CI policy can fetch the same-pin native artifact directly; it never falls back
-    // to another architecture or to the production host, which trusts no harness key.
+    // Fetch the same-pin native artifact; never fall back across architectures or to production.
     let api = std::env::var("CI_API_V4_URL")
         .expect("set BUSBAR_TEST_HARNESS_BIN to core's published test-harness binary");
     let revision = revision();

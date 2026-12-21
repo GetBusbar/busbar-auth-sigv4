@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The embedded schema and the real config judgement (`instance::read`, the one `open` and `check`
-//! share) agree on representative configs.
+//! Verifies `settings.schema.json` matches `instance::read` across representative configs.
 
 use super::*;
 use crate::crypto::reference::Reference;
 use serde_json::{json, Value};
 
-/// (config, the schema accepts it, `read` accepts it).
 fn check(cases: &[(Value, bool, bool)]) {
     let schema: Value = serde_json::from_str(CONFIG_SCHEMA).expect("schema JSON");
     let validator = jsonschema::validator_for(&schema).expect("valid config schema");
@@ -31,7 +29,6 @@ fn check(cases: &[(Value, bool, bool)]) {
 fn the_config_schema_matches_the_config_judgement() {
     let scope = json!({"service": "s3", "region": "us-east-1"});
     check(&[
-        // An inbound verifier takes nothing.
         (json!({}), true, true),
         (json!({"style": "sigv4", "settings": scope}), true, true),
         (
@@ -49,25 +46,22 @@ fn the_config_schema_matches_the_config_judgement() {
             true,
             true,
         ),
-        // The region is optional: with none, the request's host names it.
         (
             json!({"style": "sigv4", "settings": {"service": "s3"}}),
             true,
             true,
         ),
-        // The 1.5.5 key is accepted (and dropped on open).
+        // Legacy key accepted here and dropped on open.
         (
             json!({"style": "sigv4", "settings": {"service": "s3", "region": "r1", "region_unread": "w"}}),
             true,
             true,
         ),
-        // A key another configuration once forwarded is no setting of this style.
         (
             json!({"style": "sigv4", "settings": {"service": "s3", "region": "r1", "token_url": false}}),
             false,
             false,
         ),
-        // A binding names its service.
         (
             json!({"style": "sigv4", "settings": {"region": "r1"}}),
             false,
@@ -94,7 +88,6 @@ fn the_config_schema_matches_the_config_judgement() {
             false,
             false,
         ),
-        // The 1.5.5-parity region keys: a list of labels and a default.
         (
             json!({"style": "sigv4", "settings": {"service": "bedrock", "region_after": ["bedrock-runtime", "bedrock"], "region_default": "us-east-1"}}),
             true,
@@ -125,7 +118,6 @@ fn the_config_schema_matches_the_config_judgement() {
         (json!([]), false, false),
         (json!([1]), false, false),
         (Value::Null, false, false),
-        // An explicit null is the key left out, in the schema as in `read`.
         (json!({"style": null}), true, true),
         (
             json!({"style": null, "credential": null, "settings": null}),
@@ -138,7 +130,6 @@ fn the_config_schema_matches_the_config_judgement() {
             true,
         ),
         (json!({"style": "sigv4", "settings": null}), false, false),
-        // sigv4-eventstream has no passthrough: it needs its own credential.
         (
             json!({"style": "sigv4-eventstream", "settings": {"service": "svc"}}),
             false,
@@ -149,7 +140,6 @@ fn the_config_schema_matches_the_config_judgement() {
             false,
             false,
         ),
-        // An inbound verifier takes no credential or settings.
         (json!({"credential": {"$secret": 1}}), false, false),
         (json!({"settings": {}}), false, false),
         (

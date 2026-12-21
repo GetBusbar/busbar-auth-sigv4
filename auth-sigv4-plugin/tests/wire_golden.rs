@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open, every inbound verify and its issued lookup, every outbound signature, every
-//! held-stream frame, each refusal) was recorded from the image before its port to the typed interface, and the
-//! image must answer exactly it. A changed byte fails here with the transcript. The recorder's host has a fixed
-//! clock (2023-11-14T22:13:20Z) and stand-in crypto: a MAC of N bytes is `key ‖ data` cut or zero-padded to N, so
-//! every derived key of a 40-byte secret is the first 32 bytes of `AWS4 ‖ secret`, and so is a signature.
+//! Byte-for-byte wire golden check against `wire_golden.txt` using a fixed clock
+//! (2023-11-14T22:13:20Z) and stand-in crypto (`key || data` truncated/zero-padded to N bytes).
 
 mod golden;
 
@@ -15,7 +11,6 @@ use busbar_plugin_sdk::need::{need_status, op};
 use busbar_plugin_sdk::records::{tag, Reply, Writer};
 use golden::{need_res, AuthCall};
 
-// GAP-021-08: the keyless-binding contract shares this file's golden recorder.
 #[path = "support/rc1_contract.rs"]
 mod rc1_contract;
 
@@ -33,7 +28,6 @@ fn fixed32(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// The signature the stand-in crypto makes of any request under `SECRET`.
 fn signature() -> String {
     hex::encode(&[b"AWS4".as_slice(), SECRET.as_bytes()].concat()[..32])
 }
@@ -44,7 +38,6 @@ fn authorization(date: &str, signed: &str, sig: &str) -> String {
     )
 }
 
-/// One inbound verify of a signed request, as core calls it: `issued` is `None` on the first call.
 fn verify<'a>(
     headers: &'a [(&'a str, &'a [u8])],
     body: &'a [u8],
@@ -151,7 +144,6 @@ fn inbound() -> String {
     golden::auth(&busbar_auth_sigv4::PLUGIN, b"{}", &calls, |_| Vec::new())
 }
 
-/// One outbound request as core builds it.
 fn request(url: &str, method: &str, lent: Option<(&str, &[u8])>, hash: bool) -> AuthCall<'static> {
     let mut r = Reply::new();
     if !method.is_empty() {
@@ -231,7 +223,6 @@ fn the_wire_is_the_recorded_golden() {
     ];
     let mut wire = inbound();
     wire += &golden::auth(plugin, fixed, &calls, secret(OWN.as_bytes()));
-    // Login (each step) and refresh are not served: each is refused as unsupported.
     wire += &golden::auth(
         plugin,
         fixed,

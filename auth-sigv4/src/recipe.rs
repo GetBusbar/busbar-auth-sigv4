@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! SigV4 framing and key derivation owned by this auth plugin, over the host's crypto
-//! ([`Env`]): the day key is an HMAC chain, the canonical request is hashed with the host's
-//! SHA-256 and the signature is the host's HMAC over the string to sign.
-//!
-//! THE CANONICAL REQUEST'S CUSTODY: it is composed once, in a [`Canon`] (wiped), because any byte
-//! of it may be credential material: a session token, a query (a presigned URL carries its
-//! signature and token there), or the value of a signed `x-amz-*` line (an SSE-C key, a forwarded
-//! token). The day key and the signature's raw bytes live in [`Key32`] (wiped on drop), and the
-//! derivation seed in a [`Page`] (wiped).
+//! SigV4 canonical-request framing, key derivation, signing, and verification over [`Env`].
+//! The canonical request, seed, day key, and raw MAC live in self-wiping buffers (`Canon`, `Page`,
+//! `Key32`) because signed headers or queries may contain credentials or session tokens.
 
 use std::{cmp::Ordering, collections::BTreeMap, fmt::Write as _};
 
@@ -20,8 +14,7 @@ use crate::inbound::X_AMZ_SECURITY_TOKEN;
 use crate::sigv4::{Hex64, SIGNATURE_TERMINATION, SIGV4_ALGORITHM};
 use crate::text::{Canon, Page, Wide};
 
-/// The request a signature covers. `headers` are (name, value) pairs in any order; names are
-/// case-insensitive and values are normalized here, so a caller lends what it was sent.
+/// Request inputs for signing or verification; header names are case-insensitive and normalized here.
 pub(crate) struct Aws4Request<'a, H = String> {
     pub region: &'a str,
     pub service: &'a str,
@@ -34,20 +27,14 @@ pub(crate) struct Aws4Request<'a, H = String> {
     pub datestamp: &'a str,
 }
 
-/// A signature, and the `SignedHeaders` list it covers.
 #[cfg(test)]
 pub(crate) struct Signature {
     pub signature: String,
     pub signed_headers: String,
 }
 
-/// The day key for `date`, `region` and `service` under the secret access key `secret`, written in place into
-/// `out`. The chain (kDate, kRegion, kService, kSigning) runs through one pair of wiped holders, `out` and a
-/// local spare, taking turns: no key is returned or moved by value.
-///
-/// # Errors
-///
-/// The host's crypto error; `out` then holds no finished key (the caller drops it, wiped).
+/// Derives the SigV4 day key (kDate -> kRegion -> kService -> kSigning) in place into `out`
+/// using only wiped buffers so no key material is moved by value.
 pub(crate) fn derive_day_key(
     env: &impl Env,
     secret: &str,
@@ -56,7 +43,6 @@ pub(crate) fn derive_day_key(
     service: &str,
     out: &mut Key32,
 ) -> Result<(), CryptoErr> {
-    // The seed is built on the stack and wiped when this returns: no heap for a secret under 252 bytes.
     let mut seed = Page::new();
     seed.push_str("AWS4");
     seed.push_str(secret);
@@ -67,13 +53,10 @@ pub(crate) fn derive_day_key(
     env.hmac_sha256(spare.as_bytes(), SIGNATURE_TERMINATION.as_bytes(), out)
 }
 
-/// `name` lowercased, a character at a time: the order and the identity of a canonical header
-/// name, with no lowercased copy of it (the order of the characters is the order of their UTF-8).
 fn lower(name: &str) -> impl Iterator<Item = char> + '_ {
     name.chars().flat_map(char::to_lowercase)
 }
 
-/// A borrowed header name compared in its canonical lowercase form.
 struct HeaderName<'a>(&'a str);
 
 impl Ord for HeaderName<'_> {
@@ -96,15 +79,14 @@ impl PartialEq for HeaderName<'_> {
 
 impl Eq for HeaderName<'_> {}
 
-/// The string to sign for `r`; the `SignedHeaders` list is written to `signed_headers`. `token`
-/// is the session token, signed as the `x-amz-security-token` line in place of any sent one.
+/// Builds the string to sign and writes `SignedHeaders` into `signed_headers`.
+/// When `token` is `Some`, it replaces any caller-sent `x-amz-security-token` header.
 fn string_to_sign<H: AsRef<str>>(
     env: &impl Env,
     r: &Aws4Request<'_, H>,
     token: Option<&str>,
     signed_headers: &mut Page,
 ) -> Result<Wide, CryptoErr> {
-    // Index borrowed lines by canonical name and then request position in O(n log n).
     let mut lines = BTreeMap::new();
     for (position, (name, value)) in r.headers.iter().enumerate() {
         let name = name.as_ref();
@@ -115,8 +97,6 @@ fn string_to_sign<H: AsRef<str>>(
     if let Some(text) = token {
         lines.insert((HeaderName(X_AMZ_SECURITY_TOKEN), r.headers.len()), text);
     }
-    // The canonical request, written once: each header line straight into it, each name into the
-    // `SignedHeaders` list beside it.
     let mut request = Canon::new();
     for part in [
         r.method,
@@ -164,12 +144,6 @@ fn string_to_sign<H: AsRef<str>>(
     Ok(text)
 }
 
-/// Sign `request` under `key`, writing the `SignedHeaders` list to `signed_headers`: the
-/// lowercase-hex signature.
-///
-/// # Errors
-///
-/// The host's crypto error.
 pub(crate) fn sign_into<H: AsRef<str>>(
     env: &impl Env,
     key: &Key32,
@@ -183,7 +157,6 @@ pub(crate) fn sign_into<H: AsRef<str>>(
     Ok(Hex64::of(mac.as_bytes()))
 }
 
-/// [`sign_into`] with the list returned beside the signature.
 #[cfg(test)]
 pub(crate) fn sign<H: AsRef<str>>(
     env: &impl Env,
@@ -199,12 +172,7 @@ pub(crate) fn sign<H: AsRef<str>>(
     })
 }
 
-/// Whether `presented` is the signature `request` carries under the day key `secret` derives,
-/// compared in constant time.
-///
-/// # Errors
-///
-/// The host's crypto error: no verdict.
+/// Recomputes the signature under `secret` and compares it to `presented` in constant time.
 pub(crate) fn verify<H: AsRef<str>>(
     env: &impl Env,
     secret: &str,

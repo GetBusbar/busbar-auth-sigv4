@@ -1,27 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The SigV4 diagnostic assertions read the lines the recipe logs through its `Env`: the
-//! reference environment keeps them in a thread-local, so a capture is the lines logged on this
-//! thread while its closure runs.
+//! Thread-local log capture for diagnostic tests over `crypto::reference::Reference`.
 
 use busbar_plugin_sdk::host::level;
 
 use crate::crypto::reference::take_lines;
 
-/// The most verbose level (everything is kept).
 pub(crate) const DEBUG: u32 = level::DEBUG;
-/// Warnings and errors only.
 pub(crate) const WARN: u32 = level::WARN;
 
-/// A capture of the lines logged at or above (as severe as) one level.
 pub(crate) struct Log {
     max: u32,
     lines: std::cell::RefCell<Vec<String>>,
 }
 
 impl Log {
-    /// Keep lines no less severe than `max` (`host::level`: a lower number is more severe).
+    /// Captures log lines at or more severe than `max` (lower `host::level` values are more severe).
     pub(crate) fn new(max: u32) -> Self {
         Self {
             max,
@@ -29,7 +24,6 @@ impl Log {
         }
     }
 
-    /// Run `f`, keeping the lines it logged.
     pub(crate) fn capture<R>(&self, f: impl FnOnce() -> R) -> R {
         let _ = take_lines();
         let out = f();
@@ -41,7 +35,6 @@ impl Log {
         out
     }
 
-    /// The captured lines, in order.
     pub(crate) fn messages(&self) -> Vec<String> {
         self.lines.borrow().clone()
     }

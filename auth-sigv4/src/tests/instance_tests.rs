@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE INSTANCE: the config judgement (`read`, the one `open` and `check` share, with the
-//! migration folded into it), the head `outbound` parses and the answer it writes, both credential
-//! modes, over the reference crypto. The whole call, custody read included, runs through the SDK
-//! conformance cases in `testing/conformance/cases.toml`.
+//! Unit tests for `instance.rs`: config validation, URL/head parsing, outbound/eventstream signing,
+//! and day-key caching over the reference crypto.
 
 use super::*;
 use crate::crypto::reference::Reference;
@@ -113,8 +111,6 @@ fn eventstream_without_credential_is_refused_at_check_and_open() {
     }
 }
 
-/// A custody handle is 1..=65535: both ends open, and one past either end is refused by `check`
-/// and `open` alike.
 #[test]
 fn a_secret_handle_outside_1_to_65535_is_refused() {
     for n in [0_u32, 65_536] {
@@ -318,7 +314,6 @@ fn a_caller_authorization_loses_its_bearer_word() {
     assert_eq!(caller_token("x-other", b"Bearer AK:S"), b"Bearer AK:S");
 }
 
-/// One `outbound` request's records, as core writes them.
 struct Request<'a> {
     method: &'a str,
     url: &'a str,
@@ -360,7 +355,6 @@ fn bytes(r: &Request<'_>) -> Vec<u8> {
     w.as_bytes().to_vec()
 }
 
-/// A parsed record list, as `parse_head` reads it from `OutboundIn` in the plugin.
 #[derive(Default)]
 struct Lines<'a> {
     method: &'a str,
@@ -388,7 +382,6 @@ impl<'a> Lent<'a> for Lines<'a> {
     }
 }
 
-/// `parse_head` over the records of one request.
 pub(super) fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head<'a>, Fail> {
     let mut lent = Lines::default();
     for rec in Records::new(bytes) {
@@ -405,7 +398,6 @@ pub(super) fn parse_head<'a>(bytes: &'a [u8], own: Option<&[u8]>) -> Result<Head
     super::parse_head(&lent, own)
 }
 
-/// `answer`, collected into the records an answer was.
 pub(super) fn answer(
     env: &impl crate::crypto::Env,
     now: u64,
@@ -423,7 +415,6 @@ pub(super) fn answer(
     Ok(reply)
 }
 
-/// Parse frame records from a test reply buffer.
 fn frame_records(bytes: &[u8]) -> impl Iterator<Item = FrameRecord<'_>> {
     Records::new(bytes).scan(false, |broken, rec| {
         if *broken {
@@ -458,7 +449,6 @@ fn frame_records(bytes: &[u8]) -> impl Iterator<Item = FrameRecord<'_>> {
     })
 }
 
-/// `eventstream::frame` over the records of one frame request, collected into the records an answer was.
 fn frame_of(
     env: &impl crate::crypto::Env,
     params: &SigV4Params,
@@ -488,10 +478,8 @@ fn binding() -> Binding {
     }
 }
 
-/// Header fields as (name, value) text.
 type Fields = Vec<(String, String)>;
 
-/// The `SET_HEADER` fields of an answer, and its facts.
 fn fields(reply: &Reply) -> (Fields, Vec<(u32, u64)>) {
     let mut set = Vec::new();
     let mut facts = Vec::new();
@@ -829,9 +817,6 @@ fn a_head_that_cannot_be_signed_is_refused_with_its_reason() {
     assert_eq!((e.code(), e.text()), (refused::R_INVALID, NO_BODY_HASH));
 }
 
-/// A credential that cannot sign refuses the call, never sends the request unsigned: an own
-/// credential as `R_CONFIG` `credential:` lines, a caller's as `R_BAD_CREDENTIAL`; neither names
-/// a byte of the credential.
 #[test]
 fn a_credential_that_cannot_sign_refuses_the_call() {
     let r = request();
@@ -876,7 +861,6 @@ fn a_credential_that_cannot_sign_refuses_the_call() {
     assert_eq!(e.text(), signing::AUTHORIZATION_UNSENDABLE);
 }
 
-/// Request facts remain borrowed from the host's record buffer until terminal output.
 #[test]
 fn request_method_and_caller_credential_are_borrowed() {
     let mut r = request();
@@ -1275,9 +1259,6 @@ fn malformed_frame_inputs_are_refused() {
     }
 }
 
-/// The chain's region suffix is checked against the binding: a set region takes none, an inferred
-/// one must be a region-shaped DNS label (or any scope-shaped label when `region_after` or
-/// `region_default` may have named it), so no other text reaches the credential scope.
 #[test]
 fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
     let seed = stream_vector().seed;
@@ -1330,7 +1311,7 @@ fn a_frame_chain_region_suffix_is_checked_against_the_binding() {
     }
 }
 
-/// The reference crypto, counting its HMAC calls: the day key is four of them, the signature one.
+/// Counts HMAC calls: 4 for day-key derivation plus 1 for signing.
 #[derive(Default)]
 struct CountingEnv {
     hmacs: std::cell::Cell<usize>,
@@ -1364,8 +1345,6 @@ impl crate::crypto::Env for CountingEnv {
     }
 }
 
-/// One own-credential signature of `url` at `at` under `secret`: its reply bytes and the HMAC
-/// calls it made.
 fn own_signature(
     binding: &Binding,
     env: &CountingEnv,
@@ -1390,9 +1369,6 @@ fn own_signature(
     (reply.as_bytes().to_vec(), env.hmacs.get() - before)
 }
 
-/// GUARD: the own credential's day key is derived once per (secret, date, region, service), not
-/// once per request. A request is the day key's four HMACs plus the signature's one; a same-day
-/// repeat makes the one.
 #[test]
 fn the_own_day_key_is_derived_once_per_day() {
     const URL: &str = "https://svc.us-east-1.amazonaws.com/p/q";
@@ -1404,7 +1380,7 @@ fn the_own_day_key_is_derived_once_per_day() {
     assert_eq!(second + 4, first, "a same-day repeat reuses the day key");
 }
 
-/// A host whose `fail_at`-th HMAC (counting from 1) fails; every other call is the reference.
+/// Fails the `fail_at`-th (1-based) HMAC call.
 struct FailingEnv {
     fail_at: usize,
     hmacs: std::cell::Cell<usize>,
@@ -1451,8 +1427,6 @@ impl crate::crypto::Env for FailingEnv {
     }
 }
 
-/// A host HMAC failure at any step of an own-credential signature refuses the call, and holds no
-/// day key: a retry on the same binding signs what a fresh binding signs.
 #[test]
 fn a_failed_host_hmac_refuses_the_request_and_holds_no_day_key() {
     const URL: &str = "https://svc.us-east-1.amazonaws.com/p/q";
@@ -1474,8 +1448,6 @@ fn a_failed_host_hmac_refuses_the_request_and_holds_no_day_key() {
     }
 }
 
-/// The same for a stream frame: a failed HMAC refuses the frame and the binding's held day key
-/// stays empty, so the retry signs what a fresh binding signs.
 #[test]
 fn a_failed_host_hmac_refuses_the_frame_and_holds_no_day_key() {
     const CONFIG: &str = r#"{"style":"sigv4-eventstream","credential":{"$secret":1},"settings":{"service":"testservice","region":"us-east-1"}}"#;
@@ -1520,9 +1492,6 @@ fn a_failed_host_hmac_refuses_the_frame_and_holds_no_day_key() {
     }
 }
 
-/// GOLDEN: a binding that keeps its day key signs byte-for-byte what a binding with no kept key
-/// signs, across a same-day repeat, a day rollover, a rotated secret, another region and another
-/// service. (Passes before and after the cache.)
 #[test]
 fn a_kept_day_key_signs_what_a_fresh_derivation_signs() {
     const ROTATED: &str = "rotatedSECRETrotatedSECRETrotatedSECRET0";
@@ -1597,10 +1566,6 @@ fn a_kept_day_key_signs_what_a_fresh_derivation_signs() {
     }
 }
 
-/// A lent (caller) credential's day key is never kept, and a lent call neither reads nor evicts the
-/// own credential's held key (W-ADV-SIGV4 L6). Every lent call makes the day key's four HMACs plus
-/// the signature's one, even when it lends the very secret the own key was derived from, and an own
-/// call after the lent ones is still a same-day hit (the signature's one HMAC).
 #[test]
 fn a_lent_credentials_day_key_is_never_kept() {
     const URL: &str = "https://svc.us-east-1.amazonaws.com/p/q";
@@ -1635,8 +1600,7 @@ fn a_lent_credentials_day_key_is_never_kept() {
     assert_eq!(own_again, 1, "a lent call does not evict the own day key");
 }
 
-/// Host crypto that fails on the `fail_on`th (1-based) HMAC call, so every derivation and
-/// signature step can be failed independently.
+/// Fails the `fail_on`-th (1-based) HMAC call.
 struct FailOnNthHmac {
     fail_on: usize,
     hmacs: std::cell::Cell<usize>,
@@ -1781,6 +1745,5 @@ fn a_host_crypto_error_refuses_outbound_and_frame_with_nothing_emitted_or_held()
     }
 }
 
-// The rc1 promise suite (busbar-release signoff/suite) tests over this harness.
 #[path = "rc1_promises.rs"]
 mod rc1_promises;

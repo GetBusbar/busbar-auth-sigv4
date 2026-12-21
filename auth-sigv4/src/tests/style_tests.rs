@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `params`: the `sigv4` style's settings, and every refusal in 1.5.5's own words in the
-//! `settings:` lines core composes. The credential is not judged here: it is a secret handle read
-//! per call (`instance_tests`, `signing_tests`).
+//! Unit tests for `settings_style::params` validation and refusal formatting.
 
 use super::*;
 
@@ -22,7 +20,6 @@ fn lines(r: Result<SigV4Params, Vec<Refusal>>) -> Vec<String> {
         .collect()
 }
 
-/// The service is needed; the region is optional (with none, the request's host names it).
 #[test]
 fn sigv4_needs_its_service_and_may_leave_the_region_out() {
     assert_eq!(
@@ -36,8 +33,6 @@ fn sigv4_needs_its_service_and_may_leave_the_region_out() {
     assert!(open(r#"{"service":"svc","region":"us-east-1"}"#).is_ok());
 }
 
-/// `params` answers EVERY refusing finding: a config with several faults is told them all at once,
-/// not one per redeploy.
 #[test]
 fn every_refusing_finding_is_answered_together() {
     assert_eq!(
@@ -65,8 +60,6 @@ fn missing_service_is_reported_between_unknown_and_invalid_scope_settings() {
     );
 }
 
-/// A blank (empty or whitespace) `service` is no value: the same refusal as one absent. A blank
-/// `region` is refused too: a region is set with a value or left out.
 #[test]
 fn a_blank_service_or_region_is_refused_as_missing() {
     assert_eq!(
@@ -79,7 +72,6 @@ fn a_blank_service_or_region_is_refused_as_missing() {
     );
 }
 
-/// A `service` or `region` that is not a string is refused as invalid, not coerced.
 #[test]
 fn a_non_string_service_or_region_is_refused_as_invalid() {
     assert_eq!(
@@ -103,8 +95,6 @@ fn all_invalid_scope_settings_are_reported_together() {
     );
 }
 
-/// A style setting this plugin does not read is refused by name, not ignored (a typo such as
-/// `regoin` would otherwise go unnoticed); `content_type` is never a setting.
 #[test]
 fn an_unknown_settings_key_is_refused_by_name() {
     assert_eq!(
@@ -121,9 +111,6 @@ fn an_unknown_settings_key_is_refused_by_name() {
     }
 }
 
-/// The settings hold only the style's own keys: a 1.5.5 key (`region_unread`, which `migrate`
-/// drops before the settings are judged) or a key another configuration once forwarded is refused
-/// by name here.
 #[test]
 fn only_the_styles_own_keys_are_read() {
     for key in [

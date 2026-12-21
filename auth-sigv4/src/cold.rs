@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The one sanctioned cold module: text built only for a credential that cannot sign. Every fn is
-//! out of line and holds no loop.
+//! Cold out-of-line refusal formatting (no loops).
 
 use crate::signing::Findings;
 
-/// The reason a credential cannot sign: one `<prefix>: <finding>` per finding, joined by `sep`.
-/// Never the credential's bytes.
+/// Formats `<prefix>: <finding>` lines joined by `sep`; never includes credential bytes.
 #[cold]
 #[inline(never)]
 pub(crate) fn refusal(prefix: &str, sep: &str, findings: Findings) -> String {

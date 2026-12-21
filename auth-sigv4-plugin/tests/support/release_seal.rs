@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! First-party admission fixtures use the same root -> keys -> release -> artifact chain as a
-//! release. Like core's `sign::seal_test_artifact`, only the fixture's public root is given to the
-//! test harness; production roots, publisher identity and verification rules are untouched.
+//! Seals admission test archives with an ephemeral fixture root -> keys -> release chain.
+//! Only the fixture public root is passed to the test harness; production roots are untouched.
 
 use std::io::Read;
 use std::path::Path;
@@ -455,12 +454,10 @@ fn envelope(packer: &Path, signed: &Path, out: &Path, key: &ed25519::KeyPair) {
         .arg(out));
 }
 
-/// Seal the real packer's unsigned archive and return its fixture root's public key. The private
-/// keys stay in this process, and the unsigned archive never reaches admission.
+/// Seals `archive` in place and returns the ephemeral fixture root public key (private keys stay in-process).
 pub fn seal(packer: &Path, archive: &Path, work: &Path) -> String {
     let root = key();
     let signer = key();
-    // The expiry used by core's seal_test_artifact fixture.
     let expires = "2100-01-01T00:00:00Z";
     let target = env!("BUSBAR_TEST_TARGET");
     let spec = work.join("keys-spec.json");

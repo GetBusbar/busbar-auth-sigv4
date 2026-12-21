@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Tests for `inbound.rs`: busbar-kernel-identity's `ingress_sigv4_tests.rs` ported verbatim (the
-//! parse, the date window, the recomputed signature), the kernel's own SigV4 wiring tests
-//! (`busbar-kernel/src/auth/tests/tests.rs`: the entry gate, the canonical query, the body binding,
-//! `UNSIGNED-PAYLOAD`, an unknown or disabled key), now over [`judge`] with a fake of core's issued credentials in
-//! place of the governance store, and the lookup rules (the dummy secret never admits, a credential
-//! core holds none for never admits).
+//! Unit tests for `inbound.rs`: header parsing, date skew, canonicalization, body binding,
+//! constant-time dummy-secret verification, and rejection logging.
 
 use std::cell::Cell;
 
@@ -36,8 +32,6 @@ fn test_uri_encode_path_assorted_bytes() {
     assert_eq!(uri_encode_path("\u{00c3}"), "%C3%83");
 }
 
-/// Verify, through the production verifier (the owner's sealed SigV4 recipe), a request whose
-/// `x-amz-meta-tag` was SIGNED as `signed_value` but is SENT as `sent_value`.
 fn verify_header_value(signed_value: &str, sent_value: &str) -> Result<(), VerifyError> {
     let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
     let amzdate = "20150830T123600Z";
@@ -83,8 +77,6 @@ fn verify_header_value(signed_value: &str, sent_value: &str) -> Result<(), Verif
     verify_inbound_sigv4(&Reference, &parsed, &req, secret, now)
 }
 
-/// Header-value canonicalization as the PRODUCTION verifier applies it: ASCII spaces are trimmed
-/// and each run collapsed to one; tabs, NBSP and newlines are kept verbatim (AWS does the same).
 #[test]
 fn test_verify_header_value_canonicalizes_ascii_space_only() {
     for (signed, sent) in [
@@ -118,7 +110,6 @@ fn test_verify_header_value_canonicalizes_ascii_space_only() {
     }
 }
 
-/// Build a self-consistent inbound request + parsed header by SIGNING with a known secret.
 fn signed_fixture(
     secret: &str,
     region: &str,
@@ -157,10 +148,8 @@ fn signed_fixture(
     (parsed, headers, payload_hash)
 }
 
-/// The amzdate every [`std_signed`] fixture is signed at: AWS's example timestamp.
 const STD_AMZDATE: &str = "20150830T123600Z";
 
-/// [`signed_fixture`] for `us-east-1`/`acme-svc` at [`STD_AMZDATE`], plus that stamp's epoch.
 fn std_signed(secret: &str) -> (ParsedAuthHeader, Vec<(String, String)>, String, u64) {
     let (parsed, headers, payload_hash) =
         signed_fixture(secret, "us-east-1", "acme-svc", STD_AMZDATE, "20150830");
@@ -347,7 +336,6 @@ fn test_parse_amz_date_known_epochs_table() {
     }
 }
 
-/// r2-prod0-6: a day the month does not have is not normalised into the next month.
 #[test]
 fn test_parse_amz_date_refuses_days_the_month_does_not_have() {
     for bad in [
@@ -398,10 +386,7 @@ fn test_parse_amz_date_componentwise_boundaries() {
     }
 }
 
-/// The plugin's own `x-amz-date` reader refuses what a hand-written parser most easily lets
-/// through (W-ADV-SIGV4 L1): every one is 16 bytes with `T` at 8 and `Z` at 15, so each is refused
-/// by the digit, ASCII, case or 1970 rule alone. `str::parse` would read a sign or take a field
-/// it should not; the all-digits guard is what refuses them.
+/// Every case is 16 bytes with `T` at 8 and `Z` at 15, exercising the digit/ASCII/epoch guards.
 #[test]
 fn test_parse_amz_date_refuses_signs_spaces_non_ascii_case_and_pre_1970() {
     for (bad, why) in [
@@ -507,10 +492,7 @@ fn test_verify_inbound_sigv4_repeated_signed_header_is_its_values_comma_joined()
     assert_eq!(check("a,b c"), Err(VerifyError::SignatureMismatch));
 }
 
-/// The AWS SigV4 test suite (aws-sig-v4-test-suite, credential AKIDEXAMPLE /
-/// wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY, us-east-1, service `service`, 20150830T123600Z):
-/// `get-header-key-duplicate`, `get-header-value-order` and `get-header-value-trim` verify at
-/// AWS's published signatures over the request lines exactly as the suite sends them.
+// AWS SigV4 test suite vectors: get-header-key-duplicate, get-header-value-order, get-header-value-trim.
 #[test]
 fn the_aws_suite_repeated_and_trimmed_header_vectors_verify() {
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
@@ -577,8 +559,7 @@ fn the_aws_suite_repeated_and_trimmed_header_vectors_verify() {
     }
 }
 
-/// Quoted runs of ASCII spaces collapse too (AWS and botocore do not treat quotes specially),
-/// through the production verifier.
+// AWS/botocore collapse ASCII space runs inside quoted strings as well.
 #[test]
 fn test_verify_inbound_sigv4_quoted_spaces_are_signed_collapsed() {
     for (signed, sent) in [
@@ -894,9 +875,7 @@ fn duplicate_and_percent_encoded_equivalent_query_pairs_are_all_signed() {
     );
 }
 
-/// The AWS SigV4 test suite's `get-vanilla-query-order-key-case` (`GET
-/// /?Param2=value2&Param1=value1`) and `get-vanilla-utf8-query` (`GET /?ሴ=bar`) verify at AWS's
-/// published signatures over the query exactly as the suite sends it.
+// AWS SigV4 test suite vectors: get-vanilla-query-order-key-case and get-vanilla-utf8-query.
 #[test]
 fn the_aws_suite_query_vectors_verify_over_the_received_query() {
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
@@ -944,8 +923,6 @@ fn the_aws_suite_query_vectors_verify_over_the_received_query() {
     }
 }
 
-/// A client signs the canonical query (`p=a%2Fb%3Ac`) and its wire carries the reserved bytes raw
-/// (`p=a/b:c`), as a URL library may send them: the judge recomputes the canonical form and admits.
 #[test]
 fn a_query_sent_with_reserved_bytes_raw_is_judged_over_its_canonical_form() {
     let s = sign(SECRET, AKID, Some("p=a%2Fb%3Ac"), b"", None);
@@ -955,29 +932,21 @@ fn a_query_sent_with_reserved_bytes_raw_is_judged_over_its_canonical_form() {
     );
 }
 
-/// The access key id and secret of the one LIVE credential the fake host holds.
 const AKID: &str = "BBAKLIVE0000000000001";
 const SECRET: &str = "live/secret+KEY0000000000000000000000000";
-/// A credential the host holds that is NOT live (its key disabled or revoked, or the credential
-/// itself revoked or expired).
 const DEAD_AKID: &str = "BBAKDEAD0000000000002";
 const DEAD_SECRET: &str = "dead/secret+KEY0000000000000000000000000";
-/// The request's wall clock: AWS's example timestamp.
 const NOW: u64 = 1_440_938_160;
 const PATH: &str = "/model/vendor.model/converse";
 
-/// Core's issued credentials, faked: the live credential's secret for [`AKID`], an empty secret
-/// (none, not live) for any other id (a dead credential among them), and every lookup recorded
-/// (kind, id).
+/// Fake issued-credential store: returns `SECRET` for `AKID`, empty for unknown/dead IDs, and records lookups.
 #[derive(Default)]
 struct Fake {
     reads: Vec<(String, String)>,
-    /// Answer these secret bytes for the live id instead of [`SECRET`].
     raw: Option<Vec<u8>>,
 }
 
 impl Fake {
-    /// The credential core issued under `id`: the secret, or empty.
     fn issued(&mut self, id: &str) -> Vec<u8> {
         self.reads
             .push((CREDENTIAL_KIND.to_string(), id.to_string()));
@@ -1029,8 +998,6 @@ impl Env for TestCrypto {
     }
 }
 
-/// `judge` as core drives it: the first call, and (when it asks for the credential) the second
-/// with what core issued.
 fn judge_with(req: &Request<'_>, fake: &mut Fake) -> Judgement<'static> {
     judge_with_env(&Reference, req, fake)
 }
@@ -1070,7 +1037,6 @@ fn assert_prefilter_rejects(req: &Request<'_>, reason: &str, logged_id: Option<&
     );
 }
 
-/// The answer with its subject kept, for a test that outlives the request it judged.
 fn kept(judged: Judgement<'_>) -> Judgement<'static> {
     match judged {
         Judgement::Pass => Judgement::Pass,
@@ -1080,10 +1046,6 @@ fn kept(judged: Judgement<'_>) -> Judgement<'static> {
     }
 }
 
-/// A client's signed POST: the `Authorization` value and the header lines it sends, signed with
-/// the owner recipe the outbound signer uses (`fixtures::sign_v4`), over `query` (the wire query, signed
-/// unchanged) and `body`, declaring `declared` as its `x-amz-content-sha256` (the body's hash
-/// unless a test overrides it).
 struct Signed {
     auth: String,
     lines: Vec<(String, String)>,
@@ -1106,7 +1068,6 @@ fn sign(
     )
 }
 
-/// [`sign`], signing `host` as the `host` header.
 fn sign_for_host(
     host: &str,
     secret: &str,
@@ -1145,7 +1106,6 @@ fn sign_for_host(
     Signed { auth, lines }
 }
 
-/// `judge` over `lines`, `query` and `body`, at [`NOW`], against `fake`.
 fn run(
     lines: &[(String, String)],
     query: Option<&str>,
@@ -1155,7 +1115,6 @@ fn run(
     run_with_authority(lines, query, body, b"", fake)
 }
 
-/// [`run`], the host lending `authority` as the request's HTTP/2 `:authority`.
 fn run_with_authority(
     lines: &[(String, String)],
     query: Option<&str>,
@@ -1264,9 +1223,6 @@ fn a_wrong_secret_rejects() {
     );
 }
 
-/// r2-prod0-1: a line of a SIGNED name whose value is not visible ASCII is not left out of the
-/// verified set: a valid signed request plus such a second line is rejected, not admitted over
-/// the subset of lines the signature covers.
 #[test]
 fn a_signed_header_line_that_is_not_visible_ascii_rejects() {
     let s = sign(SECRET, AKID, None, b"", None);
@@ -1575,8 +1531,6 @@ fn a_tampered_path_query_or_method_rejects() {
     assert_eq!(judge_with(&req, &mut Fake::default()), Judgement::Reject);
 }
 
-/// r1-test1-10: a host that lent no body broke its own rule: the reject is an operator matter,
-/// logged at WARN.
 #[test]
 fn a_host_that_lent_no_body_rejects_with_a_warn() {
     let s = sign(SECRET, AKID, None, b"", None);
@@ -1684,8 +1638,6 @@ fn malformed_signatures_reject_before_hashing_or_looking_up_the_credential() {
     assert_prefilter_rejects(&req, "unsigned payload refused", None);
 }
 
-/// r1-test1-1: an HTTP/2 request carries its host as `:authority`, never a `host` line. A signed
-/// `host` with no `host` line is judged over the authority the host lends.
 #[test]
 fn a_signed_host_with_no_host_line_is_judged_over_the_http2_authority() {
     let host = "runtime.example";
@@ -1755,8 +1707,6 @@ fn a_secret_that_is_not_utf8_never_admits() {
     );
 }
 
-/// The wire path holds a reserved byte (`%3A`); a client signs its canonical URI, the wire path
-/// encoded again (`%253A`), and the judge admits it.
 #[test]
 fn a_path_with_a_reserved_byte_is_judged_over_its_double_encoded_canonical_uri() {
     let wire = "/model/acme.model-1%3A0/converse";
@@ -1814,8 +1764,6 @@ fn a_path_with_a_reserved_byte_is_judged_over_its_double_encoded_canonical_uri()
     );
 }
 
-/// A request judged against a client signature over `canonical_uri`, scoped to `service`, its
-/// wire path `wire`.
 fn judge_path(service: &str, canonical_uri: &str, wire: &str) -> Judgement<'static> {
     let (amzdate, datestamp) = format_amz_time(NOW);
     let payload_hash = sha256_hex(b"");
@@ -2009,9 +1957,6 @@ fn an_unreadable_duplicate_of_a_signed_name_is_never_dropped_from_verification()
     }
 }
 
-/// r2-prod0-3: the host answers an EMPTY, not-live secret for an id it does not hold (and the
-/// kernel leaves the dummy to the verifier), so the plugin verifies over its own dummy whenever the
-/// credential is not live or its secret is not text; a live text secret is verified as is.
 #[test]
 fn the_verification_runs_over_the_dummy_unless_the_credential_is_live_text() {
     assert_eq!(verification_text(b"", false), (DUMMY_SECRET, true));
@@ -2030,9 +1975,6 @@ fn the_verification_runs_over_the_dummy_unless_the_credential_is_live_text() {
     );
 }
 
-/// A request signed over `claimed` (the SignedHeaders list as the client writes it) whose
-/// canonical headers are `canon` (name, value) in the order verify recomputes them, with a real
-/// signature over that canonical form. The wire carries `wire`.
 fn forged_signed_headers(
     claimed: &str,
     canon: &[(&str, &str)],
@@ -2165,8 +2107,6 @@ fn a_mixed_case_signed_headers_list_is_refused_before_the_signature_compare() {
     );
 }
 
-/// A `Request`'s `Debug` names its header lines and never prints their values: the Authorization
-/// signature and the session token ride in them, and the query and body carry credentials too.
 #[test]
 fn a_requests_debug_names_its_lines_but_prints_no_value() {
     let req = Request {
@@ -2203,7 +2143,6 @@ fn a_requests_debug_names_its_lines_but_prints_no_value() {
     assert!(printed.contains("POST"), "{printed}");
 }
 
-/// The info lines `judge` logs over `lines` at `now`, and its judgement.
 fn logged_judging(lines: &[(String, String)], now: u64) -> (Judgement<'static>, String) {
     let req = Request {
         method: b"POST",
@@ -2222,7 +2161,6 @@ fn logged_judging(lines: &[(String, String)], now: u64) -> (Judgement<'static>, 
     (judged, cap.messages().join("\n"))
 }
 
-/// `lines` with the value of every line named `name` replaced by `value`.
 fn with_line(lines: &[(String, String)], name: &str, value: &str) -> Vec<(String, String)> {
     lines
         .iter()
@@ -2378,8 +2316,6 @@ fn missing_body_and_unreadable_request_facts_are_audited_before_secret_lookup() 
     }
 }
 
-/// A rejected SigV4 request is logged (module `sigv4`, its reason), never with the signature or
-/// the secret; the client still gets the one opaque 401.
 #[test]
 fn a_bad_signature_reject_is_logged_without_the_signature() {
     let s = sign("not-the-secret", AKID, None, b"", None);
@@ -2477,8 +2413,6 @@ fn a_stored_secret_that_is_not_utf8_rejects_with_one_warn() {
     assert_eq!(warns.messages().len(), 1, "at WARN: {:?}", warns.messages());
 }
 
-/// Accepted framing must retain fields the verifier authenticated, including framing headers
-/// and fields named by Connection. A post-auth response-header filter would delete signed input.
 #[test]
 fn test_verify_inbound_sigv4_authenticates_retained_request_framing_fields() {
     let secret = "fixture-secret";
@@ -2571,9 +2505,7 @@ std::thread_local! {
     pub(super) static NAME_COMPARISONS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Count selection work independently of runner load, canonicalization and reference crypto.
-/// Each fixture has fewer signed names than wire lines. Allow one binary search per line
-/// on each pass, including the final equality check.
+/// Bounds header-name comparisons to O(n log n) per pass independent of runner timing.
 fn assert_selection_cost(lines: usize, passes: usize, check: impl FnOnce()) {
     NAME_COMPARISONS.set(0);
     check();
@@ -2585,7 +2517,6 @@ fn assert_selection_cost(lines: usize, passes: usize, check: impl FnOnce()) {
     );
 }
 
-/// The prefilter rejects a large list of absent signed names after selecting the wire lines.
 #[test]
 fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan() {
     let (amzdate, datestamp) = format_amz_time(NOW);
@@ -2611,9 +2542,6 @@ fn a_huge_signed_headers_list_with_many_lines_is_judged_without_a_quadratic_scan
     });
 }
 
-/// The inbound check reaches the same S3 rule as the signer ([`canonical_uri`], over the
-/// credential scope's service): every S3 signing name is judged over its path encoded once, and a
-/// name merely opening with `s3` over its path encoded twice.
 #[test]
 fn every_s3_signing_name_is_judged_over_its_path_encoded_once() {
     let admitted = Judgement::Identity(AKID);
@@ -2636,8 +2564,6 @@ fn every_s3_signing_name_is_judged_over_its_path_encoded_once() {
     );
 }
 
-/// Both passes of `judge` select the signed headers in O(n log n) comparisons. The wire carries
-/// the lines in reverse order and in upper case, and the complete signature must still verify.
 #[test]
 fn many_signed_headers_are_selected_in_near_linear_time() {
     const N: usize = 20_000;
@@ -2679,8 +2605,6 @@ fn many_signed_headers_are_selected_in_near_linear_time() {
     });
 }
 
-/// With Authorization first on the wire, both passes of `judge` still select the signed
-/// headers in O(n log n) comparisons and admit the correctly signed request.
 #[test]
 fn judge_selects_many_signed_headers_in_near_linear_time() {
     const N: usize = 20_000;
@@ -2722,8 +2646,6 @@ fn judge_selects_many_signed_headers_in_near_linear_time() {
     });
 }
 
-/// A `SignedHeaders` name that is not ASCII is refused, even when the signature is real: the
-/// signer lowercases it (Unicode), so the list the client states is not the list it signed.
 #[test]
 fn a_non_ascii_signed_header_name_is_refused() {
     let secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
@@ -2776,9 +2698,6 @@ fn a_non_ascii_signed_header_name_is_refused() {
     );
 }
 
-/// DEPENDENCY-LADDER S17: `x-amz-date` is exactly sixteen ASCII bytes, `YYYYMMDD` `T` `HHMMSS`
-/// `Z`, every date and time field plain digits: no sign, no space, no second 60, no hour 24, and
-/// nothing before the epoch.
 #[test]
 fn parse_amz_date_refuses_every_non_digit_field() {
     for bad in [
@@ -2806,7 +2725,6 @@ fn parse_amz_date_refuses_every_non_digit_field() {
     assert_eq!(parse_amz_date("19700101T000001Z"), Some(1));
 }
 
-/// A request of `lines`, as `logged_judging` builds it.
 fn post_of(lines: &[(String, String)]) -> Request<'_> {
     Request {
         method: b"POST",
@@ -2854,8 +2772,6 @@ fn a_tab_after_the_scheme_parses_as_the_claim_reads_it() {
 
 #[test]
 fn a_query_of_many_pairs_in_reverse_order_still_verifies() {
-    // The canonical query is one sort over the pairs the client sends: thousands of them, sent
-    // in reverse order, still sign as AWS sorts them.
     let pairs = |order: &mut dyn Iterator<Item = u32>| {
         order
             .map(|i| format!("k{i:05}=v"))
@@ -2875,9 +2791,6 @@ fn a_query_of_many_pairs_in_reverse_order_still_verifies() {
     );
 }
 
-/// PT2a S5 golden: today's `x-amz-date` reader and writer at the calendar edges (epoch, leap day,
-/// a century that is no leap year, the last four-digit year and the first five-digit one). The SDK
-/// date helpers they move to must keep every value.
 #[test]
 fn amz_dates_at_the_calendar_edges_are_pinned() {
     for (text, secs) in [
@@ -2917,7 +2830,6 @@ fn amz_dates_at_the_calendar_edges_are_pinned() {
     }
 }
 
-/// PT2a S5: the civil-date arithmetic is the SDK's (`busbar_plugin_sdk::date`), not a copy here.
 #[test]
 fn the_civil_date_arithmetic_is_the_sdks() {
     for (file, source) in [
@@ -2931,8 +2843,6 @@ fn the_civil_date_arithmetic_is_the_sdks() {
     }
 }
 
-/// Core knows kinds (PM ruling A3 (1)): SigV4's `x-amz-date` reader is this plugin's, not the SDK's, so the
-/// SDK can drop its AWS helpers. The verifier reads the stamp with [`parse_amz_date`] defined in `inbound.rs`.
 #[test]
 fn the_x_amz_date_reader_is_the_plugins_own() {
     let source = include_str!("../inbound.rs");

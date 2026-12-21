@@ -5,17 +5,13 @@ use super::*;
 use crate::fixtures::{sign_v4, sign_v4_with_key, signing_key};
 use crate::recipe::Aws4Request;
 
-/// [`push_normalized_encoded_path`] over a fresh buffer, as text: the one-pass form the signer runs.
 fn normalize_and_encode(path: &str) -> String {
     let mut out = Page::new();
     push_normalized_encoded_path(&mut out, path);
     out.to_string()
 }
 
-/// `path` normalized as AWS normalizes a non-S3 canonical URI (the oracle [`normalize_and_encode`]
-/// is pinned against): empty and `.` segments dropped (so `//` collapses), each `..` removing the
-/// segment before it (never above the root), the result rooted at `/` and keeping a trailing `/`
-/// when the path ends in one (or in `.` / `..`). An empty path is `/`.
+/// Two-pass reference normalizer used as the oracle for [`normalize_and_encode`].
 fn normalize_path(path: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     for segment in path.split('/') {
@@ -196,11 +192,6 @@ fn sign_v4_does_not_fold_nbsp_or_tab_in_header_value() {
     );
 }
 
-/// Per the SigV4 canonicalisation rule, a header name that appears twice is not two lines in the
-/// canonical headers block and not two entries in `SignedHeaders` — it is ONE entry whose value is
-/// the comma-joined, individually-trimmed values, in their original order. Proven by comparing
-/// against the header handed over pre-merged: if the signer folds them the same way itself, the two
-/// signatures and `SignedHeaders` strings must match exactly.
 #[test]
 fn sign_v4_merges_a_duplicate_header_name_by_comma_joining_its_values() {
     let payload_hash = sha256_hex(b"");
@@ -245,10 +236,7 @@ fn sign_v4_merges_a_duplicate_header_name_by_comma_joining_its_values() {
     );
 }
 
-/// AWS published worked example — GET iam ListUsers, 2015-08-30. If our canonical-request ->
-/// string-to-sign -> signature chain reproduces AWS's documented signature, the algorithm is
-/// correct.
-/// (the AWS General Reference, "Examples of signed Signature Version 4 requests")
+// AWS General Reference worked example: GET iam ListUsers (2015-08-30).
 #[test]
 fn sign_v4_matches_aws_published_example() {
     let headers = vec![
@@ -281,11 +269,7 @@ fn sign_v4_matches_aws_published_example() {
     );
 }
 
-/// THE AWS PUBLISHED VECTOR WITH A SESSION TOKEN (BUSBAR-1.6.0.md THE DESIGN, §6's proof: "the AWS SigV4 published
-/// vector with a session token"): `post-sts-header-before` from the AWS signing test suite
-/// (awslabs/aws-c-auth, tests/aws-signing-test-suite/v4/post-sts-header-before), where the token is
-/// sent AND signed. Driven through the request path's own split — the day key from
-/// [`signing_key`], then [`sign_v4_with_key`] — so the pre-derived key is what the vector pins.
+// AWS signing test suite vector: awslabs/aws-c-auth v4/post-sts-header-before.
 #[test]
 fn the_day_key_path_matches_the_aws_published_session_token_vector() {
     const TOKEN: &str = "AQoDYXdzEPT//////////wEXAMPLEtc764bNrC9SAPBSM22wDOk4x4HIZ8j4FZTwdQWLWsKWHGBuFqwAeMicRXmxfpSPfIeoIYRqTflfKD8YUuwthAx7mSEI/qkPpKPi/kMcGdQrmGdeehM4IC1NtBmUpp2wUE8phUZampKsburEDy0KPkyQDYwT7WZ0wq5VSXDvp75YU9HFvlRd8Tx6q6fE8YQcHNVXAkiY9q6d+xo0rKwT38xVqr7ZD0u0iPPkUL64lIZbqBAz+scqKmlzm8FDrypNC9Yjc8fPOLn9FX9KSYvKTr4rvx3iSIlTJabIQwj2ICCR/oLxBA==";
@@ -321,9 +305,6 @@ fn the_day_key_path_matches_the_aws_published_session_token_vector() {
     );
 }
 
-/// The outbound canonical query: names and values decoded once and re-encoded over the unreserved
-/// set (uppercase hex), sorted by name then value; a `+` is a literal byte (RFC 3986), a `%` that
-/// opens no two hex digits is a literal `%`, and a decoded multi-byte character is re-escaped.
 #[test]
 fn canonical_query_encodes_each_name_and_value() {
     assert_eq!(canonical_query(None), "");
@@ -352,11 +333,7 @@ fn canonical_query_sorts_literal_and_escaped_names_and_tied_values_together() {
     assert_eq!(canonical_query(Some(&reversed)), expected);
 }
 
-/// THE AWS SIGV4 TEST SUITE (aws-sig-v4-test-suite: credential AKIDEXAMPLE /
-/// wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY, us-east-1, service `service`, 20150830T123600Z, the
-/// signed set `host;x-amz-date`, an empty body): each request, path and query exactly as the suite
-/// sends them, canonicalized by [`canonical_uri`] and [`canonical_query`] and signed, answers AWS's
-/// published signature.
+// Published vectors from aws-sig-v4-test-suite (20150830T123600Z, us-east-1/service).
 #[test]
 fn the_aws_suite_requests_sign_to_the_published_signatures() {
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
@@ -439,10 +416,6 @@ fn the_aws_suite_requests_sign_to_the_published_signatures() {
     }
 }
 
-/// The S3 signing names the AWS SDKs sign with `disableDoubleEncoding` (the S3 endpoint
-/// ruleset's `s3`, `s3-outposts`, `s3-object-lambda` and `s3express`) each sign the path encoded
-/// ONCE and never normalized; a name merely opening with `s3`, or any other service, signs it
-/// normalized and encoded twice. The list is exact: no prefix, no case folding.
 #[test]
 fn the_s3_signing_names_encode_the_path_once_and_no_other_name_does() {
     let wire = "/bucket//./key%3Aa b";
@@ -474,9 +447,6 @@ fn the_s3_signing_names_encode_the_path_once_and_no_other_name_does() {
     }
 }
 
-/// The one-pass [`normalize_and_encode`] the signer runs is exactly [`uri_encode_path`] of
-/// [`normalize_path`] (the two-pass oracle), over every path of up to five segments drawn from
-/// empty, `.`, `..`, plain, escaped and space-bearing segments, rooted or not.
 #[test]
 fn the_one_pass_canonical_uri_is_the_two_pass_oracle() {
     const SEGMENTS: [&str; 7] = ["", ".", "..", "a", "%2F", "b c", "~é"];
@@ -507,8 +477,6 @@ fn the_one_pass_canonical_uri_is_the_two_pass_oracle() {
     assert!(checked > 30_000);
 }
 
-/// [`amz_stamps`] writes each stamp exactly, at day and leap-day boundaries and past the year
-/// 9999 (where `{year:04}` widens), the datestamp the amzdate's first field.
 #[test]
 fn amz_time_writes_what_format_wrote() {
     for (epoch, expected) in [
@@ -526,10 +494,6 @@ fn amz_time_writes_what_format_wrote() {
     }
 }
 
-/// DEPENDENCY-LADDER S16: the SigV4 percent codec pinned byte for byte before it moves to
-/// `percent-encoding`. Every ASCII byte outside `A-Z a-z 0-9 - _ . ~` (and `/` in a path) is `%XX`
-/// in uppercase hex; a UTF-8 character is each of its bytes escaped; a `%` that does not open two
-/// hex digits is a literal `%` (escaped to `%25`); an escape is decoded once before re-encoding.
 #[test]
 fn the_sigv4_percent_codec_is_pinned_byte_for_byte() {
     let mut every_ascii = String::new();
@@ -586,9 +550,6 @@ fn the_sigv4_percent_codec_is_pinned_byte_for_byte() {
     }
 }
 
-/// Literal query names and values (every byte in the RFC 3986 unreserved set) emit identically
-/// through `Page::push_str` as through `push_canonical_query_component`, both inline and past
-/// `Page`'s 256-byte spill threshold.
 #[test]
 fn canonical_query_literal_fast_path_matches_bytewise_encoder() {
     const UNRESERVED: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";

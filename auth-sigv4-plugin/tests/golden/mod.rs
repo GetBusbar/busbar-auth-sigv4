@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The wire golden recorder for an auth image (test code; the engine's busbar-plugin-test `golden::auth`, which this
-//! repository does not link): drives the linked image through its real entries, the crossings core makes, and
-//! records every answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal transcripts are
-//! identical wire bytes. NEEDs are answered by the caller (`answer` builds one NEED_RES block); each step is
-//! recorded. Host crypto is a deterministic stand-in (see `Fixed`): a transcript never depends on keys or
-//! randomness, and a test can build the digest a setting must hold by hand.
+//! Deterministic wire golden recorder for auth plugin images.
+//! Drives the linked image through core's real entries and records `<label> <status> <hex>` per crossing.
 
 use std::fmt::Write as _;
 
@@ -22,9 +18,8 @@ use busbar_plugin_sdk::host_side::watch::{ENTRY_DESCRIBE, ENTRY_OPEN, ENTRY_RESU
 use busbar_plugin_sdk::records::tag;
 use busbar_plugin_sdk::types::{Bytes, Call, Pair, Slice, Status, Str};
 
-/// Deterministic host crypto: a digest or MAC of N bytes is `key ‖ data` cut or zero-padded to N (SHA-256 of
-/// "tok" is `746f6b` then 29 zero bytes); a signature verifies when it equals the message; random bytes are 0x5a;
-/// a signature is the message.
+/// Deterministic stand-in crypto: N-byte digest/MAC is `key || data` truncated or zero-padded to N;
+/// random bytes are `0x5a`; signatures equal the message.
 struct Fixed;
 
 fn fixed(len: usize, parts: &[&[u8]]) -> Vec<u8> {
@@ -79,7 +74,7 @@ impl HostCrypto for Fixed {
     }
 }
 
-/// The host clock, fixed: 2023-11-14T22:13:20Z.
+/// Fixed host clock: 2023-11-14T22:13:20Z.
 extern "C" fn fixed_now(_ctx: Ctx<'_>) -> u64 {
     1_700_000_000_000_000_000
 }
@@ -92,21 +87,15 @@ static HOST: Host = Host::new(
     },
 );
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
-/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
-/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+// Slot passed to `entry::guard_fixed` so host `random`/`crypto` serve the call and reclaim its arena on exit.
 const SLOT: u32 = 1;
 
-/// A method's entry index (its slot), as core's guard records it.
 fn method(slot: usize) -> u8 {
     u8::try_from(slot).expect("a method slot below 56")
 }
 
-/// One crossing, recorded as a line: `f` runs as entry
-/// `entry_index` of [`SLOT`] inside the entry guard. Returns its answer bytes.
 fn cross(
     log: &mut String,
     label: &str,
@@ -127,8 +116,7 @@ fn cross(
     bytes
 }
 
-/// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
-/// handle), so it is written as a fixed zero placeholder; the records are parsed and every other byte is kept.
+/// Zeros the per-run heap handle in an `open` answer's `INSTANCE` record for deterministic transcripts.
 fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     let mut bytes = answer.to_vec();
     if label != "open" && !label.starts_with("open.") {
@@ -147,15 +135,14 @@ fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.
+/// Native-endian record head: tag (u16), reserved (u16), body length (u32).
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
     let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
     Some((rec_tag, usize::try_from(len).ok()?))
 }
-/// One crossing of an auth transcript.
+
 pub enum AuthCall<'a> {
-    /// The sync `verify` over an `AuthReq` view: method, path, authority, headers, body, issued, flags, now_s.
     Verify {
         method: &'a str,
         path: &'a str,
@@ -166,17 +153,13 @@ pub enum AuthCall<'a> {
         flags: u32,
         now_s: u64,
     },
-    /// An async method over its request records, as core encodes them.
     Outbound(Vec<u8>),
     Frame(Vec<u8>),
-    /// The async `login` at a step, over its request records, as core encodes them.
     Login(u32, Vec<u8>),
-    /// The async `refresh`.
     Refresh,
 }
 
-/// An auth image's transcript: describe; check, then open, with `settings`; then each of `calls`, answering each
-/// NEED step of an async one (and of an open that asks NEEDs) with `answer(need records)`.
+/// Records describe, check, open, and each call (answering NEED steps via `answer`).
 pub fn auth(
     plugin: &'static LinkedPlugin,
     settings: &[u8],
@@ -316,8 +299,7 @@ pub fn auth(
     log
 }
 
-/// One NEED_RES record as core's need router writes it: `op`, `status`, `a`, data0, then data1's header pairs (a
-/// non-OK answer carries only its status). Every field native-endian, the record padded to 8.
+/// Encodes one native-endian, 8-byte-padded `NEED_RES` record (non-OK carries only status).
 pub fn need_res(op: u32, status: u32, a: u64, data0: &[u8], pairs1: &[(&str, &[u8])]) -> Vec<u8> {
     let ok = status == 0;
     let mut data1 = Vec::new();

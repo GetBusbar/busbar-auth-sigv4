@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `sigv4` style, ported from the identity unit's `egress_auth/tests.rs` in the kernel: the
-//! assembly around the signer and the refusals, over the reference crypto.
+//! Unit tests for `signing.rs`: outbound signing assembly, credential parsing, and day-key slot invariants.
 
 use super::*;
 use crate::crypto::reference::Reference;
@@ -30,7 +29,6 @@ fn facts<'a>(hash: &'a str) -> SignFacts<'a> {
     }
 }
 
-/// Sign `facts` with the credential text `raw` under [`params`].
 fn signed(raw: &str, facts: &SignFacts<'_>) -> Result<Vec<(String, String)>, SignError> {
     let credential = CredentialView::parse(raw).unwrap_or_else(|_| panic!("{raw:?} parses"));
     sign(&Reference, &params(), credential, facts).map(plain)
@@ -44,10 +42,6 @@ fn field(fields: &[(String, String)], name: &str) -> String {
         .unwrap_or_else(|| panic!("{name} is sent"))
 }
 
-/// A temporary credential's session token is SENT and SIGNED over exactly the set 1.5.5's signing
-/// writer signed (`content-type`, `host`, the two `x-amz-*` fields and the token), and the whole
-/// `Authorization` value is the one `sign_v4` computes from arguments written out in its own
-/// parameter order — so a transposed region/service or a dropped input disagrees.
 #[test]
 fn session_token_is_sent_and_signed_over_the_writer_header_set() {
     let hash = sigv4::sha256_hex(br#"{"messages":[]}"#);
@@ -101,8 +95,6 @@ fn session_token_is_sent_and_signed_over_the_writer_header_set() {
     );
 }
 
-/// Sent `x-amz-*` lines are signed (once), while a caller-sent date, content hash or (with a token
-/// credential) security token never overrides the signer's own.
 #[test]
 fn sent_amz_headers_are_signed_and_never_override_the_signers_own() {
     let hash = sigv4::sha256_hex(b"{}");
@@ -155,9 +147,6 @@ fn sent_amz_headers_are_signed_and_never_override_the_signers_own() {
     );
 }
 
-/// OWNER RULING: a credential 1.5.5 bound to sign nothing — a session token the wire cannot carry,
-/// an empty secret or access key id, an access key id no header value may carry — is refused when
-/// it is parsed, naming what is wrong.
 #[test]
 fn unsendable_or_incomplete_signing_credentials_are_refused_not_signed_with_nothing() {
     for (raw, finding) in [
@@ -180,8 +169,6 @@ fn unsendable_or_incomplete_signing_credentials_are_refused_not_signed_with_noth
     }
 }
 
-/// The credential splits into access key id, secret and an optional session token that keeps every
-/// colon after the second; a credential missing either of the first two halves is refused.
 #[test]
 fn a_credential_splits_on_the_first_two_colons_and_refuses_a_missing_half() {
     let parts = |raw: &str| {
@@ -215,8 +202,6 @@ fn a_credential_splits_on_the_first_two_colons_and_refuses_a_missing_half() {
     assert_eq!(findings("AKID:SECRET:"), [SESSION_TOKEN_EMPTY]);
 }
 
-/// A service or region no header value may carry makes the `Authorization` value unsendable: the
-/// call is refused with the reason, never sent unsigned.
 #[test]
 fn an_authorization_the_wire_cannot_carry_is_refused() {
     let hash = sigv4::sha256_hex(b"{}");
@@ -233,7 +218,6 @@ fn an_authorization_the_wire_cannot_carry_is_refused() {
     );
 }
 
-/// Re-signing the same request gives the same fields: nothing is held between two calls.
 #[test]
 fn signing_is_deterministic() {
     let hash = sigv4::sha256_hex(b"{}");
@@ -243,7 +227,6 @@ fn signing_is_deterministic() {
     assert_eq!(first, second);
 }
 
-/// A request signed at a later day is scoped to that day: the day key is derived per request.
 #[test]
 fn each_request_is_scoped_to_its_own_day() {
     let hash = sigv4::sha256_hex(b"{}");
@@ -255,7 +238,6 @@ fn each_request_is_scoped_to_its_own_day() {
     assert!(field(&sent, "authorization").contains("Credential=AKIDEXAMPLE/20150901/"));
 }
 
-/// A session token is emitted in the SDK's shared wiping owner, at arbitrary valid length.
 #[test]
 fn a_long_session_token_keeps_shared_secure_custody() {
     let token = "t".repeat(4097);
@@ -292,7 +274,7 @@ fn credential_ids_must_fit_in_the_authorization_scope() {
     );
 }
 
-/// The body of `struct Held { .. }` in `signing.rs` (the held day-key slot), or "" when there is none.
+/// Extracts the body of `struct Held { .. }` from `signing.rs`.
 fn held_slot(source: &str) -> &str {
     source
         .split_once("struct Held {")
@@ -300,9 +282,6 @@ fn held_slot(source: &str) -> &str {
         .map_or("", |(body, _)| body)
 }
 
-/// GUARD (W-ADV-SIGV4 H1): the held day-key slot matches the own credential by a SHA-256
-/// fingerprint of its secret, never by a copy of the secret, so the plugin holds no long-term secret
-/// between calls.
 #[test]
 fn the_day_key_slot_holds_a_fingerprint_never_the_secret() {
     let held = held_slot(include_str!("../signing.rs"));
@@ -316,8 +295,6 @@ fn the_day_key_slot_holds_a_fingerprint_never_the_secret() {
     );
 }
 
-/// GUARD (W-ADV-SIGV4 M1): the slot is refilled in place under its lock. A `Held` built on the
-/// stack and moved into an `Option` leaves the moved-from bytes of its key behind, unwiped.
 #[test]
 fn the_day_key_slot_is_refilled_in_place() {
     let source = include_str!("../signing.rs");
@@ -335,8 +312,6 @@ fn the_day_key_slot_is_refilled_in_place() {
     );
 }
 
-/// GUARD (W-ADV-SIGV4 M2): the crate's security paragraph states the one held day key, not the
-/// round-23 "no derived key and no cache" it no longer is.
 #[test]
 fn the_crate_doc_states_the_held_day_key() {
     let lib = include_str!("../lib.rs");

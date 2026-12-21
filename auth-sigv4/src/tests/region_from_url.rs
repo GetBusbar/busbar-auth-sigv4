@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE REGION IS THE PLUGIN'S OWN: a binding signs in the region its settings name, else in the
-//! region the request's own URL (`O_URL`) names, and with neither the call is refused, never signed
-//! in a guessed region. No core-written `region_unread` and no other kind's declaration is read; a
-//! 1.5.5 settings bag that still carries `region_unread` is converted (dropped with one report
-//! line), and the provider keys core once forwarded are refused like any other unknown key.
+//! Tests for outbound region resolution (`settings.region`, `region_after`, URL host, `region_default`)
+//! and legacy `region_unread` migration.
 
 use super::*;
 use crate::crypto::reference::{take_lines, Reference};
@@ -14,13 +11,11 @@ use busbar_plugin_sdk::fail::refused;
 use busbar_plugin_sdk::host::level;
 use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
 
-// The record-level `parse_head` and `answer` the instance tests drive the typed seam through.
 use super::tests::{answer, parse_head};
 
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 const NOW: u64 = 1_440_938_160;
 
-/// The binding a config opens to.
 fn binding_of(config: &str) -> Binding {
     match read(&Reference, config.as_bytes(), true) {
         Ok(SigV4 {
@@ -32,7 +27,6 @@ fn binding_of(config: &str) -> Binding {
     }
 }
 
-/// One `outbound` head to `url`, as core writes it.
 fn head_bytes(url: &str) -> Vec<u8> {
     use crate::crypto::Env;
     let mut w = Reply::new();
@@ -45,7 +39,6 @@ fn head_bytes(url: &str) -> Vec<u8> {
     w.as_bytes().to_vec()
 }
 
-/// Sign one request to `url` under `config` with the own credential.
 fn sign_to(config: &str, url: &str) -> Result<Reply, Fail> {
     let binding = binding_of(config);
     let encoded = head_bytes(url);
@@ -60,7 +53,6 @@ fn sign_to(config: &str, url: &str) -> Result<Reply, Fail> {
     )
 }
 
-/// The credential scope of the `authorization` field an answer sets.
 fn scope_of(reply: &Reply) -> String {
     for rec in Records::new(reply.as_bytes()) {
         let rec = rec.expect("a record");
@@ -141,7 +133,6 @@ fn the_region_the_settings_name_wins_over_the_url() {
         scope_of(&reply),
         "AKIDEXAMPLE/20150830/eu-west-1/svc/aws4_request"
     );
-    // A host that names no region signs in the set one.
     let reply = sign_to(config, "https://gateway.internal.example/p").expect("signs");
     assert_eq!(
         scope_of(&reply),
@@ -149,8 +140,6 @@ fn the_region_the_settings_name_wins_over_the_url() {
     );
 }
 
-/// No region set and none in the URL: the call is refused with the reason, never signed in a
-/// default region and never sent unsigned.
 #[test]
 fn no_region_anywhere_refuses_the_call() {
     for url in [
@@ -175,8 +164,6 @@ fn no_region_anywhere_refuses_the_call() {
     }
 }
 
-/// A 1.5.5 bag's `region_unread` is converted: dropped with one report line on `open`, none on a
-/// dry run, and the canonical config handed back holds no trace of it.
 #[test]
 fn a_legacy_region_unread_is_dropped_by_migration() {
     let config = r#"{"style":"sigv4","credential":{"$secret":2},"settings":{"service":"svc","region":"us-east-1","region_unread":"w"}}"#;
@@ -214,8 +201,6 @@ fn a_legacy_region_unread_is_dropped_by_migration() {
     assert!(stream_opened.canonical.is_some());
 }
 
-/// Settings carry only this style's own keys: a key another kind's configuration once forwarded is
-/// refused by name like any unknown key.
 #[test]
 fn a_forwarded_provider_key_is_an_unknown_key() {
     for key in ["token_url", "token_uri", "scope", "subject"] {
@@ -238,8 +223,6 @@ fn a_refused_config_does_not_report_a_completed_migration() {
     assert!(take_lines().is_empty());
 }
 
-// ---- region_after / region_default (1.5.5 provider-host parity) ----
-
 const BEDROCK: &str = r#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"bedrock","region_after":["bedrock-runtime","bedrock-runtime-fips","bedrock","bedrock-fips"],"region_default":"us-east-1"}}"#;
 const AFTER_ONLY: &str = r#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"bedrock","region_after":["bedrock-runtime"]}}"#;
 const DEFAULT_LOG: &str = "could not derive the signing region from the provider host 'gateway.example.com'; signing with the default region 'us-east-1' (use a host whose label after one of bedrock-runtime, bedrock-runtime-fips, bedrock, bedrock-fips is the region)";
@@ -252,7 +235,6 @@ fn scope_region(reply: &Reply) -> String {
         .to_string()
 }
 
-/// The settings' own region wins over both new keys.
 #[test]
 fn region_set_wins_over_region_after_and_default() {
     let config = r#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"bedrock","region":"eu-west-1","region_after":["bedrock-runtime"],"region_default":"us-east-1"}}"#;
@@ -263,8 +245,6 @@ fn region_set_wins_over_region_after_and_default() {
     assert!(take_lines().is_empty(), "no default, no log line");
 }
 
-/// The label after the first host label equal to one of `region_after` is the region, as the
-/// host spells it (a custom host too), with no log line.
 #[test]
 fn region_after_label_found_is_the_region() {
     for (url, region) in [
@@ -292,8 +272,6 @@ fn region_after_label_found_is_the_region() {
     }
 }
 
-/// DNS is case-insensitive: a host spelled in capitals still names its region by `region_after`,
-/// signed lowercased and with no default and no log line.
 #[test]
 fn region_after_matches_the_host_in_any_dns_case() {
     for (url, expected) in [
@@ -317,8 +295,6 @@ fn region_after_matches_the_host_in_any_dns_case() {
     }
 }
 
-/// No such label (or nothing after it): the default region signs, with the exact log text per
-/// signature.
 #[test]
 fn region_after_label_missing_signs_in_the_default_and_logs() {
     for url in ["https://gateway.example.com/p", "https://bedrock-runtime/p"] {
@@ -339,15 +315,12 @@ fn region_after_label_missing_signs_in_the_default_and_logs() {
             "{url}"
         );
     }
-    // Per signature: a second call logs again.
     let _ = take_lines();
     sign_to(BEDROCK, "https://gateway.example.com/p").expect("signs");
     sign_to(BEDROCK, "https://gateway.example.com/p").expect("signs");
     assert_eq!(take_lines().len(), 2);
 }
 
-/// With `region_after` set and no label matching, `region_default` wins over the region an AWS
-/// endpoint host names, and is logged.
 #[test]
 fn region_default_wins_over_the_aws_endpoint_rule_when_region_after_misses() {
     let host = "svc.eu-west-3.amazonaws.com";
@@ -360,8 +333,6 @@ fn region_default_wins_over_the_aws_endpoint_rule_when_region_after_misses() {
     assert_eq!(lines[0].1, DEFAULT_LOG.replace("gateway.example.com", host));
 }
 
-/// `region_default` alone: the AWS endpoint rule names the region first, silently; a host that
-/// names none signs in the default, logged with no `region_after` hint.
 #[test]
 fn region_default_alone_signs_a_host_that_names_no_region() {
     let config = r#"{"style":"sigv4","credential":{"$secret":1},"settings":{"service":"svc","region_default":"us-east-1"}}"#;
@@ -382,8 +353,6 @@ fn region_default_alone_signs_a_host_that_names_no_region() {
     );
 }
 
-/// `region_after` without a default: a host that does not match falls back to today's rule, and
-/// is refused when that names none.
 #[test]
 fn region_after_without_a_default_is_todays_rule() {
     let reply = sign_to(
@@ -400,7 +369,6 @@ fn region_after_without_a_default_is_todays_rule() {
     assert!(e.text().contains("settings.region"));
 }
 
-/// Neither key: unchanged (the existing tests cover it; this pins the log stays silent).
 #[test]
 fn neither_key_is_unchanged_and_silent() {
     let _ = take_lines();
@@ -410,8 +378,6 @@ fn neither_key_is_unchanged_and_silent() {
     assert!(take_lines().is_empty());
 }
 
-/// A 63-byte label is the longest a `region_after` entry may be (the existing 64-byte case below
-/// is the first refused): it opens, and names the region after it in a host.
 #[test]
 fn a_63_byte_region_after_label_is_accepted() {
     let label = "a".repeat(63);
@@ -423,7 +389,6 @@ fn a_63_byte_region_after_label_is_accepted() {
     assert_eq!(scope_region(&reply), "us-west-2");
 }
 
-/// The new keys are checked at open: a list of labels, a region-shaped default.
 #[test]
 fn the_new_keys_are_checked_at_open() {
     for (settings, finding) in [

@@ -74,9 +74,7 @@ fn the_session_token_replaces_sent_lines() {
     assert_eq!(actual.signed_headers, "host;x-amz-security-token");
 }
 
-/// The string-to-sign built the plain way (every value's ASCII space runs collapsed and trimmed,
-/// lines ordered by lowercased name, duplicates joined by `,` in request order): the oracle
-/// [`string_to_sign`] is pinned against.
+/// Reference string-to-sign builder used as the oracle for [`string_to_sign`].
 fn oracle_string_to_sign(r: &Aws4Request<'_>, token: Option<&str>) -> (String, String) {
     let squash = |v: &str| {
         v.split(' ')
@@ -147,8 +145,6 @@ fn canonical_headers_order_lowercase_names_and_keep_each_value_in_request_order(
     assert_eq!(signed_headers.as_str(), "a-first;i\u{307}-key;x-tag;z-end");
 }
 
-/// [`string_to_sign`] builds byte for byte the oracle's string-to-sign, over public-only,
-/// non-public, duplicate, space-bearing, non-ASCII-name, queried and token requests.
 #[test]
 fn the_string_to_sign_matches_the_oracle() {
     let line = |n: &str, v: &str| (n.to_owned(), v.to_owned());

@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The stack text's custody: a text can carry a session token, a presigned query or the secret a
-//! day key is derived from, so no byte it held is left behind unwiped.
+//! Wiping and spill-behavior tests for `Text<N>`.
 
 use std::fmt::Write as _;
 
 use super::*;
 
-/// A text that outgrows its inline room moves to the heap and wipes what it held inline: growth
-/// leaves no second copy (the hole `zeroize::Zeroizing` is banned for).
 #[test]
 fn a_text_that_outgrows_its_inline_room_wipes_what_it_held_there() {
     let mut text = Text::<16>::new();
@@ -20,7 +17,6 @@ fn a_text_that_outgrows_its_inline_room_wipes_what_it_held_there() {
     assert_eq!(text.inline, [0; 16], "the inline copy is wiped at the move");
 }
 
-/// A cut tail is wiped where it lay, inline and on the heap.
 #[test]
 fn a_cut_tail_is_wiped() {
     let mut text = Text::<16>::new();
@@ -37,8 +33,6 @@ fn a_cut_tail_is_wiped() {
     assert_eq!(long.as_str(), "/a/b");
 }
 
-/// Every way of writing reads back the same whether the text stays inline, crosses to the heap in
-/// the middle of a write, or starts past its inline room.
 #[test]
 fn a_text_reads_the_same_inline_and_spilled() {
     fn written<const N: usize>() -> Text<N> {
@@ -64,8 +58,6 @@ fn a_text_reads_the_same_inline_and_spilled() {
     assert_eq!(Text::<8>::new().as_str(), "");
 }
 
-/// The byte length and the backward byte search agree with the text, inline and spilled, and
-/// answer offsets from `from`.
 #[test]
 fn byte_len_and_rfind_byte_read_the_bytes_held() {
     for room in ["/a/b/c", "/a/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/c"] {

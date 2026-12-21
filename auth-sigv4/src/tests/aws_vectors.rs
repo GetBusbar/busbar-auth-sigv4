@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The AWS header-signing vectors at the inbound signature verifier boundary.
-//! The fixture supplies the clock and the public AWS example credential. Core's
-//! issued-credential lookup and the plugin's additional ingress policy are tested separately.
+//! Runs the pinned AWS SigV4 header-signing test suite against `verify_inbound_sigv4`.
 
 use std::fs;
 use std::path::{Path, PathBuf};

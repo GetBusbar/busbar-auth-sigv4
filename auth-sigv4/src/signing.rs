@@ -1,19 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `sigv4` style: per-request AWS Signature Version 4 over the request, the credential being
-//! `ACCESS_KEY_ID:SECRET[:SESSION_TOKEN]`. The checks run before signing, the signed set is SET
-//! never appended, and the `Authorization` value and field order are fixed.
-//!
-//! The credential is read through custody on every call (a rotation applies at once). The operator's
-//! own credential's day key is held between calls in [`DayKeys`] (one slot, matched by the secret's
-//! SHA-256 fingerprint, never the secret; wiped on rollover, rotation and drop); a lent
-//! credential's is derived for its one request and wiped. The same code signs with the
-//! operator's own credential and with the credential a caller lent for the call.
-//!
-//! The request it signs: the method, the query and the content type are the walked request's own,
-//! as the head lends them; the canonical URI is `sigv4::push_canonical_uri`'s for the configured
-//! service (the wire path encoded once more, or for an S3 signing name encoded once).
+//! Outbound AWS SigV4 signing (`ACCESS_KEY_ID:SECRET[:SESSION_TOKEN]`) and day-key cache.
+//! Own credentials cache one day key by secret SHA-256 fingerprint (wiped on replacement/drop);
+//! lent caller credentials are never cached.
 
 use std::fmt::{self, Write as _};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -29,83 +19,58 @@ use crate::recipe::{self, Aws4Request};
 use crate::sigv4::{self, Hex64};
 use crate::text::{Page, Stamp, Wide};
 
-/// A `sigv4` binding's settings: the service and, when the operator sets one, the region the
-/// signature is scoped to. With no region set, each signature is scoped to the region
-/// [`resolve_region`] finds (`region_after`, the request's own host ([`region_of_host`]), then
-/// `region_default`); with none, nothing is signed. The content type the signature covers is the
-/// one the request is sent with, never a setting.
+/// Outbound SigV4 binding parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SigV4Params {
-    /// The AWS service name.
+    /// AWS service signing name.
     pub service: String,
-    /// The AWS region the settings name; `None` = the region the request's host names.
+    /// Explicit AWS region; `None` infers the region per request.
     pub region: Option<String>,
-    /// DNS labels after one of which a host names its region (`bedrock-runtime.<region>.…`); empty = none.
+    /// DNS labels after which the next host label is used as the region.
     pub region_after: Vec<String>,
-    /// The region signed in when no other rule names one; `None` = none.
+    /// Fallback region when host inference finds none.
     pub region_default: Option<String>,
 }
 
-/// The request facts a signature covers: the walked request's own. No `Debug`: `headers` can carry
-/// a forwarded `x-amz-security-token` value.
+/// Request facts covered by an outbound signature (`Debug` omitted because `headers` may hold tokens).
 #[derive(Clone, Copy)]
 pub struct SignFacts<'a> {
-    /// The method.
+    /// HTTP method.
     pub method: &'a str,
-    /// The host the request is sent to (the `host` field the signature covers).
+    /// Upstream `host` authority.
     pub host: &'a str,
-    /// The path as sent, already percent-encoded once. For S3 signing names, the canonical URI
-    /// uses single encoding and preserves the path structure. For other services, it normalizes
-    /// the path and encodes it once more.
+    /// Wire request path (encoded once for S3 services, normalized and double-encoded otherwise).
     pub path: &'a str,
-    /// The query as it is sent, without `?`; `None` = none.
+    /// Raw query string without `?`.
     pub query: Option<&'a str>,
-    /// The request's `content-type`, `content-md5` and `x-amz-*` lines (name, value), in order.
-    /// The signer uses its own date and payload hash, and replaces the session token if the
-    /// credential supplies one.
+    /// Request `content-type`, `content-md5`, and `x-amz-*` headers in wire order.
     pub headers: &'a [(&'a str, &'a str)],
-    /// Lowercase hex SHA-256 of the body or the signed streaming marker.
+    /// Lowercase hex SHA-256 of the body or streaming payload marker.
     pub payload_hash: &'a str,
-    /// Seconds since the epoch (1970-01-01 UTC).
+    /// Unix timestamp in seconds.
     pub timestamp_epoch: u64,
 }
 
-/// The credential is not `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]` (no `:` at all).
 pub(crate) const CREDENTIAL_SHAPE: &str =
     "expected ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]";
-/// The access key id is empty.
 pub(crate) const ACCESS_KEY_ID_EMPTY: &str = "the access key id is empty";
-/// The access key id cannot ride in the `Authorization` value.
 pub(crate) const ACCESS_KEY_ID_UNSENDABLE: &str =
     "the access key id holds a byte no header value may carry";
-/// A delimiter or leading whitespace prevents the `Authorization` parser from recovering the id.
 pub(crate) const ACCESS_KEY_ID_SCOPE: &str =
     "the access key id contains a scope delimiter or begins with whitespace";
-/// The secret access key is empty.
 pub(crate) const SECRET_EMPTY: &str = "the secret access key is empty";
-/// A session token is present but empty.
 pub(crate) const SESSION_TOKEN_EMPTY: &str = "the session token is empty";
-/// The session token cannot ride in `x-amz-security-token`.
 pub(crate) const SESSION_TOKEN_UNSENDABLE: &str =
     "the session token holds a byte no header value may carry";
-/// What `outbound` refuses with on a binding that holds no credential of its own and was lent no
-/// caller credential.
 pub(crate) const NO_OWN_CREDENTIAL: &str = "sigv4: this binding holds no credential of its own \
      (passthrough-only); the request is not sent unsigned";
-
-/// What `outbound` refuses with when the signed `Authorization` value is no legal header value: the
-/// one input the credential checks do not cover is the service and region the scope names.
 pub(crate) const AUTHORIZATION_UNSENDABLE: &str = "sigv4: the signed Authorization value holds a \
      byte no header value may carry (check the service and region settings); the request is not \
      sent unsigned";
-
-/// What `outbound` refuses with when the settings name no region and the request's host names
-/// none: nothing is signed in a guessed region, and the request is not sent unsigned.
 pub(crate) const NO_REGION: &str = "sigv4: the request's host names no AWS region and the \
      binding sets none (set settings.region); the request is not sent unsigned";
 
-/// Whether `label` has the shape of an AWS region code: three or more `-`-joined parts, each
-/// ASCII letters but the last, which is digits (`us-east-1`, `us-gov-west-1`, `cn-north-1`).
+/// Matches AWS region codes: at least two alpha parts followed by a numeric part (e.g. `us-east-1`, `us-gov-west-1`).
 pub(crate) fn is_region_code(label: &str) -> bool {
     let mut parts = label.rsplit('-');
     let number = parts.next().unwrap_or("");
@@ -119,18 +84,13 @@ pub(crate) fn is_region_code(label: &str) -> bool {
     words >= 2 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Strip a DNS suffix using ASCII case-insensitive matching.
 fn strip_dns_suffix<'a>(host: &'a str, suffix: &str) -> Option<&'a str> {
     let (prefix, tail) = host.split_at_checked(host.len().checked_sub(suffix.len())?)?;
     tail.eq_ignore_ascii_case(suffix).then_some(prefix)
 }
 
-/// The region an AWS endpoint host names: in `<service>.<region>.amazonaws.com` (and its `.cn`
-/// partition), the label before `amazonaws`, or before `vpce` for an interface endpoint's
-/// `<id>.<service>.<region>.vpce.amazonaws.com`. `authority` may carry a port. `None` for any other
-/// host, and for a label that is no region code. The returned label retains its DNS spelling.
+/// Extracts the region label from `<service>.<region>[.vpce].amazonaws.com[.cn]` (retaining DNS case).
 pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
-    // An IP literal names no region.
     if authority.starts_with('[') {
         return None;
     }
@@ -148,9 +108,7 @@ pub(crate) fn region_of_host(authority: &str) -> Option<&str> {
     is_region_code(region).then_some(region)
 }
 
-/// The DNS label right after the first host label equal to one of `labels`; `None` when no label
-/// matches, nothing follows it, or the label is no `[A-Za-z0-9-]{1,63}` label (labels match ASCII
-/// case-insensitively; the signer lowercases the region). `authority` may carry a port.
+/// Returns the DNS label immediately following the first host label matching `labels` (ASCII case-insensitive).
 fn label_after<'a>(authority: &'a str, labels: &[String]) -> Option<&'a str> {
     if authority.starts_with('[') {
         return None;
@@ -158,8 +116,6 @@ fn label_after<'a>(authority: &'a str, labels: &[String]) -> Option<&'a str> {
     let host = authority.split(':').next().unwrap_or(authority);
     let host = host.strip_suffix('.').unwrap_or(host);
     let mut parts = host.split('.');
-    // DNS is case-insensitive: the labels match whatever case the host is spelled in, and the
-    // region label is lowercased by the signer as `region_of_host`'s is.
     parts.find(|p| labels.iter().any(|l| l.eq_ignore_ascii_case(p)))?;
     let next = parts.next()?;
     (!next.is_empty()
@@ -168,10 +124,7 @@ fn label_after<'a>(authority: &'a str, labels: &[String]) -> Option<&'a str> {
     .then_some(next)
 }
 
-/// The region a signature is scoped to: the settings' own `region`; else, with `region_after` set,
-/// the label after the first host label equal to one of them; else (no `region_after`) the one the
-/// host names (`region_of_host`); else `region_default`, logged per signature; else the one the host
-/// names; else nothing (`NoRegion`).
+/// Precedence: `settings.region` -> `region_after` (or `region_of_host` if empty) -> `region_default` (logged) -> `region_of_host` -> `NoRegion`.
 fn resolve_region<'a>(
     env: &impl Env,
     params: &'a SigV4Params,
@@ -188,7 +141,6 @@ fn resolve_region<'a>(
         return Ok(region);
     }
     if let Some(default) = params.region_default.as_deref() {
-        // Written into one stack line, as every other text on this path is.
         let mut line = Wide::new();
         let _ = write!(
             line,
@@ -214,26 +166,21 @@ fn resolve_region<'a>(
     region_of_host(host).ok_or(SignError::NoRegion)
 }
 
-/// Whether `value` may ride in a header line: no control character but a tab, and no DEL.
+/// Checks RFC 9110 header-value byte validity (HTAB or visible/obs-text bytes, no CTL/DEL).
 pub(crate) fn is_legal_header_value(value: &str) -> bool {
     value
         .bytes()
         .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
-/// One field the signer sets: its name and its value, wiped on drop (a session token rides in
-/// one).
+/// Signed header name and self-wiping value (used in tests).
 #[cfg(test)]
 pub type Field = (&'static str, SecureVec);
 
-/// Why nothing is signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SignError {
-    /// The settings name no region and the request's host names none.
     NoRegion,
-    /// The signed `Authorization` value would be no legal header value.
     Unsendable,
-    /// The host's crypto failed.
     Crypto(CryptoErr),
 }
 
@@ -243,25 +190,19 @@ impl From<CryptoErr> for SignError {
     }
 }
 
-/// The findings against a credential that cannot sign, in the order they are reported: at most one
-/// each for the access key id, the secret and the session token, or the shape alone.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Findings(pub(crate) [Option<&'static str>; 3]);
 
 impl Findings {
-    /// One finding.
     pub(crate) fn one(finding: &'static str) -> Self {
         Self([Some(finding), None, None])
     }
 
-    /// The findings, in order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.0.iter().flatten().copied()
     }
 }
 
-/// A credential split for signing, borrowed from the text it was read from: the access key id,
-/// the secret and the session token (the part after the second `:`).
 #[derive(Clone, Copy)]
 pub(crate) struct CredentialView<'a> {
     pub(crate) access_key_id: &'a str,
@@ -270,12 +211,7 @@ pub(crate) struct CredentialView<'a> {
 }
 
 impl<'a> CredentialView<'a> {
-    /// Split `raw`, `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`, checking that it can sign.
-    ///
-    /// # Errors
-    ///
-    /// Every finding, in order ([`CREDENTIAL_SHAPE`] alone when there is no `:` at all), each
-    /// naming what is wrong and never the credential's bytes.
+    /// Parses `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`, returning all findings without echoing credential bytes.
     pub(crate) fn parse(raw: &'a str) -> Result<Self, Findings> {
         let mut parts = raw.splitn(3, ':');
         let (Some(access), Some(secret), token) = (parts.next(), parts.next(), parts.next()) else {
@@ -308,26 +244,18 @@ impl<'a> CredentialView<'a> {
     }
 }
 
-/// The day key of the binding's own credential, held between calls so a same-day request derives
-/// nothing (the AWS SDKs' own practice). One slot, in memory only, refilled in place under its lock.
-/// It holds the day key and what the key was derived for: the secret's SHA-256 fingerprint (never
-/// the secret: the plugin holds no long-term secret between calls), the date, the region and the
-/// service. A request matches it by the fingerprint (constant time) and by date, region and service;
-/// any difference (a rollover, a rotated secret, another region or service) overwrites it, so a
-/// held key signs for at most one UTC day. Every byte of it is wiped when overwritten and when the
-/// instance drops. It is never logged, printed or serialized, and a lent credential never touches it.
+/// Single-slot in-place day-key cache for the binding's own credential.
+/// Matches by constant-time SHA-256 fingerprint (never stores the raw secret) and wipes on refill/drop.
 pub(crate) struct DayKeys {
     held: Mutex<Held>,
 }
 
-/// The one held day key, and what it was derived for. Only ever refilled in place
-/// ([`Held::refill`]): no key is built elsewhere and moved in, so no moved copy is left unwiped.
+/// Refilled in place under lock so no key material is moved out unwiped.
 struct Held {
-    /// Whether `key` is a derived key: false while empty and while a refill is under way.
+    /// Set last by `refill` so an interrupted refill leaves the slot logically empty.
     filled: bool,
-    /// Monotonic generation incremented on every refill so concurrent misses never overwrite newer entries.
+    /// Monotonic generation preventing concurrent misses from clobbering newer entries.
     generation: u64,
-    /// SHA-256 of the secret the key was derived from (wiped on drop).
     fingerprint: Key32,
     date: Stamp,
     region: Page,
@@ -336,7 +264,6 @@ struct Held {
 }
 
 impl Held {
-    /// Whether this key is the one for exactly these inputs.
     fn is_for(&self, fingerprint: &Key32, date: &str, region: &str, service: &str) -> bool {
         self.filled
             && self.date.as_str() == date
@@ -345,9 +272,6 @@ impl Held {
             && ct_eq(self.fingerprint.as_bytes(), fingerprint.as_bytes())
     }
 
-    /// Overwrite the slot in place with `key` for these inputs; the old bytes are wiped as they
-    /// are overwritten (a cut text tail is wiped, a key is overwritten whole). A panic part way
-    /// (an allocation failure in a text that outgrew its inline room) leaves `filled` false.
     fn refill(
         &mut self,
         fingerprint: &Key32,
@@ -371,7 +295,6 @@ impl Held {
 }
 
 impl DayKeys {
-    /// An empty slot.
     pub(crate) fn new() -> Self {
         Self {
             held: Mutex::new(Held {
@@ -386,19 +309,12 @@ impl DayKeys {
         }
     }
 
-    /// The slot, locked. A poisoned lock is taken as is: a refill sets `filled` last, so a slot a
-    /// panic interrupted is simply empty, and is wiped by the next refill or the drop.
+    // Recover poisoned locks: `refill` sets `filled` last, so a panicked refill leaves the slot empty.
     fn slot(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The day key for these inputs, written to `out`: the held one on a match, else derived
-    /// (and, with `keys`, held in place of the old one). With no `keys` it is always derived. The
-    /// lock is never held across a host call.
-    ///
-    /// # Errors
-    ///
-    /// The host's crypto error; nothing is held then.
+    /// Writes the day key into `out`, reusing `keys` on hit. Never holds the mutex across host crypto calls.
     pub(crate) fn derive(
         keys: Option<&Self>,
         env: &impl Env,
@@ -436,15 +352,8 @@ impl fmt::Debug for DayKeys {
     }
 }
 
-/// Sign one request with `credential` under `params`: the fields to set, in order. The day key is
-/// the one `keys` holds for this secret, date, region and service, else derived and wiped when it
-/// returns (`keys` is `None` for a lent credential: nothing of it is kept).
-///
-/// # Errors
-///
-/// [`SignError::NoRegion`] when the settings name no region and the request's host names none,
-/// [`SignError::Unsendable`] when the `Authorization` value would be no legal header value, and
-/// the host's crypto error: nothing is signed, so the request is refused, never sent unsigned.
+/// Signs `facts` and passes the generated headers, signature hex, and resolved region to `emit`.
+/// Pass `keys = None` for lent caller credentials so their day key is never cached.
 pub(crate) fn with_fields<T>(
     env: &impl Env,
     params: &SigV4Params,
@@ -466,8 +375,7 @@ pub(crate) fn with_fields<T>(
     let token = credential.session_token;
     let (amzdate, datestamp) = sigv4::amz_stamps(facts.timestamp_epoch);
 
-    // The signer's own date and payload hash are signed in place of any sent (and `recipe` signs
-    // the credential's session token in place of any sent).
+    // Replace any caller-supplied date/payload hash with the signer's own (`recipe` handles session token).
     let mut headers: SmallVec<[(&str, &str); 16]> = SmallVec::new();
     headers.push(("host", facts.host));
     for &(name, value) in facts.headers {
@@ -539,7 +447,6 @@ pub(crate) fn with_fields<T>(
 #[path = "tests/signing_tests.rs"]
 mod tests;
 
-/// The test oracle retains owned fields; production writes them directly into its terminal reply.
 #[cfg(test)]
 pub(crate) fn sign(
     env: &impl Env,

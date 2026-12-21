@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! AWS event-stream signing. Core owns the prior signature for one attempt. If the
-//! head inferred the region (from its URL or `region_default`), the state also carries it,
-//! since the frame request carries no URL. Neither form contains a signing key.
+//! AWS event-stream frame signing. Chain state carries prior signature, credential fingerprint,
+//! and optional inferred region (since frame calls carry no URL); it never carries key material.
 
 use std::fmt::Write as _;
 
@@ -26,24 +25,21 @@ const BAD_CHAIN: &str = "sigv4-eventstream: invalid signature chain state";
 const BAD_FRAME: &str = "sigv4-eventstream: invalid frame records";
 const CREDENTIAL_CHANGED: &str = "sigv4-eventstream: stream credential changed; reopen the stream";
 
-/// The longest region suffix a chain state carries.
 const REGION_MAX: usize = 64;
 
-/// A held stream's chain state, on the stack: the signature as hex, the opening credential's
-/// fingerprint as hex, then the inferred region (none when the settings set one).
+/// Stack chain state: `<64-hex sig><64-hex credential fp>[inferred region]`.
 pub(super) struct ChainState {
     bytes: [u8; SIGNATURE_HEX_LEN + CREDENTIAL_FP_HEX_LEN + REGION_MAX],
     len: usize,
 }
 
 impl ChainState {
-    /// The state's bytes.
     pub(super) fn as_bytes(&self) -> &[u8] {
         self.bytes.get(..self.len).unwrap_or_default()
     }
 }
 
-/// A constant-length SHA-256 fingerprint binding an event stream to the credential that opened it.
+/// Constant-length SHA-256 fingerprint binding a stream to the credential that opened it.
 pub(super) fn credential_fingerprint(
     env: &impl Env,
     credential: CredentialView<'_>,
@@ -78,8 +74,6 @@ pub(super) fn credential_fingerprint(
     Ok(Hex64::of(fp.as_bytes()))
 }
 
-/// A held stream's chain state: the signature as hex, the credential fingerprint as hex, then the
-/// inferred region (none when the settings set one).
 pub(super) fn chain_state(
     signature: &Hex64,
     credential_fp: &Hex64,
@@ -87,8 +81,6 @@ pub(super) fn chain_state(
     region: &str,
 ) -> Result<ChainState, Fail> {
     let suffix = if params.region.is_none() { region } else { "" };
-    // An inferred region is a DNS label (at most 63) or `region_default` (at most 64, the
-    // `settings_style::scope_shaped` bound the settings were checked against).
     if suffix.len() > REGION_MAX {
         return Err(invalid(BAD_CHAIN));
     }
@@ -112,13 +104,11 @@ pub(super) fn chain_state(
     Ok(state)
 }
 
-/// What a signed frame puts: the wrapped message (as parts), then the next chain state.
 pub(super) enum Put<'a> {
     Out(&'a [&'a [u8]]),
     Next(&'a [u8]),
 }
 
-/// One frame request, judged as the legacy parse judged it.
 #[derive(Clone, Copy)]
 pub(super) struct Frame<'a> {
     chain: &'a [u8],
@@ -127,9 +117,7 @@ pub(super) struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    /// The frame head, chain, payload and clock, each once and in no other record: a head with a flag or reserved
-    /// bit core does not define, a repeated or unnamed record, or a missing one is `BAD_FRAME`; a broken framing
-    /// is `R_INVALID`; only the final frame has an empty payload.
+    /// Requires exactly one head (known flags only), chain, payload, and clock record; only the final frame may be empty.
     pub(super) fn parse(records: impl Iterator<Item = FrameRecord<'a>>) -> Result<Self, Fail> {
         let (mut last, mut chain, mut payload, mut now) = (None, None, None, None);
         for rec in records {
@@ -206,7 +194,6 @@ pub(super) fn frame(
     let suffix = std::str::from_utf8(suffix).map_err(|_| invalid(BAD_CHAIN))?;
     let region = match params.region.as_deref() {
         Some(region) if suffix.is_empty() => region,
-        // `scope_shaped` bounds the suffix as `chain_state` and the settings do (1 to 64).
         None if scope_shaped(suffix)
             && (is_region_code(suffix)
                 || !params.region_after.is_empty()
@@ -216,7 +203,6 @@ pub(super) fn frame(
         }
         _ => return Err(invalid(BAD_CHAIN)),
     };
-    // Even the last second of year 9999 fits in signed milliseconds.
     let millis = now * 1000;
     let mut date_header = [0; DATE_HEADER.len() + 8];
     date_header[..DATE_HEADER.len()].copy_from_slice(DATE_HEADER);
@@ -251,8 +237,7 @@ pub(super) fn frame(
     Ok(())
 }
 
-/// Write the wrapper from parts. Hash the same borrowed slices that
-/// go on the wire, including the prelude checksum in the final message checksum.
+/// Builds the AWS event-stream envelope: prelude + prelude CRC32 + headers + payload + message CRC32.
 fn message(
     mac: &[u8; 32],
     date_header: &[u8],
@@ -260,7 +245,6 @@ fn message(
     put: impl FnOnce(&[&[u8]]) -> Result<(), Full>,
 ) -> Result<(), Fail> {
     let headers_len = MAC_HEADER.len() + mac.len() + date_header.len();
-    // Two lengths and two CRCs, each a big-endian u32.
     let len = payload.len().checked_add(16 + headers_len).ok_or(Full)?;
     let mut prelude = [0u8; 8];
     prelude[..4].copy_from_slice(&u32::try_from(len).map_err(|_| Full)?.to_be_bytes());

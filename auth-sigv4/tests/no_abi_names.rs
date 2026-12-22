@@ -198,3 +198,44 @@ fn the_source_names_no_sdk_wire_path() {
         found.join("\n")
     );
 }
+
+#[test]
+fn an_aliased_wire_path_is_reported() {
+    for src in [
+        "use busbar_plugin_sdk as sdk; use sdk::ffi::X;",
+        "use sdk::ffi::X; use busbar_plugin_sdk as sdk;",
+        "extern crate busbar_plugin_sdk as sdk; fn f() { sdk::ffi::x(); }",
+        "use busbar_plugin_sdk::{self as sdk}; fn f() { sdk::ffi::x(); }",
+        "use {busbar_plugin_sdk as sdk, std::fmt}; fn f() { self::sdk::ffi::x(); }",
+        "use busbar_plugin_sdk as sdk; use sdk::auth as a; fn f() { a::tag; }",
+        "use busbar_plugin_sdk::auth as a; fn f() { a::tag; }",
+        "use busbar_plugin_sdk::auth::{self as a}; fn f() { a::tag; }",
+        "use busbar_plugin_sdk::auth; fn f() { auth::tag; }",
+        "use busbar_plugin_sdk::{typed, auth::{self}}; fn f() { auth::tag; }",
+    ] {
+        assert!(!scan(src).is_empty(), "missed: {src}");
+    }
+}
+
+#[test]
+fn a_raw_identifier_or_raw_string_does_not_hide_later_code() {
+    for src in [
+        "let r#type = 1; use busbar_plugin_sdk::ffi::X;",
+        "use busbar_plugin_sdk::r#ffi::X;",
+        r##"let p = r"\"; use busbar_plugin_sdk::ffi::X;"##,
+        r##"let p = br"\"; use busbar_plugin_sdk::ffi::X;"##,
+        r##"let p = cr#"""#; use busbar_plugin_sdk::ffi::X;"##,
+    ] {
+        assert_eq!(
+            scan(src),
+            [(1_usize, "busbar_plugin_sdk::ffi".to_owned())],
+            "source: {src}"
+        );
+    }
+}
+
+#[test]
+fn an_escaped_newline_keeps_line_numbers() {
+    let src = "let p = \"a\\\n b\";\nuse busbar_plugin_sdk::ffi::X;";
+    assert_eq!(scan(src), [(3_usize, "busbar_plugin_sdk::ffi".to_owned())]);
+}

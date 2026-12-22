@@ -26,9 +26,9 @@ golden = ["busbar-plugin-sdk/host"]
 [dependencies]
 # The one busbar crate this plugin names, pinned to the rev in the repo's `.busbar-ref`; its `date` feature is the x-amz-date reader and the civil-date maths.
 busbar-plugin-sdk = { workspace = true, features = ["date"] }
-# The config is parsed with sonic-rs (the sanctioned parser, AGREED 223) into serde types.
+# The config is parsed with serde_json into serde types.
 serde = { workspace = true }
-sonic-rs = { workspace = true }
+serde_json = { workspace = true }
 smallvec = { workspace = true }
 crc32fast = { workspace = true }
 
@@ -37,4 +37,3 @@ crc32fast = { workspace = true }
 # recipe's unit tests run over the pure-std test reference in `crypto::reference` (zero crypto crates).
 hex = { workspace = true }
 jsonschema = { workspace = true }
-serde_json = { workspace = true }

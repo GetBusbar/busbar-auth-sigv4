@@ -146,7 +146,7 @@ pub(crate) fn read(env: &impl Env, config: &[u8], opening: bool) -> Result<SigV4
     if config.trim_ascii_start().first() != Some(&b'{') {
         return Err(Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE));
     }
-    let parsed: Config = sonic_rs::from_slice(config)
+    let parsed: Config = serde_json::from_slice(config)
         .map_err(|_| Fail::refused_because(refused::R_CONFIG, CONFIG_SHAPE))?;
     let Some(style) = parsed.style else {
         if parsed.credential.is_some() || parsed.settings.is_some() {

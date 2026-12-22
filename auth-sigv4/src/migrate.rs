@@ -32,13 +32,13 @@ pub(crate) fn settle(
     settings: &Bag,
     credential: Option<SecretRef>,
     report: bool,
-) -> Result<String, sonic_rs::Error> {
+) -> Result<String, serde_json::Error> {
     let canonical = Canonical {
         style,
         credential,
         settings,
     };
-    let text = sonic_rs::to_string(&canonical)?;
+    let text = serde_json::to_string(&canonical)?;
     if report {
         env.note(
             level::INFO,

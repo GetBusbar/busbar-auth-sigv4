@@ -6,7 +6,7 @@
 use super::*;
 
 fn bag(settings: &str) -> Bag {
-    sonic_rs::from_slice(settings.as_bytes()).expect("the test settings are a JSON object")
+    serde_json::from_slice(settings.as_bytes()).expect("the test settings are a JSON object")
 }
 
 fn open(settings: &str) -> Result<SigV4Params, Vec<Refusal>> {

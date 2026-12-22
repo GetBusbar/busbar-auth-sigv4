@@ -241,6 +241,74 @@ fn parse_inline_table(rhs: &str) -> Vec<(String, String)> {
     entries
 }
 
+/// `manifest` as logical lines: comments dropped, strings written as one-line basic strings, and a bracketed value
+/// that spans lines joined into one.
+fn toml_logical_lines(manifest: &str) -> Vec<String> {
+    let chars: Vec<char> = manifest.chars().collect();
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '"' | '\'' => {
+                i = push_toml_string(&chars, i, &mut line);
+                continue;
+            }
+            '#' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '\n' if depth == 0 => lines.push(std::mem::take(&mut line)),
+            '\n' => line.push(' '),
+            ch => {
+                match ch {
+                    '[' | '{' => depth += 1,
+                    ']' | '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                line.push(ch);
+            }
+        }
+        i += 1;
+    }
+    lines.push(line);
+    lines
+}
+
+/// Appends the string that opens at `open` to `line` as a one-line basic string; returns the index just past it.
+fn push_toml_string(chars: &[char], open: usize, line: &mut String) -> usize {
+    let quote = chars[open];
+    let run = |at: usize| chars[at..].iter().take_while(|&&c| c == quote).count();
+    let width = if run(open) >= 3 { 3 } else { 1 };
+    let mut i = open + width;
+    line.push('"');
+    while i < chars.len() {
+        match chars[i] {
+            // A multi-line string may end in quotes of its own, so its last three quotes close it.
+            c if c == quote && (width == 1 || run(i) == 3) => {
+                i += width;
+                break;
+            }
+            '\\' if quote == '"' => {
+                line.push('\\');
+                i += 1;
+                if i < chars.len() {
+                    line.push(if chars[i] == '\n' { ' ' } else { chars[i] });
+                }
+            }
+            c @ ('\\' | '"') => line.extend(['\\', c]),
+            '\n' => line.push(' '),
+            c => line.push(c),
+        }
+        i += 1;
+    }
+    line.push('"');
+    i
+}
+
 fn dep_section_offset(path: &[String], include_dev: bool, workspace_only: bool) -> Option<usize> {
     if workspace_only {
         return (path.len() >= 2 && path[0] == "workspace" && path[1] == "dependencies")
@@ -272,8 +340,8 @@ fn parse_dep_entries(
     let mut current_table: Vec<String> = Vec::new();
     let mut entries: BTreeMap<(Vec<String>, String), (Option<String>, bool)> = BTreeMap::new();
 
-    for raw in manifest.lines() {
-        let line = strip_toml_comment(raw);
+    for entry in toml_logical_lines(manifest) {
+        let line = entry.trim();
         if line.is_empty() {
             continue;
         }
@@ -481,19 +549,11 @@ fn scan_source_dir(dir: &Path) {
         .map(|entry| entry.path())
         .collect();
     paths.sort();
+    // No file or item is exempt: a test-like name or attribute does not prove the code stays out of the artifact.
     for path in paths {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
         if path.is_dir() {
-            if name == "tests" {
-                continue;
-            }
             scan_source_dir(&path);
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            if name == "tests.rs" || name.starts_with("test_") {
-                continue;
-            }
             scan_source_file(&path);
         }
     }
@@ -503,56 +563,8 @@ fn scan_source_file(path: &Path) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
-    let mut in_block_comment = false;
-    let mut pending_cfg_test = false;
-    let mut test_brace_depth: usize = 0;
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let code = strip_comments(raw_line, &mut in_block_comment);
-        let trimmed = code.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if test_brace_depth > 0 {
-            for ch in trimmed.chars() {
-                if ch == '{' {
-                    test_brace_depth += 1;
-                } else if ch == '}' {
-                    test_brace_depth = test_brace_depth.saturating_sub(1);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("#[cfg(test)]") {
-            let r = rest.trim();
-            if r.contains('{') {
-                let opens = r.chars().filter(|&c| c == '{').count();
-                let closes = r.chars().filter(|&c| c == '}').count();
-                test_brace_depth = opens.saturating_sub(closes);
-                pending_cfg_test = false;
-            } else {
-                pending_cfg_test = !r.ends_with(';');
-            }
-            continue;
-        }
-        if pending_cfg_test {
-            if trimmed.starts_with("#[") {
-                continue;
-            }
-            if trimmed.contains('{') {
-                let opens = trimmed.chars().filter(|&c| c == '{').count();
-                let closes = trimmed.chars().filter(|&c| c == '}').count();
-                test_brace_depth = opens.saturating_sub(closes);
-                pending_cfg_test = false;
-                continue;
-            }
-            if trimmed.ends_with(';') {
-                pending_cfg_test = false;
-                continue;
-            }
-            continue;
-        }
-        if let Some(hit) = find_banned_reference(trimmed) {
+    for (idx, line) in blank_non_code(&text).lines().enumerate() {
+        if let Some(hit) = find_banned_reference(line.trim()) {
             panic!(
                 "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crypto reference '{}' at {}:{}",
                 hit,
@@ -563,32 +575,93 @@ fn scan_source_file(path: &Path) {
     }
 }
 
-fn strip_comments(line: &str, in_block_comment: &mut bool) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+/// `text` with every comment, string and char literal blanked; newlines stay, so line numbers still match.
+fn blank_non_code(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if *in_block_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *in_block_comment = false;
-                i += 2;
-            } else {
+    while i < chars.len() {
+        if let Some(len) = non_code_len(&chars[i..]) {
+            out.push(' ');
+            out.extend(chars[i..i + len].iter().filter(|&&c| c == '\n'));
+            i += len;
+            continue;
+        }
+        // Words are copied whole, so a raw string prefix is only recognised where a word starts.
+        let start = i;
+        i += 1;
+        if is_word_char(chars[start]) {
+            while i < chars.len() && is_word_char(chars[i]) {
                 i += 1;
             }
-            continue;
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
+        out.extend(&chars[start..i]);
     }
     out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The length of the comment or literal that opens `rest`, if one does.
+fn non_code_len(rest: &[char]) -> Option<usize> {
+    match rest {
+        ['/', '/', ..] => Some(rest.iter().position(|&c| c == '\n').unwrap_or(rest.len())),
+        ['/', '*', ..] => Some(block_comment_len(rest)),
+        ['"', ..] => Some(quoted_len(rest, '"')),
+        // Any other `'` opens a lifetime or a label.
+        ['\'', '\\', ..] => Some(quoted_len(rest, '\'')),
+        ['\'', _, '\'', ..] => Some(3),
+        ['r', ..] => raw_string_len(rest, 1),
+        ['b' | 'c', 'r', ..] => raw_string_len(rest, 2),
+        _ => None,
+    }
+}
+
+fn block_comment_len(rest: &[char]) -> usize {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < rest.len() {
+        match &rest[i..] {
+            ['/', '*', ..] => {
+                depth += 1;
+                i += 2;
+            }
+            ['*', '/', ..] => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    rest.len()
+}
+
+fn quoted_len(rest: &[char], quote: char) -> usize {
+    let mut i = 1;
+    while i < rest.len() {
+        if rest[i] == quote {
+            return i + 1;
+        }
+        i += if rest[i] == '\\' { 2 } else { 1 };
+    }
+    rest.len()
+}
+
+/// The length of the raw string that opens `rest` after `prefix` letters; `None` for a plain or raw identifier.
+fn raw_string_len(rest: &[char], prefix: usize) -> Option<usize> {
+    let hashes_at = |at: usize| rest[at..].iter().take_while(|&&c| c == '#').count();
+    let hashes = hashes_at(prefix);
+    let open = prefix + hashes;
+    if rest.get(open) != Some(&'"') {
+        return None;
+    }
+    let close = (open + 1..rest.len()).find(|&i| rest[i] == '"' && hashes_at(i + 1) >= hashes);
+    Some(close.map_or(rest.len(), |i| i + 1 + hashes))
 }
 
 fn is_ident_byte(b: u8) -> bool {

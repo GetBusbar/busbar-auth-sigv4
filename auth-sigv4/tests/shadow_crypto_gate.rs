@@ -242,6 +242,22 @@ fn a_lock_edge_the_manifest_parser_cannot_name_is_kept() {
 }
 
 #[test]
+fn a_bracket_inside_a_string_does_not_join_later_entries() {
+    let fixture = Fixture {
+        manifest: "description = \"\"\"\nan \"open\" [ bracket { # here\n\"\"\"\nhomepage = 'a[b'\n\n[dependencies]\nring = \"0.17\"\n",
+        lock: RING_LOCK,
+        ..Fixture::default()
+    };
+    for gate in gates("string-bracket") {
+        gate.refuses(
+            "description",
+            &fixture,
+            "banned crate 'ring' declared directly in",
+        );
+    }
+}
+
+#[test]
 fn a_dev_only_banned_crate_is_accepted() {
     let plain = "[dev-dependencies]\nring = \"0.17\"\n";
     let renamed = "[dev-dependencies]\nfoo = { version = \"0.17\", features = [\n    \"std\"\n], package = \"ring\" }\n";
